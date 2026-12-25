@@ -10,12 +10,13 @@ arms, each with 12 rounds and 0/24 idle lock-holder connections:
   Each transaction runs three single-row UPDATEs. Same-backend transactions
   and fresh isolated backends are separated.
 - **B, admin path** — one harness superuser session calls the actual
-  `vm.transaction_key()` and `vm.capture_guard()` with no reset, `DISCARD
-  PLANS`, or `DISCARD ALL`, outside a transaction.
+  `vm.transaction_key()` and `vm.capture_guard()` with three reset conditions:
+  no reset, `DISCARD PLANS` after `COMMIT`, or `DISCARD ALL` after `COMMIT`.
 
-The raw data, controls, schedule, summary and environment are in this
-directory. No product code, statement check, identity verification, keys, or
-`docs/research` existing files were changed.
+The raw data, controls, schedule and environment are in this directory;
+`analyze.py` generates `summary.json` and `summary.csv` from them. No product
+code, statement check, identity verification, keys, or existing research files
+were changed.
 
 ## What the product does
 
@@ -59,27 +60,34 @@ directory. No product code, statement check, identity verification, keys, or
   PID and runs 12 rounds of the six target/mode combinations
   `(transaction_key|capture_guard) × (no_reset|discard_plans|discard_all)`
   in balanced rotation. Each block warms the target in a setup transaction
-  (3 calls), commits, checks that reset occurs outside a transaction, applies
-  the mode, and then measures 3 target calls in a new transaction with
-  per-call `pg_stat_xact_user_functions` snapshots. Every call must have
-  `calls_delta = 1`, and every time delta must be finite and non-negative.
-  The admin path never calls `vm.attached`, never selects identity/key/context
-  data, and does not use `vm.identity()` values.
-- **0/24 lock holders:** 24 extra harness superuser sessions each `BEGIN`
-  and hold 16 `pg_advisory_xact_lock` locks (total 384 advisory locks). At
-  group start and measurement end the probe checks the exact holder PID set,
-  each holder's 16 advisory locks, and total 384 (or zero for `extra=0`).
-  Cleanup explicitly executes `ROLLBACK` on each holder, drops the holders,
-  and uses bounded black-box `wait::eventually_every` polling until holder
-  sessions are absent and total advisory locks return to zero. All four
-  groups passed; cleanup waits were 0, 2, 0 and 23 ms.
+  (3 calls), commits, applies the selected mode as a separate client statement
+  after the `COMMIT` response, and then measures 3 target calls in a new
+  transaction with per-call `pg_stat_xact_user_functions` snapshots. The
+  separation is guaranteed by the synchronous client sequence
+  (`COMMIT` reply followed by the reset statement), not by testing whether an
+  xid is assigned: a transaction without an assigned xid can also pass that
+  test. Every call must have `calls_delta = 1`, and every time delta must be
+  finite and non-negative. The admin path never calls `vm.attached`, never
+  selects identity/key/context data, and does not use `vm.identity()` values.
+- **0/24 lock holders:** For `extra=24`, 24 extra harness superuser sessions
+  each `BEGIN` and hold 16 `pg_advisory_xact_lock` locks (384 advisory locks
+  total). At group start and measurement end the probe checks the exact holder
+  PID set, each holder's 16 advisory locks, and total advisory locks: zero for
+  `extra=0`, 384 for `extra=24`. Cleanup explicitly executes `ROLLBACK` on
+  each holder, drops the holders, and uses bounded black-box
+  `wait::eventually_every` polling until holder sessions are absent and total
+  advisory locks return to zero. All four groups passed with holder sessions
+  zero and total advisory locks zero; cleanup waits were 0, 2, 0 and 23 ms.
 - **Reproducible verification:** `checks.csv` contains 26 structured checks,
-  all passing; `analyze.py` recomputes raw row counts, call counts, finite
+  all passing; `analyze.py` requires every one of the 26 expected
+  `(scope, phase, check)` entries exactly once (missing, unexpected or
+  duplicate entries fail), recomputes raw row counts, call counts, finite
   non-negative deltas, PID/xid rules, schedule balance (each combo 12 times
-  and each position twice per extra), and computes `all_controls_ok` from
-  those checks/problems only. There is no hard-coded success flag in the
-  probe. The schedule has 144 rows and both raw CSVs pass all checks
-  (`product_raw.csv`: 52 rows; `admin_raw.csv`: 432 rows).
+  and each position twice per extra), and computes `all_controls_ok` from all
+  four problem lists (`product`, `admin`, `schedule`, `check`). There is no
+  hard-coded success flag in the probe. The schedule has 144 rows and both raw
+  CSVs pass all checks (`product_raw.csv`: 52 rows; `admin_raw.csv`: 432
+  rows).
 
 ### Earlier exploratory measurements and corrected cleanup
 
@@ -93,7 +101,8 @@ run above fixes this with explicit `ROLLBACK`, holder removal, and bounded
 session/lock polling; only the corrected run's checks are claimed as cleanup
 verification.
 
-## Results (microseconds; medians, full distributions in `summary.csv`/CSV)
+## Results (microseconds; medians; `analyze.py` generates full distributions
+in `summary.csv` and `summary.json`)
 
 ### A. Product `vm.attached` inclusive time (each UPDATE calls it once)
 
@@ -146,10 +155,12 @@ verification.
   consistent with plan-cache reset adding to a separate one-time fresh-backend
   cold cost, but the two arms do not prove that changing product reset would
   help `vm.attached`/capture or production latency.
-- **24 holders:** Both `extra=0` and `extra=24` verify 384 advisory locks at
-  start/end when `extra=24`. The `extra=24` phase ran after `extra=0`; absolute
-  times were not higher with 24 holders (and sometimes lower), so this run does
-  not isolate a lock-holder causal effect. Current read-write
+- **24 holders:** At group start and measurement end, `extra=0` verifies zero
+  holder sessions/advisory locks and `extra=24` verifies 24 holder PIDs with 16
+  locks each (384 total). The `extra=24` phase ran after `extra=0`; absolute
+  median timings moved in mixed directions with 24 holders (product medians
+  were slightly higher, while admin medians were lower), so this fixed order
+  and single run do not isolate a lock-holder causal effect. Current read-write
   `transaction_key()` uses the top-level `xid8` rather than scanning `pg_locks`
   (`crates/vibe/src/own_db_schema.sql`), and `before_commit` was not measured.
 - **Timing scope:** One host, one private PostgreSQL 18.6 cluster, one debug
@@ -173,7 +184,9 @@ docs/research/history-session-cost/run.sh /tmp/empty-session-cost-output
 ```
 
 `VIBE_TEST_PG_BIN` may name cached PostgreSQL 18 binaries as in the other
-research scripts. `analyze.py <output-directory>` independently verifies and
-writes `summary.json`/`summary.csv`; it also refuses to overwrite existing
-summaries. The committed data came from one such run into a fresh directory;
-the earlier exploratory `/tmp/opencode/59-session-cost/` was left untouched.
+research scripts. `analyze.py <output-directory>` independently verifies the
+raw/control files and writes `summary.json` and `summary.csv`; it refuses to
+overwrite existing summaries. Those two summary files are generated and not
+tracked. The committed raw data and controls came from one formal run into a
+fresh directory; the earlier exploratory `/tmp/opencode/59-session-cost/` was
+left untouched.

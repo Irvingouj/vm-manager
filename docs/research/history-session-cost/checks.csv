@@ -15,13 +15,13 @@ product,extra=24/measurement_end,holder_locks,holder_pids=24; each_16=true; tota
 product,extra=24/cleanup,holder_cleanup,holder_sessions=0; total_advisory=0,holder_sessions=0; total_advisory=0; waited_ms=2,true
 admin,extra=0/start,holder_locks,holder_pids=0; each_16=true; total_advisory=0,holder_pids=0; each_16=true; total_advisory=0,true
 admin,extra=0/start,track_functions,all,all,true
-admin,extra=0/measurement,admin_blocks,blocks=72; calls=216; outside_tx=72,blocks=72; calls=216; outside_tx=72,true
+admin,extra=0/measurement,admin_blocks,blocks=72; calls=216; separate_after_commit=72,blocks=72; calls=216; separate_after_commit=72,true
 admin,extra=0/measurement,admin_pid_and_tracking,same_pid=true; discard_all_tracking=24,same_pid=true; discard_all_tracking=24,true
 admin,extra=0/measurement_end,holder_locks,holder_pids=0; each_16=true; total_advisory=0,holder_pids=0; each_16=true; total_advisory=0,true
 admin,extra=0/cleanup,holder_cleanup,holder_sessions=0; total_advisory=0,holder_sessions=0; total_advisory=0; waited_ms=0,true
 admin,extra=24/start,holder_locks,holder_pids=24; each_16=true; total_advisory=384,holder_pids=24; each_16=true; total_advisory=384,true
 admin,extra=24/start,track_functions,all,all,true
-admin,extra=24/measurement,admin_blocks,blocks=72; calls=216; outside_tx=72,blocks=72; calls=216; outside_tx=72,true
+admin,extra=24/measurement,admin_blocks,blocks=72; calls=216; separate_after_commit=72,blocks=72; calls=216; separate_after_commit=72,true
 admin,extra=24/measurement,admin_pid_and_tracking,same_pid=true; discard_all_tracking=24,same_pid=true; discard_all_tracking=24,true
 admin,extra=24/measurement_end,holder_locks,holder_pids=24; each_16=true; total_advisory=384,holder_pids=24; each_16=true; total_advisory=384,true
 admin,extra=24/cleanup,holder_cleanup,holder_sessions=0; total_advisory=0,holder_sessions=0; total_advisory=0; waited_ms=23,true

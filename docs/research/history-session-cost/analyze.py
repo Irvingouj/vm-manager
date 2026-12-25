@@ -10,7 +10,7 @@ import json
 import math
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
@@ -238,25 +238,58 @@ def main():
             "combos": {f"{t}/{m}": len(v) for (t, m), v in sorted(combos.items())},
         }
 
-    required_checks = {
-        "holder_locks",
-        "holder_cleanup",
-        "track_functions",
-        "main_runtime_before",
-        "same_backend",
-        "fresh_runtime_before_zero",
-        "admin_blocks",
-        "admin_pid_and_tracking",
+    expected_checks = {
+        (scope, f"extra={extra}/{phase}", check)
+        for scope, phases in (
+            (
+                "product",
+                (
+                    ("start", "holder_locks"),
+                    ("start", "track_functions"),
+                    ("start", "main_runtime_before"),
+                    ("main", "same_backend"),
+                    ("fresh", "fresh_runtime_before_zero"),
+                    ("measurement_end", "holder_locks"),
+                    ("cleanup", "holder_cleanup"),
+                ),
+            ),
+            (
+                "admin",
+                (
+                    ("start", "holder_locks"),
+                    ("start", "track_functions"),
+                    ("measurement", "admin_blocks"),
+                    ("measurement", "admin_pid_and_tracking"),
+                    ("measurement_end", "holder_locks"),
+                    ("cleanup", "holder_cleanup"),
+                ),
+            ),
+        )
+        for extra in ("0", "24")
+        for phase, check in phases
     }
-    seen_checks = set()
-    for r in checks:
-        seen_checks.add(r["check"])
-        if r["pass"] != "true":
-            check_problems.append(f"failed check row: {r}")
-    missing_checks = required_checks - seen_checks
+    assert len(expected_checks) == 26
+    check_keys = [(r.get("scope"), r.get("phase"), r.get("check")) for r in checks]
+    check_counts = Counter(check_keys)
+    duplicate_checks = sorted(k for k, count in check_counts.items() if count > 1)
+    missing_checks = sorted(expected_checks - set(check_keys))
+    unexpected_checks = sorted(set(check_keys) - expected_checks)
+    if len(checks) != len(expected_checks):
+        check_problems.append(
+            f"check row count {len(checks)} != {len(expected_checks)}"
+        )
+    if duplicate_checks:
+        check_problems.append(f"duplicate checks: {duplicate_checks}")
     if missing_checks:
-        check_problems.append(f"missing required checks: {sorted(missing_checks)}")
-    all_controls_ok = not check_problems
+        check_problems.append(f"missing checks: {missing_checks}")
+    if unexpected_checks:
+        check_problems.append(f"unexpected checks: {unexpected_checks}")
+    for r in checks:
+        if r.get("pass") != "true":
+            check_problems.append(f"failed check row: {r}")
+    all_controls_ok = not (
+        product_problems or admin_problems or schedule_problems or check_problems
+    )
 
     summary = {
         "product_rows": len(prod),

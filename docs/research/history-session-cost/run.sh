@@ -26,12 +26,18 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
 
 test_file=blackbox/tests/history_session_cost_probe.rs
-if [ -e "$test_file" ]; then
-  echo "refusing to overwrite existing $test_file" >&2
+# Atomic exclusive creation: ln fails if any target entry exists, so a
+# concurrent file, symlink or directory cannot be overwritten or replaced.
+src=docs/research/history-session-cost/history_session_cost_probe.rs
+if ! ln -T -- "$src" "$test_file" 2>/dev/null; then
+  if [ -e "$test_file" ] || [ -L "$test_file" ]; then
+    echo "refusing to overwrite existing $test_file" >&2
+  else
+    echo "could not create $test_file" >&2
+  fi
   exit 2
 fi
-cp docs/research/history-session-cost/history_session_cost_probe.rs "$test_file"
-cleanup() { rm -f "$test_file"; }
+cleanup() { rm -f -- "$test_file"; }
 trap cleanup EXIT
 
 unset VIBE_BIN

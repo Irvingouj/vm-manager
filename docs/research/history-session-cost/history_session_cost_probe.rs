@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use blackbox::history::APP;
@@ -16,6 +16,10 @@ use blackbox::wait;
 const ROUNDS: usize = 12;
 const LOCK_HOLDERS: [usize; 2] = [0, 24];
 const LOCKS_PER_HOLDER: i64 = 16;
+
+fn rounds_i64() -> i64 {
+    i64::try_from(ROUNDS).expect("rounds fit i64")
+}
 
 fn migration() -> Migration {
     Migration::new(
@@ -147,16 +151,14 @@ fn parse_finite(value: &str, what: &str) -> f64 {
     v
 }
 
-fn parse_values(text: &str, what: &str, nonnegative: bool) -> Vec<f64> {
+fn parse_nonnegative_values(text: &str, what: &str) -> Vec<f64> {
     text.split(',')
-        .map(|v| {
-            if nonnegative {
-                parse_finite_nonnegative(v, what)
-            } else {
-                parse_finite(v, what)
-            }
-        })
+        .map(|v| parse_finite_nonnegative(v, what))
         .collect()
+}
+
+fn parse_values(text: &str, what: &str) -> Vec<f64> {
+    text.split(',').map(|v| parse_finite(v, what)).collect()
 }
 
 fn parse_sample(text: &str) -> Sample {
@@ -175,21 +177,19 @@ fn parse_sample(text: &str) -> Sample {
         calls.push(counts);
     }
     assert_eq!(calls.len(), 3, "expected three calls in {text:?}");
+    let joined_diffs = parts[10..13].join(",");
     let sample = Sample {
         pid: parts[0].to_owned(),
         xid: parts[1].to_owned(),
         extra_before: parts[2].to_owned(),
         baseline_us: parse_finite_nonnegative(parts[3], "baseline_us"),
         repeat_us: parse_finite_nonnegative(parts[4], "repeat_us"),
-        updates: parse_values(parts[5], "update_us", true),
-        reads: parse_values(parts[6], "read_us", true),
-        attached: parse_values(parts[7], "attached_us", true),
-        nested: parse_values(parts[8], "nested_key_us", true),
+        updates: parse_nonnegative_values(parts[5], "update_us"),
+        reads: parse_nonnegative_values(parts[6], "read_us"),
+        attached: parse_nonnegative_values(parts[7], "attached_us"),
+        nested: parse_nonnegative_values(parts[8], "nested_key_us"),
         calls,
-        diffs: {
-            let joined = parts[10..13].join(",");
-            parse_values(&joined, "attached_diff", false)
-        },
+        diffs: parse_values(&joined_diffs, "attached_diff"),
     };
     assert_eq!(sample.updates.len(), 3);
     assert_eq!(sample.reads.len(), 3);
@@ -220,70 +220,196 @@ fn before_for(turn: i64, extra: usize) -> i64 {
     }
 }
 
-fn record_check(
-    checks: &mut File,
-    scope: &str,
-    phase: &str,
-    check: &str,
-    expected: &str,
-    observed: &str,
-    pass: bool,
-) {
-    writeln!(
-        checks,
-        "{scope},{phase},{check},{expected},{observed},{}",
-        if pass { "true" } else { "false" }
-    )
-    .unwrap();
-    assert!(
-        pass,
-        "control failed: {scope}/{phase}/{check}: expected {expected}, observed {observed}"
-    );
+struct Outputs {
+    product: File,
+    admin: File,
+    schedule: File,
+    checks: File,
 }
 
-fn write_product_row(
-    f: &mut File,
-    extra: usize,
-    condition: &str,
-    round: i64,
-    turn: i64,
-    order: i64,
-    sample: &Sample,
-) {
-    let mut cols: Vec<String> = vec![
-        "product".to_owned(),
-        extra.to_string(),
-        condition.to_owned(),
-        round.to_string(),
-        turn.to_string(),
-        order.to_string(),
-        sample.pid.clone(),
-        sample.xid.clone(),
-        sample.extra_before.clone(),
-        format!("{:.4}", sample.baseline_us),
-        format!("{:.4}", sample.repeat_us),
-    ];
-    for i in 0..3 {
-        cols.push(format!("{:.4}", sample.updates[i]));
-    }
-    for i in 0..3 {
-        cols.push(format!("{:.4}", sample.reads[i]));
-    }
-    for i in 0..3 {
-        cols.push(format!("{:.4}", sample.attached[i]));
-    }
-    for i in 0..3 {
-        cols.push(format!("{:.4}", sample.nested[i]));
-    }
-    for call in &sample.calls {
-        for v in call {
-            cols.push(v.to_string());
+impl Outputs {
+    fn create(out: &Path) -> Self {
+        let mut checks = File::create(out.join("checks.csv")).unwrap();
+        writeln!(checks, "scope,phase,check,expected,observed,pass").unwrap();
+        let mut product = File::create(out.join("product_raw.csv")).unwrap();
+        writeln!(
+            product,
+            "arm,extra,condition,round,turn,order,backend_pid,xid,extra_before,baseline_us,repeat_us,update1_us,update2_us,update3_us,read1_us,read2_us,read3_us,attached1_us,attached2_us,attached3_us,key1_us,key2_us,key3_us,attached_calls_1,key_calls_1,capture_calls_1,attached_calls_2,key_calls_2,capture_calls_2,attached_calls_3,key_calls_3,capture_calls_3,attached1_minus2,attached1_minus3,attached2_minus3"
+        )
+        .unwrap();
+        let mut admin = File::create(out.join("admin_raw.csv")).unwrap();
+        writeln!(
+            admin,
+            "arm,extra,target,mode,round,order,combo_index,backend_pid,call_index,calls_before,calls_after,time_before_ms,time_after_ms,calls_delta,time_delta_ms,call_us"
+        )
+        .unwrap();
+        let mut schedule = File::create(out.join("schedule.csv")).unwrap();
+        writeln!(
+            schedule,
+            "arm,extra,global_seq,round,position,combo_index,target,mode,previous_mode,setup_calls"
+        )
+        .unwrap();
+        Self {
+            product,
+            admin,
+            schedule,
+            checks,
         }
     }
-    for d in &sample.diffs {
-        cols.push(format!("{:.4}", d));
+
+    fn check(
+        &mut self,
+        scope: &str,
+        phase: &str,
+        check: &str,
+        expected: &str,
+        observed: &str,
+        pass: bool,
+    ) {
+        writeln!(
+            self.checks,
+            "{scope},{phase},{check},{expected},{observed},{}",
+            if pass { "true" } else { "false" }
+        )
+        .unwrap();
+        assert!(
+            pass,
+            "control failed: {scope}/{phase}/{check}: expected {expected}, observed {observed}"
+        );
     }
-    writeln!(f, "{}", cols.join(",")).unwrap();
+
+    fn product_row(
+        &mut self,
+        extra: usize,
+        condition: &str,
+        round: i64,
+        turn: i64,
+        order: i64,
+        sample: &Sample,
+    ) {
+        let mut cols: Vec<String> = vec![
+            "product".to_owned(),
+            extra.to_string(),
+            condition.to_owned(),
+            round.to_string(),
+            turn.to_string(),
+            order.to_string(),
+            sample.pid.clone(),
+            sample.xid.clone(),
+            sample.extra_before.clone(),
+            format!("{:.4}", sample.baseline_us),
+            format!("{:.4}", sample.repeat_us),
+        ];
+        for i in 0..3 {
+            cols.push(format!("{:.4}", sample.updates[i]));
+        }
+        for i in 0..3 {
+            cols.push(format!("{:.4}", sample.reads[i]));
+        }
+        for i in 0..3 {
+            cols.push(format!("{:.4}", sample.attached[i]));
+        }
+        for i in 0..3 {
+            cols.push(format!("{:.4}", sample.nested[i]));
+        }
+        for call in &sample.calls {
+            for v in call {
+                cols.push(v.to_string());
+            }
+        }
+        for d in &sample.diffs {
+            cols.push(format!("{:.4}", d));
+        }
+        writeln!(self.product, "{}", cols.join(",")).unwrap();
+    }
+
+    fn admin_row(
+        &mut self,
+        extra: usize,
+        target: AdminTarget,
+        mode: Mode,
+        round: i64,
+        pos: i64,
+        combo_index: usize,
+        admin_pid: &str,
+        call_index: i64,
+        calls_before: i64,
+        calls_after: i64,
+        time_before_ms: f64,
+        time_after_ms: f64,
+        dc: i64,
+        dt: f64,
+        call_us: f64,
+    ) {
+        writeln!(
+            self.admin,
+            "admin,{extra},{},{},{round},{pos},{combo_index},{admin_pid},{call_index},{calls_before},{calls_after},{time_before_ms:.6},{time_after_ms:.6},{dc},{dt:.6},{call_us:.4}",
+            target.name(),
+            mode.name()
+        )
+        .unwrap();
+    }
+
+    fn verify_holders(
+        &mut self,
+        admin: &Sql,
+        holders: &[LockHolder],
+        extra: usize,
+        scope: &str,
+        phase: &str,
+    ) {
+        let by_pid = advisory_locks_by_pid(admin);
+        let expected_pids: BTreeSet<i64> = holders.iter().map(|h| h.pid).collect();
+        let actual_pids: BTreeSet<i64> = by_pid.keys().copied().collect();
+        let each_sixteen = holders
+            .iter()
+            .all(|h| by_pid.get(&h.pid).copied() == Some(LOCKS_PER_HOLDER));
+        let expected_total = i64::try_from(extra).expect("extra fits i64") * LOCKS_PER_HOLDER;
+        let total: i64 = by_pid.values().sum();
+        let observed = format!(
+            "holder_pids={}; each_16={each_sixteen}; total_advisory={total}",
+            actual_pids.len()
+        );
+        let expected = format!(
+            "holder_pids={}; each_16=true; total_advisory={expected_total}",
+            expected_pids.len()
+        );
+        self.check(
+            scope,
+            phase,
+            "holder_locks",
+            &expected,
+            &observed,
+            actual_pids == expected_pids && each_sixteen && total == expected_total,
+        );
+    }
+
+    fn release_holders(&mut self, holders: Vec<LockHolder>, admin: &Sql, scope: &str, phase: &str) {
+        let pids: Vec<i64> = holders.iter().map(|h| h.pid).collect();
+        for holder in &holders {
+            holder.sql.batch("ROLLBACK");
+        }
+        drop(holders);
+        let started = Instant::now();
+        let clean =
+            wait::eventually_every(Duration::from_secs(10), Duration::from_millis(20), || {
+                holder_session_count(admin, &pids) == 0 && advisory_lock_total(admin) == 0
+            });
+        let elapsed_ms = started.elapsed().as_millis();
+        let sessions = holder_session_count(admin, &pids);
+        let advisory = advisory_lock_total(admin);
+        let observed = format!(
+            "holder_sessions={sessions}; total_advisory={advisory}; waited_ms={elapsed_ms}"
+        );
+        self.check(
+            scope,
+            phase,
+            "holder_cleanup",
+            "holder_sessions=0; total_advisory=0",
+            &observed,
+            clean,
+        );
+    }
 }
 
 struct LockHolder {
@@ -359,74 +485,6 @@ fn holder_session_count(admin: &Sql, pids: &[i64]) -> i64 {
         .expect("holder session count integer")
 }
 
-fn verify_holders(
-    admin: &Sql,
-    holders: &[LockHolder],
-    extra: usize,
-    checks: &mut File,
-    scope: &str,
-    phase: &str,
-) {
-    let by_pid = advisory_locks_by_pid(admin);
-    let expected_pids: BTreeSet<i64> = holders.iter().map(|h| h.pid).collect();
-    let actual_pids: BTreeSet<i64> = by_pid.keys().copied().collect();
-    let each_sixteen = holders
-        .iter()
-        .all(|h| by_pid.get(&h.pid).copied() == Some(LOCKS_PER_HOLDER));
-    let expected_total = i64::try_from(extra).expect("extra fits i64") * LOCKS_PER_HOLDER;
-    let total: i64 = by_pid.values().sum();
-    let pids_ok = actual_pids == expected_pids;
-    let observed = format!(
-        "holder_pids={}; each_16={each_sixteen}; total_advisory={total}",
-        actual_pids.len()
-    );
-    let expected = format!(
-        "holder_pids={}; each_16=true; total_advisory={expected_total}",
-        expected_pids.len()
-    );
-    record_check(
-        checks,
-        scope,
-        phase,
-        "holder_locks",
-        &expected,
-        &observed,
-        pids_ok && each_sixteen && total == expected_total,
-    );
-}
-
-fn release_holders(
-    holders: Vec<LockHolder>,
-    admin: &Sql,
-    checks: &mut File,
-    scope: &str,
-    phase: &str,
-) {
-    let pids: Vec<i64> = holders.iter().map(|h| h.pid).collect();
-    for holder in &holders {
-        holder.sql.batch("ROLLBACK");
-    }
-    drop(holders);
-    let started = Instant::now();
-    let clean = wait::eventually_every(Duration::from_secs(10), Duration::from_millis(20), || {
-        holder_session_count(admin, &pids) == 0 && advisory_lock_total(admin) == 0
-    });
-    let elapsed_ms = started.elapsed().as_millis();
-    let sessions = holder_session_count(admin, &pids);
-    let advisory = advisory_lock_total(admin);
-    let observed =
-        format!("holder_sessions={sessions}; total_advisory={advisory}; waited_ms={elapsed_ms}");
-    record_check(
-        checks,
-        scope,
-        phase,
-        "holder_cleanup",
-        "holder_sessions=0; total_advisory=0",
-        &observed,
-        clean,
-    );
-}
-
 #[derive(Clone, Copy, Debug)]
 enum AdminTarget {
     Key,
@@ -457,6 +515,178 @@ impl Mode {
             Self::DiscardAll => "discard_all",
         }
     }
+}
+
+struct AdminTally {
+    blocks: usize,
+    discard_all_blocks: usize,
+    separate_after_commit: usize,
+    pid_stable: bool,
+}
+
+fn enable_tracking(db: &OwnDatabase, sql: &Sql) -> String {
+    sql.batch(&format!(
+        "ALTER DATABASE \"{}\" SET track_functions='all'",
+        db.name
+    ));
+    db.superuser()
+        .value("SHOW track_functions")
+        .unwrap_or_else(|| "none".to_owned())
+}
+
+fn runtime_sessions_before(db: &OwnDatabase) -> String {
+    db.superuser()
+        .value(&format!(
+            "SELECT count(*)::text FROM pg_catalog.pg_stat_activity
+              WHERE datname={} AND usename={} AND pid <> pg_backend_pid()",
+            literal(&db.name),
+            literal(&db.runtime)
+        ))
+        .unwrap()
+}
+
+fn run_product_same_backend(out: &mut Outputs, extra: usize) -> OwnDatabase {
+    let main_own = Own::start();
+    let main_db = main_own.install(APP, &[migration()]);
+    let main_sql = main_db.superuser();
+    let tracking = enable_tracking(&main_db, &main_sql);
+    out.check(
+        "product",
+        &format!("extra={extra}/start"),
+        "track_functions",
+        "all",
+        &tracking,
+        tracking == "all",
+    );
+    install_probe(&main_sql, &main_db.runtime);
+    let runtime_before = runtime_sessions_before(&main_db);
+    out.check(
+        "product",
+        &format!("extra={extra}/start"),
+        "main_runtime_before",
+        "0",
+        &runtime_before,
+        runtime_before == "0",
+    );
+
+    let user = alice();
+    let last_turn = rounds_i64();
+    let mut main_pid: Option<String> = None;
+    let mut main_xids: HashSet<String> = HashSet::new();
+    for turn in -1i64..=last_turn {
+        let sample = product_request(&main_own, &main_sql, &user, before_for(turn, extra));
+        if turn < 1 {
+            if let Some(pid) = &main_pid {
+                assert_eq!(pid, &sample.pid, "main warm-up pid changed");
+            } else {
+                main_pid = Some(sample.pid.clone());
+            }
+            out.product_row(extra, "warmup", turn, turn, 0, &sample);
+        } else {
+            assert_eq!(
+                Some(&sample.pid),
+                main_pid.as_ref(),
+                "instrument cannot prove the same backend across main transactions"
+            );
+            assert!(
+                main_xids.insert(sample.xid.clone()),
+                "xid repeated across distinct main requests: {}",
+                sample.xid
+            );
+            out.product_row(extra, "same_backend", turn, turn, 0, &sample);
+        }
+    }
+    let main_row1 = main_sql
+        .value("SELECT v::text FROM public.items WHERE id=1")
+        .unwrap();
+    let main_expected_row1 = i64::try_from(ROUNDS + 2).expect("rounds fit i64") * 3;
+    let main_pid_text = main_pid.expect("main warm-up pid");
+    out.check(
+        "product",
+        &format!("extra={extra}/main"),
+        "same_backend",
+        &format!("pid={main_pid_text}; distinct_xids={ROUNDS}; row1_v={main_expected_row1}"),
+        &format!(
+            "pid={main_pid_text}; distinct_xids={}; row1_v={main_row1}",
+            main_xids.len()
+        ),
+        main_xids.len() == ROUNDS && main_row1 == main_expected_row1.to_string(),
+    );
+    drop(main_sql);
+    drop(main_own);
+    main_db
+}
+
+fn run_product_fresh(out: &mut Outputs, extra: usize) {
+    let user = alice();
+    let last_turn = rounds_i64();
+    let mut fresh_zero = 0usize;
+    let mut fresh_pids = BTreeSet::new();
+    for round in 0i64..last_turn {
+        let fresh = Own::start();
+        let db = fresh.install(APP, &[migration()]);
+        let sql = db.superuser();
+        let tracking = enable_tracking(&db, &sql);
+        assert_eq!(tracking, "all", "track_functions not active for fresh run");
+        install_probe(&sql, &db.runtime);
+        let runtime_before = runtime_sessions_before(&db);
+        assert_eq!(
+            runtime_before, "0",
+            "fresh run {round} unexpectedly already has a runtime session"
+        );
+        fresh_zero += 1;
+        let sample = product_request(&fresh, &sql, &user, before_for(round, extra));
+        fresh_pids.insert(sample.pid.clone());
+        out.product_row(extra, "fresh_backend", round, 0, round, &sample);
+        drop(sql);
+        drop(fresh);
+    }
+    out.check(
+        "product",
+        &format!("extra={extra}/fresh"),
+        "fresh_runtime_before_zero",
+        &format!("runs={last_turn}; zero={last_turn}"),
+        &format!(
+            "runs={last_turn}; zero={fresh_zero}; observed_distinct_pids={}",
+            fresh_pids.len()
+        ),
+        fresh_zero == usize::try_from(last_turn).expect("rounds fit usize"),
+    );
+}
+
+fn run_product_extra(out: &mut Outputs, admin_view: &Sql, extra: usize) -> OwnDatabase {
+    let holders = open_lock_holders(extra);
+    out.verify_holders(
+        admin_view,
+        &holders,
+        extra,
+        "product",
+        &format!("extra={extra}/start"),
+    );
+    let main_db = run_product_same_backend(out, extra);
+    run_product_fresh(out, extra);
+    out.verify_holders(
+        admin_view,
+        &holders,
+        extra,
+        "product",
+        &format!("extra={extra}/measurement_end"),
+    );
+    out.release_holders(
+        holders,
+        admin_view,
+        "product",
+        &format!("extra={extra}/cleanup"),
+    );
+    main_db
+}
+
+fn run_product_arm(out: &mut Outputs, admin_view: &Sql) -> OwnDatabase {
+    let mut admin_db: Option<OwnDatabase> = None;
+    for extra in LOCK_HOLDERS {
+        admin_db = Some(run_product_extra(out, admin_view, extra));
+    }
+    admin_db.expect("at least one product database")
 }
 
 fn call_target(sql: &Sql, target: AdminTarget) {
@@ -497,228 +727,91 @@ fn target_stats(sql: &Sql, target: AdminTarget) -> (i64, f64) {
     (calls, time)
 }
 
-fn main_test() {
-    let out = PathBuf::from(
-        std::env::var("SESSION_COST_OUT")
-            .expect("SESSION_COST_OUT must name an empty output directory"),
-    );
-    fs::create_dir_all(&out).expect("create output directory");
-    assert!(
-        fs::read_dir(&out)
-            .expect("read output directory")
-            .next()
-            .is_none(),
-        "SESSION_COST_OUT must be empty"
-    );
-
-    let mut checks = File::create(out.join("checks.csv")).unwrap();
-    writeln!(checks, "scope,phase,check,expected,observed,pass").unwrap();
-    let mut product = File::create(out.join("product_raw.csv")).unwrap();
-    let mut admin_csv = File::create(out.join("admin_raw.csv")).unwrap();
-    let mut schedule = File::create(out.join("schedule.csv")).unwrap();
-    let mut server_info = File::create(out.join("server_info.txt")).unwrap();
-
-    writeln!(
-        product,
-        "arm,extra,condition,round,turn,order,backend_pid,xid,extra_before,baseline_us,repeat_us,update1_us,update2_us,update3_us,read1_us,read2_us,read3_us,attached1_us,attached2_us,attached3_us,key1_us,key2_us,key3_us,attached_calls_1,key_calls_1,capture_calls_1,attached_calls_2,key_calls_2,capture_calls_2,attached_calls_3,key_calls_3,capture_calls_3,attached1_minus2,attached1_minus3,attached2_minus3"
-    )
-    .unwrap();
-    writeln!(
-        admin_csv,
-        "arm,extra,target,mode,round,order,combo_index,backend_pid,call_index,calls_before,calls_after,time_before_ms,time_after_ms,calls_delta,time_delta_ms,call_us"
-    )
-    .unwrap();
-    writeln!(
-        schedule,
-        "arm,extra,global_seq,round,position,combo_index,target,mode,previous_mode,setup_calls"
-    )
-    .unwrap();
-
-    let admin_view = Sql::connect(&shared().url("postgres")).expect("admin view connect");
-    let version = admin_view.value("SHOW server_version").unwrap();
-    let version_num = admin_view.value("SHOW server_version_num").unwrap();
-    let superuser = admin_view.value("SELECT current_user::text").unwrap();
-    writeln!(server_info, "server_version={version}").unwrap();
-    writeln!(server_info, "server_version_num={version_num}").unwrap();
-    writeln!(server_info, "admin_observer_role={superuser}").unwrap();
-
-    let mut admin_db: Option<OwnDatabase> = None;
-    let user = alice();
-
-    // A: real product path, 0 and 24 idle lock-holder sessions.
-    for extra in LOCK_HOLDERS {
-        let holders = open_lock_holders(extra);
-        verify_holders(
-            &admin_view,
-            &holders,
-            extra,
-            &mut checks,
-            "product",
-            &format!("extra={extra}/start"),
-        );
-
-        let main_own = Own::start();
-        let main_db = main_own.install(APP, &[migration()]);
-        let main_sql = main_db.superuser();
-        main_sql.batch(&format!(
-            "ALTER DATABASE \"{}\" SET track_functions='all'",
-            main_db.name
-        ));
-        let tracking = main_db.superuser().value("SHOW track_functions");
-        record_check(
-            &mut checks,
-            "product",
-            &format!("extra={extra}/start"),
-            "track_functions",
-            "all",
-            tracking.as_deref().unwrap_or("none"),
-            tracking.as_deref() == Some("all"),
-        );
-        install_probe(&main_sql, &main_db.runtime);
-        let runtime_before = main_db
-            .superuser()
-            .value(&format!(
-                "SELECT count(*)::text FROM pg_catalog.pg_stat_activity
-                  WHERE datname={} AND usename={} AND pid <> pg_backend_pid()",
-                literal(&main_db.name),
-                literal(&main_db.runtime)
-            ))
-            .unwrap();
-        record_check(
-            &mut checks,
-            "product",
-            &format!("extra={extra}/start"),
-            "main_runtime_before",
-            "0",
-            &runtime_before,
-            runtime_before == "0",
-        );
-
-        let mut main_pid: Option<String> = None;
-        let mut main_xids: HashSet<String> = HashSet::new();
-        let last_turn = i64::try_from(ROUNDS).expect("rounds fit i64");
-        for turn in -1i64..=last_turn {
-            let before = before_for(turn, extra);
-            let sample = product_request(&main_own, &main_sql, &user, before);
-            if turn < 1 {
-                if let Some(pid) = &main_pid {
-                    assert_eq!(pid, &sample.pid, "main warm-up pid changed");
-                } else {
-                    main_pid = Some(sample.pid.clone());
-                }
-                write_product_row(&mut product, extra, "warmup", turn, turn, 0, &sample);
-            } else {
-                let want = main_pid.as_ref().expect("warm-up pid");
-                assert_eq!(
-                    &sample.pid, want,
-                    "instrument cannot prove the same backend across main transactions"
-                );
-                assert!(
-                    main_xids.insert(sample.xid.clone()),
-                    "xid repeated across distinct main requests: {}",
-                    sample.xid
-                );
-                write_product_row(&mut product, extra, "same_backend", turn, turn, 0, &sample);
-            }
-        }
-        let main_row1 = main_sql
-            .value("SELECT v::text FROM public.items WHERE id=1")
-            .unwrap();
-        let main_expected_row1 = i64::try_from(ROUNDS + 2).expect("rounds fit i64") * 3;
-        let main_pid_text = main_pid.clone().expect("warm-up pid");
-        record_check(
-            &mut checks,
-            "product",
-            &format!("extra={extra}/main"),
-            "same_backend",
-            &format!("pid={main_pid_text}; distinct_xids={ROUNDS}; row1_v={main_expected_row1}"),
-            &format!(
-                "pid={}; distinct_xids={}; row1_v={main_row1}",
-                main_pid_text,
-                main_xids.len()
-            ),
-            main_xids.len() == ROUNDS && main_row1 == main_expected_row1.to_string(),
-        );
-        admin_db = Some(main_db.clone());
-        drop(main_sql);
-        drop(main_own);
-
-        // Fresh phase: 12 isolated program/pool runs, no pg_terminate_backend.
-        let mut fresh_pids = BTreeSet::new();
-        let mut fresh_zero = 0usize;
-        for round in 0i64..last_turn {
-            let fresh = Own::start();
-            let db = fresh.install(APP, &[migration()]);
-            let sql = db.superuser();
-            sql.batch(&format!(
-                "ALTER DATABASE \"{}\" SET track_functions='all'",
-                db.name
-            ));
-            let tracking = db.superuser().value("SHOW track_functions");
-            assert_eq!(
-                tracking.as_deref(),
-                Some("all"),
-                "track_functions not active for fresh run"
-            );
-            install_probe(&sql, &db.runtime);
-            let runtime_before = db
-                .superuser()
-                .value(&format!(
-                    "SELECT count(*)::text FROM pg_catalog.pg_stat_activity
-                      WHERE datname={} AND usename={} AND pid <> pg_backend_pid()",
-                    literal(&db.name),
-                    literal(&db.runtime)
-                ))
-                .unwrap();
-            assert_eq!(
-                runtime_before, "0",
-                "fresh run {round} unexpectedly already has a runtime session"
-            );
-            fresh_zero += 1;
-            let sample = product_request(&fresh, &sql, &user, before_for(round, extra));
-            fresh_pids.insert(sample.pid.clone());
-            write_product_row(
-                &mut product,
-                extra,
-                "fresh_backend",
-                round,
-                0,
-                round,
-                &sample,
-            );
-            drop(sql);
-            drop(fresh);
-        }
-        record_check(
-            &mut checks,
-            "product",
-            &format!("extra={extra}/fresh"),
-            "fresh_runtime_before_zero",
-            &format!("runs={last_turn}; zero={last_turn}"),
-            &format!(
-                "runs={last_turn}; zero={fresh_zero}; observed_distinct_pids={}",
-                fresh_pids.len()
-            ),
-            fresh_zero == usize::try_from(last_turn).expect("rounds fit usize"),
-        );
-        verify_holders(
-            &admin_view,
-            &holders,
-            extra,
-            &mut checks,
-            "product",
-            &format!("extra={extra}/measurement_end"),
-        );
-        release_holders(
-            holders,
-            &admin_view,
-            &mut checks,
-            "product",
-            &format!("extra={extra}/cleanup"),
-        );
+fn warm_target(admin: &Sql, target: AdminTarget) {
+    admin.batch("BEGIN");
+    for _ in 0..3 {
+        call_target(admin, target);
     }
+    admin.batch("COMMIT");
+}
 
-    let admin_db = admin_db.expect("at least one product database");
+fn reset_after_commit(admin: &Sql, mode: Mode) {
+    // The client sends each mode statement as its own request only after the
+    // preceding COMMIT reply arrived (and DISCARD ALL cannot run inside a
+    // transaction block). An unassigned xid is not proof: a transaction that
+    // has not allocated one yet also has none.
+    match mode {
+        Mode::NoReset => {}
+        Mode::DiscardPlans => {
+            admin.batch("DISCARD PLANS");
+        }
+        Mode::DiscardAll => {
+            admin.batch("DISCARD ALL");
+            let tf = admin.value("SHOW track_functions");
+            assert_eq!(
+                tf.as_deref(),
+                Some("all"),
+                "DISCARD ALL changed track_functions"
+            );
+        }
+    }
+}
+
+fn measure_admin_transaction(
+    out: &mut Outputs,
+    admin: &Sql,
+    extra: usize,
+    target: AdminTarget,
+    mode: Mode,
+    round: i64,
+    pos: i64,
+    combo_index: usize,
+    admin_pid: &str,
+) {
+    admin.batch("BEGIN");
+    let (mut prev_calls, mut prev_time) = target_stats(admin, target);
+    for call_index in 1i64..=3 {
+        call_target(admin, target);
+        let (calls, time) = target_stats(admin, target);
+        let dc = calls - prev_calls;
+        let dt = time - prev_time;
+        assert_eq!(
+            dc, 1,
+            "admin {target:?} {mode:?} round {round} call {call_index}: calls delta {dc}"
+        );
+        assert!(
+            dt.is_finite() && dt >= 0.0,
+            "admin {target:?} {mode:?} round {round} call {call_index}: invalid time delta {dt}"
+        );
+        let call_us = dt * 1000.0;
+        assert!(
+            call_us.is_finite() && call_us >= 0.0,
+            "admin call_us must be finite and non-negative"
+        );
+        out.admin_row(
+            extra,
+            target,
+            mode,
+            round,
+            pos,
+            combo_index,
+            admin_pid,
+            call_index,
+            prev_calls,
+            calls,
+            prev_time,
+            time,
+            dc,
+            dt,
+            call_us,
+        );
+        prev_calls = calls;
+        prev_time = time;
+    }
+    admin.batch("COMMIT");
+}
+
+fn run_admin_blocks(out: &mut Outputs, admin: &Sql, admin_pid: &str, extra: usize) -> AdminTally {
     let combos: [(AdminTarget, Mode); 6] = [
         (AdminTarget::Key, Mode::NoReset),
         (AdminTarget::Guard, Mode::NoReset),
@@ -727,180 +820,182 @@ fn main_test() {
         (AdminTarget::Key, Mode::DiscardAll),
         (AdminTarget::Guard, Mode::DiscardAll),
     ];
-
-    // B: independent admin session, no identity/keys/vm.attached.
-    let last_turn = i64::try_from(ROUNDS).expect("rounds fit i64");
-    for extra in LOCK_HOLDERS {
-        let holders = open_lock_holders(extra);
-        verify_holders(
-            &admin_view,
-            &holders,
-            extra,
-            &mut checks,
-            "admin",
-            &format!("extra={extra}/start"),
-        );
-        let admin = admin_db.superuser();
-        let admin_pid = admin
-            .value("SELECT pg_catalog.pg_backend_pid()::text")
+    let last_turn = rounds_i64();
+    let mut previous_mode = "none";
+    let mut tally = AdminTally {
+        blocks: 0,
+        discard_all_blocks: 0,
+        separate_after_commit: 0,
+        pid_stable: true,
+    };
+    for round in 0i64..last_turn {
+        for pos in 0i64..6 {
+            let rotated = (pos + round * 5).rem_euclid(6);
+            let combo_index = usize::try_from(rotated).expect("combo index");
+            let (target, mode) = combos[combo_index];
+            writeln!(
+                out.schedule,
+                "admin,{extra},{},{round},{pos},{combo_index},{},{},{previous_mode},3",
+                round * 6 + pos + 1,
+                target.name(),
+                mode.name()
+            )
             .unwrap();
-        let tracking = admin.value("SHOW track_functions");
-        record_check(
-            &mut checks,
-            "admin",
-            &format!("extra={extra}/start"),
-            "track_functions",
-            "all",
-            tracking.as_deref().unwrap_or("none"),
-            tracking.as_deref() == Some("all"),
-        );
+            previous_mode = mode.name();
 
-        let mut previous_mode = "none";
-        let mut blocks = 0usize;
-        let mut outside_tx = 0usize;
-        let mut discard_all_tracking = 0usize;
-        let mut pid_stable = true;
-        for round in 0i64..last_turn {
-            for pos in 0i64..6 {
-                let rotated = (pos + round * 5).rem_euclid(6);
-                let combo_index = usize::try_from(rotated).expect("combo index");
-                let (target, mode) = combos[combo_index];
-                let global_seq = round * 6 + pos + 1;
-                writeln!(
-                    schedule,
-                    "admin,{extra},{global_seq},{round},{pos},{combo_index},{},{},{previous_mode},3",
-                    target.name(),
-                    mode.name()
-                )
-                .unwrap();
-                previous_mode = mode.name();
-
-                admin.batch("BEGIN");
-                for _ in 0..3 {
-                    call_target(&admin, target);
-                }
-                admin.batch("COMMIT");
-                let outside =
-                    admin.value("SELECT pg_catalog.pg_current_xact_id_if_assigned() IS NULL");
-                assert_eq!(
-                    outside.as_deref(),
-                    Some("t"),
-                    "reset must be outside a transaction"
-                );
-                outside_tx += 1;
-                match mode {
-                    Mode::NoReset => {}
-                    Mode::DiscardPlans => {
-                        admin.batch("DISCARD PLANS");
-                    }
-                    Mode::DiscardAll => {
-                        admin.batch("DISCARD ALL");
-                        let tf = admin.value("SHOW track_functions");
-                        assert_eq!(
-                            tf.as_deref(),
-                            Some("all"),
-                            "DISCARD ALL changed track_functions"
-                        );
-                        discard_all_tracking += 1;
-                    }
-                }
-                let pid_after_mode = admin
-                    .value("SELECT pg_catalog.pg_backend_pid()::text")
-                    .unwrap();
-                if pid_after_mode != admin_pid {
-                    pid_stable = false;
-                }
-                assert_eq!(pid_after_mode, admin_pid, "admin backend pid changed");
-
-                admin.batch("BEGIN");
-                let (mut prev_calls, mut prev_time) = target_stats(&admin, target);
-                for call_index in 1i64..=3 {
-                    call_target(&admin, target);
-                    let (calls, time) = target_stats(&admin, target);
-                    let dc = calls - prev_calls;
-                    let dt = time - prev_time;
-                    assert_eq!(
-                        dc, 1,
-                        "admin {target:?} {mode:?} round {round} call {call_index}: calls delta {dc}"
-                    );
-                    assert!(
-                        dt.is_finite() && dt >= 0.0,
-                        "admin {target:?} {mode:?} round {round} call {call_index}: invalid time delta {dt}"
-                    );
-                    let call_us = dt * 1000.0;
-                    assert!(
-                        call_us.is_finite() && call_us >= 0.0,
-                        "admin call_us must be finite and non-negative"
-                    );
-                    writeln!(
-                        admin_csv,
-                        "admin,{extra},{},{},{round},{pos},{combo_index},{admin_pid},{call_index},{prev_calls},{calls},{prev_time:.6},{time:.6},{dc},{dt:.6},{call_us:.4}",
-                        target.name(),
-                        mode.name()
-                    )
-                    .unwrap();
-                    prev_calls = calls;
-                    prev_time = time;
-                }
-                admin.batch("COMMIT");
-                let pid_after = admin
-                    .value("SELECT pg_catalog.pg_backend_pid()::text")
-                    .unwrap();
-                if pid_after != admin_pid {
-                    pid_stable = false;
-                }
-                assert_eq!(
-                    pid_after, admin_pid,
-                    "admin backend pid changed after measurement"
-                );
-                blocks += 1;
+            warm_target(admin, target);
+            reset_after_commit(admin, mode);
+            if matches!(mode, Mode::DiscardAll) {
+                tally.discard_all_blocks += 1;
             }
+            tally.separate_after_commit += 1;
+            let pid_after_mode = admin
+                .value("SELECT pg_catalog.pg_backend_pid()::text")
+                .unwrap();
+            if pid_after_mode != admin_pid {
+                tally.pid_stable = false;
+            }
+            assert_eq!(pid_after_mode, admin_pid, "admin backend pid changed");
+
+            measure_admin_transaction(
+                out,
+                admin,
+                extra,
+                target,
+                mode,
+                round,
+                pos,
+                combo_index,
+                admin_pid,
+            );
+            let pid_after = admin
+                .value("SELECT pg_catalog.pg_backend_pid()::text")
+                .unwrap();
+            if pid_after != admin_pid {
+                tally.pid_stable = false;
+            }
+            assert_eq!(
+                pid_after, admin_pid,
+                "admin backend pid changed after measurement"
+            );
+            tally.blocks += 1;
         }
-        let expected_blocks = ROUNDS * 6;
-        record_check(
-            &mut checks,
-            "admin",
-            &format!("extra={extra}/measurement"),
-            "admin_blocks",
-            &format!(
-                "blocks={expected_blocks}; calls={}; outside_tx={expected_blocks}",
-                expected_blocks * 3
-            ),
-            &format!(
-                "blocks={blocks}; calls={}; outside_tx={outside_tx}",
-                blocks * 3
-            ),
-            blocks == expected_blocks && outside_tx == expected_blocks,
-        );
-        record_check(
-            &mut checks,
-            "admin",
-            &format!("extra={extra}/measurement"),
-            "admin_pid_and_tracking",
-            &format!(
-                "same_pid=true; discard_all_tracking={}",
-                expected_blocks / 3
-            ),
-            &format!("same_pid={pid_stable}; discard_all_tracking={discard_all_tracking}"),
-            pid_stable && discard_all_tracking == expected_blocks / 3,
-        );
-        verify_holders(
-            &admin_view,
-            &holders,
-            extra,
-            &mut checks,
-            "admin",
-            &format!("extra={extra}/measurement_end"),
-        );
-        drop(admin);
-        release_holders(
-            holders,
-            &admin_view,
-            &mut checks,
-            "admin",
-            &format!("extra={extra}/cleanup"),
-        );
     }
+    tally
+}
+
+fn run_admin_extra(out: &mut Outputs, admin_view: &Sql, admin_db: &OwnDatabase, extra: usize) {
+    let holders = open_lock_holders(extra);
+    out.verify_holders(
+        admin_view,
+        &holders,
+        extra,
+        "admin",
+        &format!("extra={extra}/start"),
+    );
+    let admin = admin_db.superuser();
+    let admin_pid = admin
+        .value("SELECT pg_catalog.pg_backend_pid()::text")
+        .unwrap();
+    let tracking = admin.value("SHOW track_functions");
+    out.check(
+        "admin",
+        &format!("extra={extra}/start"),
+        "track_functions",
+        "all",
+        tracking.as_deref().unwrap_or("none"),
+        tracking.as_deref() == Some("all"),
+    );
+
+    let tally = run_admin_blocks(out, &admin, &admin_pid, extra);
+    let expected_blocks = ROUNDS * 6;
+    out.check(
+        "admin",
+        &format!("extra={extra}/measurement"),
+        "admin_blocks",
+        &format!(
+            "blocks={expected_blocks}; calls={}; separate_after_commit={expected_blocks}",
+            expected_blocks * 3
+        ),
+        &format!(
+            "blocks={}; calls={}; separate_after_commit={}",
+            tally.blocks,
+            tally.blocks * 3,
+            tally.separate_after_commit
+        ),
+        tally.blocks == expected_blocks && tally.separate_after_commit == expected_blocks,
+    );
+    out.check(
+        "admin",
+        &format!("extra={extra}/measurement"),
+        "admin_pid_and_tracking",
+        &format!(
+            "same_pid=true; discard_all_tracking={}",
+            expected_blocks / 3
+        ),
+        &format!(
+            "same_pid={}; discard_all_tracking={}",
+            tally.pid_stable, tally.discard_all_blocks
+        ),
+        tally.pid_stable && tally.discard_all_blocks == expected_blocks / 3,
+    );
+    out.verify_holders(
+        admin_view,
+        &holders,
+        extra,
+        "admin",
+        &format!("extra={extra}/measurement_end"),
+    );
+    drop(admin);
+    out.release_holders(
+        holders,
+        admin_view,
+        "admin",
+        &format!("extra={extra}/cleanup"),
+    );
+}
+
+fn run_admin_arm(out: &mut Outputs, admin_view: &Sql, admin_db: &OwnDatabase) {
+    for extra in LOCK_HOLDERS {
+        run_admin_extra(out, admin_view, admin_db, extra);
+    }
+}
+
+fn open_output_dir() -> PathBuf {
+    let out_dir = PathBuf::from(
+        std::env::var("SESSION_COST_OUT")
+            .expect("SESSION_COST_OUT must name an empty output directory"),
+    );
+    fs::create_dir_all(&out_dir).expect("create output directory");
+    assert!(
+        fs::read_dir(&out_dir)
+            .expect("read output directory")
+            .next()
+            .is_none(),
+        "SESSION_COST_OUT must be empty"
+    );
+    out_dir
+}
+
+fn write_server_info(out_dir: &Path, admin_view: &Sql) {
+    let server_info = format!(
+        "server_version={}\nserver_version_num={}\nadmin_observer_role={}\n",
+        admin_view.value("SHOW server_version").unwrap(),
+        admin_view.value("SHOW server_version_num").unwrap(),
+        admin_view.value("SELECT current_user::text").unwrap()
+    );
+    fs::write(out_dir.join("server_info.txt"), server_info).expect("write server_info.txt");
+}
+
+fn main_test() {
+    let out_dir = open_output_dir();
+    let mut out = Outputs::create(&out_dir);
+
+    let admin_view = Sql::connect(&shared().url("postgres")).expect("admin view connect");
+    write_server_info(&out_dir, &admin_view);
+
+    let admin_db = run_product_arm(&mut out, &admin_view);
+    run_admin_arm(&mut out, &admin_view, &admin_db);
 }
 
 #[test]
