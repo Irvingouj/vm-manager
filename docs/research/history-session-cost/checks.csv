@@ -1,0 +1,27 @@
+scope,phase,check,expected,observed,pass
+product,extra=0/start,holder_locks,holder_pids=0; each_16=true; total_advisory=0,holder_pids=0; each_16=true; total_advisory=0,true
+product,extra=0/start,track_functions,all,all,true
+product,extra=0/start,main_runtime_before,0,0,true
+product,extra=0/main,same_backend,pid=2978628; distinct_xids=12; row1_v=42,pid=2978628; distinct_xids=12; row1_v=42,true
+product,extra=0/fresh,fresh_runtime_before_zero,runs=12; zero=12,runs=12; zero=12; observed_distinct_pids=12,true
+product,extra=0/measurement_end,holder_locks,holder_pids=0; each_16=true; total_advisory=0,holder_pids=0; each_16=true; total_advisory=0,true
+product,extra=0/cleanup,holder_cleanup,holder_sessions=0; total_advisory=0,holder_sessions=0; total_advisory=0; waited_ms=0,true
+product,extra=24/start,holder_locks,holder_pids=24; each_16=true; total_advisory=384,holder_pids=24; each_16=true; total_advisory=384,true
+product,extra=24/start,track_functions,all,all,true
+product,extra=24/start,main_runtime_before,0,0,true
+product,extra=24/main,same_backend,pid=2980201; distinct_xids=12; row1_v=42,pid=2980201; distinct_xids=12; row1_v=42,true
+product,extra=24/fresh,fresh_runtime_before_zero,runs=12; zero=12,runs=12; zero=12; observed_distinct_pids=12,true
+product,extra=24/measurement_end,holder_locks,holder_pids=24; each_16=true; total_advisory=384,holder_pids=24; each_16=true; total_advisory=384,true
+product,extra=24/cleanup,holder_cleanup,holder_sessions=0; total_advisory=0,holder_sessions=0; total_advisory=0; waited_ms=2,true
+admin,extra=0/start,holder_locks,holder_pids=0; each_16=true; total_advisory=0,holder_pids=0; each_16=true; total_advisory=0,true
+admin,extra=0/start,track_functions,all,all,true
+admin,extra=0/measurement,admin_blocks,blocks=72; calls=216; outside_tx=72,blocks=72; calls=216; outside_tx=72,true
+admin,extra=0/measurement,admin_pid_and_tracking,same_pid=true; discard_all_tracking=24,same_pid=true; discard_all_tracking=24,true
+admin,extra=0/measurement_end,holder_locks,holder_pids=0; each_16=true; total_advisory=0,holder_pids=0; each_16=true; total_advisory=0,true
+admin,extra=0/cleanup,holder_cleanup,holder_sessions=0; total_advisory=0,holder_sessions=0; total_advisory=0; waited_ms=0,true
+admin,extra=24/start,holder_locks,holder_pids=24; each_16=true; total_advisory=384,holder_pids=24; each_16=true; total_advisory=384,true
+admin,extra=24/start,track_functions,all,all,true
+admin,extra=24/measurement,admin_blocks,blocks=72; calls=216; outside_tx=72,blocks=72; calls=216; outside_tx=72,true
+admin,extra=24/measurement,admin_pid_and_tracking,same_pid=true; discard_all_tracking=24,same_pid=true; discard_all_tracking=24,true
+admin,extra=24/measurement_end,holder_locks,holder_pids=24; each_16=true; total_advisory=384,holder_pids=24; each_16=true; total_advisory=384,true
+admin,extra=24/cleanup,holder_cleanup,holder_sessions=0; total_advisory=0,holder_sessions=0; total_advisory=0; waited_ms=23,true

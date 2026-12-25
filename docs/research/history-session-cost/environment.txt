@@ -1,0 +1,7 @@
+commit=c85fde1e68bdb0d56928f605838cbbb2a2a9c71d
+branch=history-guard-cost-59
+rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13)
+cargo=cargo 1.99.1 (5f94df478 2026-08-27)
+server_version=see server_info.txt
+scope=VIBE_TEST_SCOPE_CAP=4G; CARGO_BUILD_JOBS=1; VIBE_TEST_THREADS=1; nice -n 19; timeout build=600s test=480s
+command=docs/research/history-session-cost/run.sh <empty-output-directory>
