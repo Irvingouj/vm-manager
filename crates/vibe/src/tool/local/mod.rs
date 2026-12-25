@@ -508,9 +508,9 @@ pub(super) enum NoRandomness {
 }
 
 /// `local-state`: `.vibe/local/` cannot be used (`why`, the tool's own
-/// words, which do not say the fix: this says it). For text callers and for
-/// every typed problem except one whose process may still use the files
-/// ([`local_problem_failed`]).
+/// words, which do not say the fix: this says it). For text callers and
+/// typed problems other than the active-process ones handled by
+/// [`local_problem_failed`].
 fn local_state_failed(why: &(impl std::fmt::Display + ?Sized), command: &str) -> Ending {
     Ending::new(
         Exit::Failed,
@@ -521,20 +521,25 @@ fn local_state_failed(why: &(impl std::fmt::Display + ?Sized), command: &str) ->
     )
 }
 
-/// `local-state` for a [`postgres::LocalProblem`]: when a process may still
-/// be using the local files, leaves out the advice to start the databases
-/// and Storage over by removing `.vibe/local/`.
+/// `local-state` for the typed leftover problems whose process may still be
+/// using the local files (`SingleUserRunning`, `DoesNotStop` and, on Linux,
+/// `RunningAndNotOurs`): `why` already carries its own wait or retry
+/// guidance, so the usual advice to remove `.vibe/local/` is left out. Every
+/// other problem goes to [`local_state_failed`].
 fn local_problem_failed(why: &postgres::LocalProblem, command: &str) -> Ending {
-    if why.process_may_still_use_local_state() {
+    let active = || {
         Ending::new(
             Exit::Failed,
             "local-state",
-            format!(
-                "The project's local state (.vibe/local/) cannot be used: {why}. A process may still be using the local databases and the local Storage, so leave them as they are; run {command} again once it has exited"
-            ),
+            format!("The project's local state (.vibe/local/) cannot be used: {why}"),
         )
-    } else {
-        local_state_failed(why, command)
+    };
+    match why {
+        postgres::LocalProblem::SingleUserRunning { .. }
+        | postgres::LocalProblem::DoesNotStop { .. } => active(),
+        #[cfg(target_os = "linux")]
+        postgres::LocalProblem::RunningAndNotOurs => active(),
+        _ => local_state_failed(why, command),
     }
 }
 

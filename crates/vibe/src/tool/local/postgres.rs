@@ -1140,20 +1140,6 @@ pub(super) enum LocalProblem {
     },
 }
 
-impl LocalProblem {
-    /// Whether this is one of the typed refusals whose process may still be
-    /// using the local files: the usual advice to start the local databases
-    /// and Storage over is left out for these.
-    pub(super) fn process_may_still_use_local_state(&self) -> bool {
-        match self {
-            Self::SingleUserRunning { .. } => true,
-            #[cfg(target_os = "linux")]
-            Self::RunningAndNotOurs => true,
-            _ => false,
-        }
-    }
-}
-
 /// Why the local state could not be had: `.vibe/local/` that cannot be used
 /// (`local-state`), or no randomness for a password or a secret (`failed`:
 /// removing `.vibe/local/` would not help).
@@ -1168,7 +1154,7 @@ pub(super) enum StateFailed {
 impl StateFailed {
     pub(super) fn ending(&self, command: &str) -> super::super::Ending {
         match self {
-            Self::State(why) => super::local_problem_failed(why, command),
+            Self::State(why) => super::local_state_failed(why, command),
             Self::NoRandomness(why) => super::super::Ending::new(
                 Exit::Failed,
                 "failed",
@@ -1198,7 +1184,7 @@ impl StartFailed {
     pub(super) fn ending(&self, command: &str) -> super::super::Ending {
         match self {
             Self::Pg(failed) => failed.ending(command),
-            Self::State(why) => super::local_problem_failed(why, command),
+            Self::State(why) => super::local_state_failed(why, command),
             Self::Own(why) => super::super::Ending::new(
                 Exit::Failed,
                 "failed",

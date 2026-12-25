@@ -52,7 +52,7 @@ use super::rows::LoadedFile;
 use super::standins::{self, Origin, Placed, Standin};
 use super::{
     DOMAIN, DRAIN_WAIT, KEPT_VERSIONS, NO_COMMIT, PgFailed, Progress, Stage, control,
-    database_failed, local_problem_failed, open_failed, rows,
+    database_failed, local_problem_failed, local_state_failed, open_failed, rows,
 };
 use crate::api::read_version;
 use crate::api::wire::{Extras, MigrationFailed, MigrationRefused};
@@ -171,9 +171,7 @@ pub(super) async fn lock_project(
     // command started is not followed. (The window that is left: a link
     // swapped in between this look and the creation.)
     super::check_local_state(base.project, name)?;
-    local
-        .make()
-        .map_err(|why| local_problem_failed(&why, name))?;
+    local.make().map_err(|why| local_state_failed(&why, name))?;
     progress.set(Stage::Waiting);
     let format = base.format();
     let taken = local
@@ -187,7 +185,7 @@ pub(super) async fn lock_project(
             || control::found_while_waiting(local, tried),
         )
         .await
-        .map_err(|why| local_problem_failed(&why, name))?;
+        .map_err(|why| local_state_failed(&why, name))?;
     let lock = match taken {
         postgres::Taken::Lock(lock) => lock,
         postgres::Taken::Other(found) => return Ok(Some(found)),
@@ -260,7 +258,7 @@ pub(super) async fn start_server(
             .map_err(|why| local_problem_failed(&why, name))?;
         local
             .empty_data()
-            .map_err(|why| local_problem_failed(&why, name))?;
+            .map_err(|why| local_state_failed(&why, name))?;
         local.renew_state().map_err(|failed| failed.ending(name))?;
     }
     let mut state = local.state().map_err(|failed| failed.ending(name))?;
@@ -286,7 +284,7 @@ pub(super) async fn start_server(
         state.ready = true;
         local
             .write_state(&state)
-            .map_err(|why| local_problem_failed(&why, name))?;
+            .map_err(|why| local_state_failed(&why, name))?;
     }
     Ok(Pg {
         local,
