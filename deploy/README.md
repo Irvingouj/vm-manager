@@ -463,8 +463,8 @@ Before the deadline, a Platform administrator can run
 `vibe admin restore <application>` from the signed-in tool. Check access
 and the serving Version afterwards. A previously disabled Application
 remains disabled. Review cancelled Jobs with their owners before scheduling
-new work. An upgrade from own database form 4 to form 5 also covers
-Applications still within retention; the original deadline stays fixed.
+new work. Startup upgrades own databases for Applications still within
+retention. The original restoration deadline stays fixed.
 A replacement that reuses a name starts with no old static files, an empty
 hosted Git repository at its own application-id URL, and cannot access old
 private files.
@@ -666,7 +666,7 @@ Start the bundled installation with `docker compose up -d`. For either installat
 ## Upgrading
 
 For platform step 29, review [Application retention](#application-retention)
-and account for retained own databases in the form 5 upgrade window.
+and include retained own databases when planning the upgrade window.
 
 1. Read the release notes for every version crossed, especially Compose changes beyond the image tag. Download all assets into a new directory outside the installation (replace `<version>`):
 

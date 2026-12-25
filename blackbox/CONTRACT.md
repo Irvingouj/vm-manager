@@ -6679,9 +6679,12 @@ address from service immediately (ADR 0016) leaves the name reserved.
   each call. Missing or different names are refused. A successful call
   cannot confirm a later one, and repeating it while deleted cannot
   extend retention. `vibe_admin_restore` is unavailable through MCP.
-- An upgrade from own database form 4 to form 5 preserves a retained
-  Application's deadline, data and Change history. After restoration,
-  new writes continue to produce Change history.
+- Startup upgrades a retained Application's own database to the current
+  form before restoration. Preserve its deadline, data and Change history.
+  After restoration, new writes continue to produce Change history.
+  The form 4 retention fixture deletes through the API, then recreates
+  the earlier trigger set and form marker while the program is stopped.
+  No released form 4 program supported Application deletion.
 - When claiming an expired Application for cleanup, disable login and clear the passwords of
   the expired own database's runtime, platform and migration roles if
   present. A busy database must not keep accepting fresh logins while
