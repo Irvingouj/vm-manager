@@ -81,13 +81,17 @@ dependencies before building a clone. To publish committed HEAD without
 deploying, ask for the same approval again and run
 `vibe push <name> --allow-source-upload --confirm-source <confirmation>`.
 
-For hosted Git, standard Git clients can also clone, fetch and push to
-the `git_url` from `vibe pushes <name> --json`
-(`https://api.<domain>/v1/applications/<name>/git/<application_id>`) using the same API
-authorization on discovery and each request. Only `refs/heads/main` can
-be updated. Fetch an earlier pushed tip by its full SHA-1. Never put a
-credential in a Git URL, argument or configuration file. The `vibe`
-commands use your current sign-in and leave a clone without a remote.
+On another machine, run `vibe sign-in --domain <domain>` and `vibe whoami`
+before cloning. `vibe clone` and `vibe push` use that sign-in. The clone
+has no Git remote. After committing changes in the checkout, run
+`vibe source-target --application <name> --json` for a fresh preview.
+
+For integrations, `vibe pushes <name> --json` includes a hosted `git_url`
+(`https://api.<domain>/v1/applications/<name>/git/<application_id>`).
+Standard Git clients need API bearer authorization for discovery and every
+request. `vibe sign-in` does not configure Git authentication. Never put a
+credential in a Git URL, argument or configuration file. Only
+`refs/heads/main` can be updated. Fetch an earlier pushed tip by its full SHA-1.
 
 The platform verifies the pushed commit and keeps its history. This
 does not establish how the submitted bundle was built.

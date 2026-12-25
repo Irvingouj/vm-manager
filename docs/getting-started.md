@@ -279,6 +279,23 @@ migration would destroy. Neither approval covers the other.
 
 Open the URL printed by `vibe deploy` in your browser (`https://hello.vibe.example.com/` in this example). You can open the Application because you are its Contributor.
 
+### Work on hosted source from another machine
+
+As a Contributor, sign in on the second machine and clone the latest hosted push into a new directory:
+
+```sh
+vibe sign-in --domain vibe.example.com
+vibe whoami
+vibe clone hello hello-checkout
+cd hello-checkout
+```
+
+Edit and commit your changes with Git. Run `vibe source-target --application hello --json` and ask the Builder to approve the destination and reachable history again. Use the new `confirmation` in `vibe push hello --allow-source-upload --confirm-source <confirmation>`. Check `vibe pushes hello` for the commit and signed-in User. A push leaves the serving Version unchanged.
+
+`vibe clone` and `vibe push` use your tool sign-in. The checkout has no Git remote, and `git clone` and `git push` do not pick up that sign-in. Keep the tool credential out of Git URLs, arguments and configuration files.
+
+### Serve static files
+
 Pages, scripts, styles and images can be files instead of strings in code. Name their folder in `manifest.ts` (`static: { directory: "public" }`, and `notFound: "single-page-application"` for an application that draws its own pages in the browser), put the files in it, and `vibe deploy` sends the ones the installation does not have yet and says how many it sent. They are served at their paths (`/` is `index.html`) to the people the Application is shared with, and no code runs for them; a path with no file reaches the code as before. `vibe request` and `vibe dev` serve the same folder from your disk as it is at each request, with no rebuild. A file is at most 25 MiB, a Version at most 2,000 files and 100 MiB, and `vibe check` reports a link in the folder.
 
 ## 9. Share it
