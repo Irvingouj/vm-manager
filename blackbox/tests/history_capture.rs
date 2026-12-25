@@ -204,6 +204,84 @@ fn partitioned_writes_include_one_update_for_a_move_with_the_original_key() {
 }
 
 #[test]
+fn one_update_moving_rows_across_partitions_pairs_each_old_key_with_its_new_row() {
+    struct MovedRow {
+        old_id: i64,
+        marker: i64,
+        old_payload: i64,
+        new_id: i64,
+        new_payload: i64,
+    }
+    let fixture = [
+        MovedRow {
+            old_id: 1,
+            marker: 11,
+            old_payload: 10,
+            new_id: 200,
+            new_payload: 110,
+        },
+        MovedRow {
+            old_id: 2,
+            marker: 22,
+            old_payload: 20,
+            new_id: 300,
+            new_payload: 120,
+        },
+        MovedRow {
+            old_id: 101,
+            marker: 33,
+            old_payload: 30,
+            new_id: 201,
+            new_payload: 130,
+        },
+        MovedRow {
+            old_id: 102,
+            marker: 44,
+            old_payload: 40,
+            new_id: 301,
+            new_payload: 140,
+        },
+    ];
+    let own = Own::start();
+    let db = own.install(
+        APP,
+        &[Migration::new(
+            "0000_moved",
+            &[
+                "CREATE TABLE moved (id int PRIMARY KEY, marker int, payload int) PARTITION BY RANGE (id);",
+                "CREATE TABLE moved_0 PARTITION OF moved FOR VALUES FROM (0) TO (100);",
+                "CREATE TABLE moved_1 PARTITION OF moved FOR VALUES FROM (100) TO (200);",
+                "CREATE TABLE moved_2 PARTITION OF moved FOR VALUES FROM (200) TO (300);",
+                "CREATE TABLE moved_3 PARTITION OF moved FOR VALUES FROM (300) TO (400);",
+                "INSERT INTO moved VALUES (1, 11, 10), (2, 22, 20), (101, 33, 30), (102, 44, 40);",
+            ],
+        )],
+    );
+    let request = execute(
+        &own,
+        "UPDATE moved SET id = CASE WHEN id % 2 = 1 THEN 200 ELSE 300 END + id / 100, payload = payload + 100",
+    );
+    let mut rows = history(&db);
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    rows.sort_by_key(|r| r["key"]["id"].as_i64());
+    let user = alice();
+    for (row, want) in rows.iter().zip(fixture) {
+        assert_change(
+            row,
+            &Change::by(&user.id, "user", &request)
+                .on("public", "moved")
+                .update(
+                    json!({"id": want.old_id}),
+                    json!({"id": want.old_id, "marker": want.marker, "payload": want.old_payload}),
+                    json!({"id": want.new_id, "marker": want.marker, "payload": want.new_payload}),
+                    json!(["id", "payload"]),
+                ),
+            "partition move",
+        );
+    }
+}
+
+#[test]
 fn a_partition_made_during_migration_captures_direct_changes_immediately() {
     let own = Own::start();
     let mut sent = partitions();
@@ -337,59 +415,4 @@ fn attaching_a_populated_table_made_in_the_migration_records_each_row() {
 #[test]
 fn attaching_after_rewriting_the_new_table_records_the_same_inserts() {
     check_attachment(&["ALTER TABLE incoming ALTER COLUMN v TYPE int USING v + 0;"]);
-}
-
-#[test]
-fn one_update_moving_rows_across_partitions_pairs_each_old_key_with_its_new_row() {
-    let own = Own::start();
-    let db = own.install(
-        APP,
-        &[Migration::new(
-            "0000_moved",
-            &[
-                "CREATE TABLE moved (id int PRIMARY KEY, marker int, payload int) PARTITION BY RANGE (id);",
-                "CREATE TABLE moved_0 PARTITION OF moved FOR VALUES FROM (0) TO (100);",
-                "CREATE TABLE moved_1 PARTITION OF moved FOR VALUES FROM (100) TO (200);",
-                "CREATE TABLE moved_2 PARTITION OF moved FOR VALUES FROM (200) TO (300);",
-                "CREATE TABLE moved_3 PARTITION OF moved FOR VALUES FROM (300) TO (400);",
-                "INSERT INTO moved VALUES (1, 11, 10), (2, 22, 20), (101, 33, 30), (102, 44, 40);",
-            ],
-        )],
-    );
-    let request = execute(
-        &own,
-        "UPDATE moved SET id = CASE WHEN id % 2 = 1 THEN 200 ELSE 300 END + id / 100, payload = payload + 100",
-    );
-    let rows = history(&db);
-    assert_eq!(rows.len(), 4, "{rows:#?}");
-    let user = alice();
-    let fixture = [
-        // old id, marker, old payload, new id, new payload
-        (1, 11, 10, 200, 110),
-        (2, 22, 20, 300, 120),
-        (101, 33, 30, 201, 130),
-        (102, 44, 40, 301, 140),
-    ];
-    for (old_id, marker, old_payload, new_id, new_payload) in fixture {
-        let key = json!({"id": old_id});
-        let matching: Vec<_> = rows.iter().filter(|row| row["key"] == key).collect();
-        assert_eq!(
-            matching.len(),
-            1,
-            "old key {key} matched {} rows: {rows:#?}",
-            matching.len()
-        );
-        assert_change(
-            matching[0],
-            &Change::by(&user.id, "user", &request)
-                .on("public", "moved")
-                .update(
-                    key,
-                    json!({"id": old_id, "marker": marker, "payload": old_payload}),
-                    json!({"id": new_id, "marker": marker, "payload": new_payload}),
-                    json!(["id", "payload"]),
-                ),
-            "partition move",
-        );
-    }
 }
