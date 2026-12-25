@@ -28,18 +28,13 @@ use std::time::Duration;
 use blackbox::program::write_program;
 use blackbox::release::{Folder, Ran, names_in, package_version, repository_root, run, script};
 
+#[path = "release_try_tool/npm.rs"]
+mod npm;
+
 /// How long a refusal may take: nothing is downloaded or installed first.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a run that packs and installs the private tool, or refuses
-/// during that, may take on a busy single-core machine.
-const NPM_TIMEOUT: Duration = Duration::from_secs(240);
-
 const TARGET: &str = "x86_64-unknown-linux-gnu";
-
-/// A test-only marker standing for an inherited npm credential. Never
-/// printed: the wrappers record only whether it reached a child.
-const SENTINEL: &str = "vibe-blackbox-npm-credential-sentinel";
 
 /// The folders one run is given, all of the test's own.
 struct Machine {
@@ -141,12 +136,6 @@ printf '%s\n' "$work"
         self.try_tool_with(archive, &[], REFUSAL_TIMEOUT, &[])
     }
 
-    /// `scripts/try-tool.sh --archive <archive> --npm` with the sentinel
-    /// environment of the private-install isolation check.
-    fn try_tool_npm(&self, archive: &Path, env: &[(&str, String)]) -> Ran {
-        self.try_tool_with(archive, &["--npm"], NPM_TIMEOUT, env)
-    }
-
     fn try_tool_with(
         &self,
         archive: &Path,
@@ -157,6 +146,7 @@ printf '%s\n' "$work"
         let path = script(&repository_root(), "try-tool.sh");
         let mut command = Command::new(&path);
         command
+            .env_clear()
             .arg("--archive")
             .arg(archive)
             .args(extra_args)
@@ -195,11 +185,134 @@ printf '%s\n' "$work"
     }
 }
 
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn rehearsal_program(version: &str, body: &str) -> String {
+    format!(
+        r#"#!/bin/bash
+VERSION={version}
+advance() {{
+    read -r ms < "$TRACE/ms"
+    awk -v ms="$ms" -v secs="$1" 'BEGIN {{printf "%.0f\n", ms + secs * 1000}}' > "$TRACE/ms"
+}}
+{body}
+"#
+    )
+}
+
+fn write_rehearsal_program(machine: &Machine, version: &str, tool: &str, body: &str) {
+    write_program(
+        &machine.dir("bin").join(tool),
+        rehearsal_program(version, body).as_bytes(),
+    )
+    .unwrap();
+}
+
+const FAKE_PG_CTL: &str = r#"echo "$*" >> "$TRACE/pg"
+if [[ $* == *start* ]]; then
+    [[ $1 == -D && $2 == */pg ]] || exit 1
+    mkdir -p "$2"
+    touch "$2/postmaster.pid"
+    dirname "$2" > "$TRACE/work"
+fi"#;
+
+const FAKE_CURL: &str = r#"for i in {1..100}; do [[ -f $TRACE/started ]] && break; /bin/sleep .01; done
+[[ -f $TRACE/started ]] || exit 1
+echo probe >> "$TRACE/events"
+scenario=$(cat "$TRACE/case")
+case "$scenario" in
+    ready) exit 0 ;;
+    slow) [ "$(grep -c probe "$TRACE/events")" -lt 3 ] || exit 0 ;;
+    exit) /bin/sleep .02; exit 1 ;;
+esac
+while (($#)) && [[ $1 != --max-time ]]; do shift; done
+# With 2s probes and 1s delays, two .75s responses leave .5s for the last delay.
+if [[ $scenario == delay && $(<"$TRACE/ms") -lt 2000 ]]; then advance .75
+elif [[ $(<"$TRACE/ms") == 0 ]]; then advance .375
+else advance "${2:-999}"; fi
+exit 28"#;
+
+fn write_rehearsal_tools(machine: &Machine, version: &str, case: &str) {
+    fs::write(machine.dir("calls/ms"), "0\n").unwrap();
+    fs::write(machine.dir("calls/case"), case).unwrap();
+    for (tool, body) in [
+        ("initdb", "exit 0"),
+        ("pg_ctl", FAKE_PG_CTL),
+        ("curl", FAKE_CURL),
+        ("sleep", r#"advance "$1""#),
+    ] {
+        write_rehearsal_program(machine, version, tool, body);
+    }
+}
+
+enum VibeTrace<'a> {
+    Inherited,
+    Embedded(&'a str),
+}
+
+fn fake_vibe_body(trace: VibeTrace<'_>) -> String {
+    let trace_setup = match trace {
+        VibeTrace::Inherited => r#"trace="$TRACE""#.to_owned(),
+        VibeTrace::Embedded(path) => format!("trace={}", shell_quote(path)),
+    };
+    format!(
+        r#"{trace_setup}
+set -e
+self=$0
+case "$self" in
+    /*) ;;
+    *) self="$PWD/$self" ;;
+esac
+printf '%s\t%s\n' "$self" "$*" >> "$trace/native"
+case "${{1:-}}" in
+    --version)
+        case "$self" in
+            *node_modules/@vibe-local/*)
+                if [ "$(/usr/bin/cat "$trace/mismatch" 2>/dev/null || echo no)" = yes ]; then
+                    printf 'served\n' >> "$trace/mismatch_served"
+                    echo 'vibe 0.0.0-blackbox'
+                    exit 0
+                fi ;;
+        esac
+        echo "vibe $VERSION" ;;
+    new)
+        mkdir -p "$2"
+        : > "$2/.vibe-blackbox-project" ;;
+    request)
+        bin="$XDG_DATA_HOME/vibe/postgres/fake/bin"
+        mkdir -p "$bin"
+        cp "$trace/../bin/initdb" "$bin/"
+        cp "$trace/../bin/pg_ctl" "$bin/"
+        echo 'Hello, outsider!' ;;
+    serve)
+        echo $$ >> "$trace/pids"
+        trap 'echo stopped > "$trace/server"' EXIT
+        trap 'exit' TERM
+        echo server-diagnostic >&2
+        touch "$trace/started"
+        [ "$(/usr/bin/cat "$trace/case" 2>/dev/null)" != exit ] || exit 1
+        for i in {{1..1500}}; do /bin/sleep .02; done ;;
+    sign-in|check) echo "$1" >> "$trace/events" ;;
+esac
+"#
+    )
+}
+
+fn write_fake_vibe(path: &Path, version: &str, trace: VibeTrace<'_>) {
+    write_program(
+        path,
+        rehearsal_program(version, &fake_vibe_body(trace)).as_bytes(),
+    )
+    .unwrap();
+}
+
 fn readiness(case: &str, failure: Option<&str>) {
     let machine = Machine::new();
     let (folder, name) = names();
-    fs::write(machine.dir("calls/ms"), "0\n").unwrap();
-    fs::write(machine.dir("calls/case"), case).unwrap();
+    let version = package_version();
+    write_rehearsal_tools(&machine, &version, case);
     for (tool, body) in [
         ("npm", "exit 0"),
         (
@@ -209,70 +322,10 @@ fn readiness(case: &str, failure: Option<&str>) {
                 *) echo port >> "$TRACE/ports"; echo $((32123 + $(wc -l < "$TRACE/ports"))) ;;
             esac"#,
         ),
-        (
-            "vibe",
-            r#"case "$1" in
-                --version) echo "vibe $VERSION" ;;
-                new) mkdir -p "$2" ;;
-                request)
-                    bin="$XDG_DATA_HOME/vibe/postgres/fake/bin"
-                    mkdir -p "$bin"
-                    cp "$TRACE/../bin/"{initdb,pg_ctl} "$bin/"
-                    echo 'Hello, outsider!' ;;
-                serve)
-                    trap 'echo stopped > "$TRACE/server"' EXIT
-                    trap 'exit' TERM
-                    echo server-diagnostic >&2
-                    touch "$TRACE/started"
-                    [ "$(cat "$TRACE/case")" != exit ] || exit 1
-                    for i in {1..1500}; do /bin/sleep .02; done ;;
-                sign-in|check) echo "$1" >> "$TRACE/events" ;;
-            esac"#,
-        ),
-        ("initdb", "exit 0"),
-        (
-            "pg_ctl",
-            r#"echo "$*" >> "$TRACE/pg"
-            if [[ $* == *start* ]]; then
-                [[ $1 == -D && $2 == */pg ]] || exit 1
-                mkdir -p "$2"
-                touch "$2/postmaster.pid"
-                dirname "$2" > "$TRACE/work"
-            fi"#,
-        ),
-        (
-            "curl",
-            r#"for i in {1..100}; do [[ -f $TRACE/started ]] && break; /bin/sleep .01; done
-            [[ -f $TRACE/started ]] || exit 1
-            echo probe >> "$TRACE/events"
-            scenario=$(cat "$TRACE/case")
-            case "$scenario" in
-                ready) exit 0 ;;
-                slow) [ "$(grep -c probe "$TRACE/events")" -lt 3 ] || exit 0 ;;
-                exit) /bin/sleep .02; exit 1 ;;
-            esac
-            while (($#)) && [[ $1 != --max-time ]]; do shift; done
-            # With 2s probes and 1s delays, two .75s responses leave .5s for the last delay.
-            if [[ $scenario == delay && $(<"$TRACE/ms") -lt 2000 ]]; then advance .75
-            elif [[ $(<"$TRACE/ms") == 0 ]]; then advance .375
-            else advance "${2:-999}"; fi
-            exit 28"#,
-        ),
-        ("sleep", r#"advance "$1""#),
     ] {
-        let program = format!(
-            r#"#!/bin/bash
-VERSION={}
-advance() {{
-    read -r ms < "$TRACE/ms"
-    awk -v ms="$ms" -v secs="$1" 'BEGIN {{printf "%.0f\n", ms + secs * 1000}}' > "$TRACE/ms"
-}}
-{body}
-"#,
-            package_version()
-        );
-        write_program(&machine.dir("bin").join(tool), program.as_bytes()).unwrap();
+        write_rehearsal_program(&machine, &version, tool, body);
     }
+    write_fake_vibe(&machine.dir("bin/vibe"), &version, VibeTrace::Inherited);
     let archive = machine.pack(
         &name,
         &[(&format!("{folder}/vibe"), &machine.dir("bin/vibe"))],
@@ -599,770 +652,4 @@ exec /bin/rm "$@"
         .downcast_ref::<String>()
         .expect("expected a diagnostic");
     assert!(message.contains(work.to_str().unwrap()), "{message}");
-}
-
-/// The outer environment's npm settings and sentinel credentials. The
-/// wrappers below never print their values; they record only whether the
-/// private npm invocation inherited them.
-struct NpmSentinels {
-    home: PathBuf,
-    userconfig: PathBuf,
-    globalconfig: PathBuf,
-    cache: PathBuf,
-    npmrc: String,
-}
-
-impl NpmSentinels {
-    fn new(machine: &Machine) -> Self {
-        let npmrc = format!(
-            "registry=http://registry.example.invalid/\n//registry.example.invalid/:_authToken={SENTINEL}\n"
-        );
-        let home = machine.dir("home");
-        let npmrc_path = home.join(".npmrc");
-        fs::write(&npmrc_path, &npmrc).unwrap();
-        let outer = machine.dir("outer");
-        fs::create_dir_all(outer.join("cache")).unwrap();
-        let userconfig = outer.join("user.npmrc");
-        let globalconfig = outer.join("global.npmrc");
-        fs::write(&userconfig, &npmrc).unwrap();
-        fs::write(&globalconfig, &npmrc).unwrap();
-        Self {
-            home,
-            userconfig,
-            globalconfig,
-            cache: outer.join("cache"),
-            npmrc,
-        }
-    }
-
-    fn env(&self) -> Vec<(&'static str, String)> {
-        vec![
-            ("NPM_TOKEN", SENTINEL.to_owned()),
-            ("NODE_AUTH_TOKEN", SENTINEL.to_owned()),
-            (
-                "npm_config_//registry.example.invalid/:_authToken",
-                SENTINEL.to_owned(),
-            ),
-            (
-                "npm_config_userconfig",
-                self.userconfig.display().to_string(),
-            ),
-            (
-                "npm_config_globalconfig",
-                self.globalconfig.display().to_string(),
-            ),
-            ("npm_config_cache", self.cache.display().to_string()),
-            ("npm_config_offline", "false".to_owned()),
-            ("npm_config_ignore_scripts", "false".to_owned()),
-        ]
-    }
-
-    fn assert_untouched(&self, ran: &Ran) {
-        assert_eq!(
-            names_in(&self.home),
-            vec![".npmrc".to_owned()],
-            "expected the outer home to hold only its untouched sentinel\n{}",
-            ran.describe()
-        );
-        assert_eq!(
-            fs::read_to_string(self.home.join(".npmrc")).unwrap(),
-            self.npmrc,
-            "expected the outer .npmrc to be unchanged\n{}",
-            ran.describe()
-        );
-        assert_eq!(
-            fs::read_to_string(&self.userconfig).unwrap(),
-            self.npmrc,
-            "expected the outer user npmrc to be unchanged\n{}",
-            ran.describe()
-        );
-        assert_eq!(
-            fs::read_to_string(&self.globalconfig).unwrap(),
-            self.npmrc,
-            "expected the outer global npmrc to be unchanged\n{}",
-            ran.describe()
-        );
-        assert!(
-            names_in(&self.cache).is_empty(),
-            "expected the outer npm cache to stay empty\n{}",
-            ran.describe()
-        );
-    }
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-fn real_program(name: &str) -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if !candidate.is_file() {
-            continue;
-        }
-        // The mise shim needs the caller's home to know its install; resolve
-        // it now so the fixture runs under the isolated HOME of the packer.
-        if let Ok(resolved) = fs::canonicalize(&candidate)
-            && resolved.file_name().is_some_and(|file| file == "mise")
-        {
-            let mut command = Command::new(&resolved);
-            command.args(["which", name]);
-            let ran = run(command, Duration::from_secs(20));
-            if ran.ok() {
-                let actual = PathBuf::from(ran.stdout.trim());
-                if actual.is_file() {
-                    return actual;
-                }
-            }
-        }
-        return candidate;
-    }
-    panic!(
-        "the npm tool rehearsal tests need the real `{name}` on PATH \
-         (Node.js ^22.15.0 or >=23.11.0 and its npm)"
-    );
-}
-
-fn check_node_runtime(node: &Path) {
-    let mut command = Command::new(node);
-    command.args([
-        "-e",
-        "if (typeof process.execve !== 'function') process.exit(1)",
-    ]);
-    let ran = run(command, Duration::from_secs(20));
-    if !ran.ok() {
-        panic!(
-            "the npm tool rehearsal tests need Node.js ^22.15.0 or >=23.11.0 \
-             with process.execve on PATH\n{}",
-            ran.describe()
-        );
-    }
-}
-
-fn native_stand_in(version: &str, trace: &str) -> String {
-    let trace = shell_quote(trace);
-    format!(
-        r#"#!/bin/bash
-VERSION={version}
-trace={trace}
-self=$0
-case "$self" in
-    /*) ;;
-    *) self="$PWD/$self" ;;
-esac
-printf '%s\t%s\n' "$self" "$*" >> "$trace/native"
-if [ "${{1:-}}" = "--version" ]; then
-    case "$self" in
-        *node_modules/@vibe-local/*)
-            if [ "$(/usr/bin/cat "$trace/mismatch" 2>/dev/null || echo no)" = yes ]; then
-                printf 'served\n' >> "$trace/mismatch_served"
-                echo 'vibe 0.0.0-blackbox'
-                exit 0
-            fi ;;
-    esac
-    echo "vibe $VERSION"
-    exit 0
-fi
-case "${{1:-}}" in
-    new)
-        mkdir -p "$2"
-        : > "$2/.vibe-blackbox-project" ;;
-    request)
-        bin="$XDG_DATA_HOME/vibe/postgres/fake/bin"
-        mkdir -p "$bin"
-        cp "$trace/../bin/{{initdb,pg_ctl}}" "$bin/"
-        echo 'Hello, outsider!' ;;
-    serve)
-        echo $$ >> "$trace/pids"
-        trap 'echo stopped > "$trace/server"' EXIT
-        trap 'exit' TERM
-        echo server-diagnostic >&2
-        touch "$trace/started"
-        [ "$(/usr/bin/cat "$trace/case" 2>/dev/null)" != exit ] || exit 1
-        for i in {{1..1500}}; do /bin/sleep .02; done ;;
-    sign-in|check) echo "$1" >> "$trace/events" ;;
-esac
-"#
-    )
-}
-
-fn write_npm_rehearsal_shims(
-    machine: &Machine,
-    sentinels: &NpmSentinels,
-    mismatch: bool,
-    fail_install: bool,
-) {
-    fs::write(machine.dir("calls/ms"), "0\n").unwrap();
-    fs::write(machine.dir("calls/case"), "ready\n").unwrap();
-    fs::write(
-        machine.dir("calls/mismatch"),
-        if mismatch { "yes\n" } else { "no\n" },
-    )
-    .unwrap();
-    fs::write(
-        machine.dir("calls/npm_mode"),
-        if fail_install {
-            "fail-install\n"
-        } else {
-            "positive\n"
-        },
-    )
-    .unwrap();
-
-    let real_npm = real_program("npm");
-    let real_node = real_program("node");
-    check_node_runtime(&real_node);
-    let home = shell_quote(&sentinels.home.display().to_string());
-    let userconfig = shell_quote(&sentinels.userconfig.display().to_string());
-    let globalconfig = shell_quote(&sentinels.globalconfig.display().to_string());
-    let cache = shell_quote(&sentinels.cache.display().to_string());
-    let sentinel = shell_quote(SENTINEL);
-    let trace = shell_quote(&machine.dir("calls").display().to_string());
-
-    let npm = format!(
-        r#"#!/bin/bash
-set -u
-trace={trace}
-mode=$(/usr/bin/cat "$trace/npm_mode" 2>/dev/null || echo positive)
-is_project=no
-dir="$PWD"
-while :; do
-    if [ -e "$dir/.vibe-blackbox-project" ]; then is_project=yes; break; fi
-    if [ "$dir" = "/" ]; then break; fi
-    dir=$(/usr/bin/dirname "$dir")
-done
-if [ "$is_project" = no ]; then
-    case " $* " in
-        *".tgz"*|*" pack "*) ;;
-        *) is_project=yes ;;
-    esac
-fi
-if [ "$is_project" = yes ]; then
-    printf 'project %s\n' "$*" >> "$trace/npm_project"
-    exit 0
-fi
-printf 'call %s\n' "$*" >> "$trace/npm_private"
-printf 'cwd %s\n' "$PWD" >> "$trace/npm_cwd"
-offline=no
-case " $* " in *" --offline "*) offline=yes ;; esac
-case "${{npm_config_offline:-}}" in true|TRUE|1|yes) offline=yes ;; esac
-ignore=no
-case " $* " in *" --ignore-scripts "*) ignore=yes ;; esac
-case "${{npm_config_ignore_scripts:-}}" in true|TRUE|1|yes) ignore=yes ;; esac
-home_set=no
-if [ -n "${{HOME:-}}" ]; then home_set=yes; fi
-home_outer=no
-if [ "${{HOME:-}}" = {home} ]; then home_outer=yes; fi
-home_under=no
-case "${{HOME:-}}" in
-    {home}|{home}/*) home_under=yes ;;
-esac
-printf 'flags offline=%s ignore=%s home_set=%s home_outer=%s home_under_outer=%s\n' \
-    "$offline" "$ignore" "$home_set" "$home_outer" "$home_under" >> "$trace/npm_flags"
-for key in npm_config_userconfig NPM_CONFIG_USERCONFIG \
-    npm_config_globalconfig NPM_CONFIG_GLOBALCONFIG \
-    npm_config_cache NPM_CONFIG_CACHE; do
-    if value=$(/usr/bin/printenv "$key" 2>/dev/null); then
-        state=other
-        case "$value" in
-            {userconfig}|{globalconfig}|{cache}|{home}|{home}/*) state=outer ;;
-        esac
-        printf 'config %s=%s\n' "$key" "$state" >> "$trace/npm_config"
-        if [ "$state" = outer ]; then
-            echo "npm wrapper: private npm inherited configuration ($key)" >&2
-            exit 25
-        fi
-    else
-        printf 'config %s=unset\n' "$key" >> "$trace/npm_config"
-    fi
-done
-for key in NPM_TOKEN NODE_AUTH_TOKEN 'npm_config_//registry.example.invalid/:_authToken'; do
-    if value=$(/usr/bin/printenv "$key" 2>/dev/null); then
-        if [ "$value" = {sentinel} ]; then
-            printf 'leak %s\n' "$key" >> "$trace/npm_leaks"
-            echo "npm wrapper: private npm inherited a credential ($key)" >&2
-            exit 24
-        fi
-    fi
-done
-if [ "$home_set" != yes ] || [ "$home_outer" = yes ] || [ "$home_under" = yes ]; then
-    echo 'npm wrapper: private npm did not get a disposable home' >&2
-    exit 25
-fi
-if [ "$offline" != yes ]; then
-    echo 'npm wrapper: private npm was not offline' >&2
-    exit 26
-fi
-case "$*" in
-    *".tgz"*)
-        if [ "$ignore" != yes ]; then
-            echo 'npm wrapper: private npm install did not disable lifecycle scripts' >&2
-            exit 26
-        fi
-        if [ "$mode" = fail-install ]; then
-            printf 'install-failed\n' >> "$trace/npm_observed"
-            echo 'vibe-test: npm install failed by fixture' >&2
-            exit 23
-        fi ;;
-esac
-exec {real_npm} "$@"
-"#,
-        real_npm = shell_quote(&real_npm.display().to_string()),
-    );
-    write_program(&machine.dir("bin/npm"), npm.as_bytes()).unwrap();
-
-    let node = format!(
-        r#"#!/bin/bash
-trace={trace}
-case "$*" in
-    *process.hrtime.bigint*) /usr/bin/cat "$trace/ms"; exit 0 ;;
-esac
-for arg in "$@"; do
-    case "$arg" in
-        -e|--eval|-p|--print)
-            echo port >> "$trace/ports"
-            echo $((32123 + $(/usr/bin/wc -l < "$trace/ports")))
-            exit 0 ;;
-    esac
-done
-printf '%s\n' "$*" >> "$trace/node_calls"
-exec {real_node} "$@"
-"#,
-        real_node = shell_quote(&real_node.display().to_string()),
-    );
-    write_program(&machine.dir("bin/node"), node.as_bytes()).unwrap();
-
-    write_program(
-        &machine.dir("bin/vibe"),
-        br#"#!/bin/sh
-printf 'path-vibe %s\n' "$*" >> "$TRACE/vibe_path"
-exit 91
-"#,
-    )
-    .unwrap();
-    write_program(&machine.dir("bin/initdb"), b"#!/bin/sh\nexit 0\n").unwrap();
-    write_program(
-        &machine.dir("bin/pg_ctl"),
-        br#"#!/bin/bash
-echo "$*" >> "$TRACE/pg"
-if [[ $* == *start* ]]; then
-    [[ $1 == -D && $2 == */pg ]] || exit 1
-    mkdir -p "$2"
-    touch "$2/postmaster.pid"
-    dirname "$2" > "$TRACE/work"
-fi
-"#,
-    )
-    .unwrap();
-    write_program(
-        &machine.dir("bin/curl"),
-        br#"#!/bin/bash
-for i in {1..100}; do
-    [[ -f $TRACE/started ]] && break
-    /bin/sleep .01
-done
-[[ -f $TRACE/started ]] || exit 1
-echo probe >> "$TRACE/events"
-exit 0
-"#,
-    )
-    .unwrap();
-    write_program(
-        &machine.dir("bin/sleep"),
-        br#"#!/bin/bash
-advance() {
-    read -r ms < "$TRACE/ms"
-    awk -v ms="$ms" -v secs="$1" 'BEGIN {printf "%.0f\n", ms + secs * 1000}' > "$TRACE/ms"
-}
-advance "$1"
-"#,
-    )
-    .unwrap();
-    machine.record_mktemp("mktemp_work");
-}
-
-fn npm_archive(machine: &Machine, with_licences: bool) -> PathBuf {
-    let (folder, name) = names();
-    let native = machine.dir("made/native-vibe");
-    let trace = machine.dir("calls").display().to_string();
-    write_program(
-        &native,
-        native_stand_in(&package_version(), &trace).as_bytes(),
-    )
-    .unwrap();
-    let mut files: Vec<(String, PathBuf)> = vec![(format!("{folder}/vibe"), native)];
-    if with_licences {
-        let licence = machine.dir("made/LICENSE");
-        fs::write(&licence, "vibe blackbox test licence\n").unwrap();
-        let notices = machine.dir("made/THIRD-PARTY-LICENSES");
-        fs::write(&notices, "## fixture 1.0.0\nLicense: MIT\n").unwrap();
-        files.push((format!("{folder}/LICENSE"), licence));
-        files.push((format!("{folder}/THIRD-PARTY-LICENSES"), notices));
-    }
-    let refs: Vec<(&str, &Path)> = files
-        .iter()
-        .map(|(inside, path)| (inside.as_str(), path.as_path()))
-        .collect();
-    machine.pack(&name, &refs)
-}
-
-fn native_calls(machine: &Machine) -> Vec<(String, String)> {
-    machine
-        .calls("native")
-        .into_iter()
-        .filter_map(|line| {
-            line.split_once('\t')
-                .map(|(path, args)| (path.to_owned(), args.to_owned()))
-        })
-        .collect()
-}
-
-fn installed_native_package() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "tool-linux-x64",
-        ("macos", "aarch64") => "tool-darwin-arm64",
-        ("windows", "x86_64") => "tool-win32-x64",
-        (os, arch) => panic!("unsupported host {os}-{arch} for the npm tool rehearsal"),
-    }
-}
-
-fn is_usage(ran: &Ran) -> bool {
-    ran.code == Some(2) || ran.said().to_ascii_lowercase().contains("usage")
-}
-
-fn assert_npm_cleanup(machine: &Machine, ran: &Ran) {
-    let folders = machine.calls("mktemp_work");
-    assert!(
-        !folders.is_empty(),
-        "mktemp recorded no work folder for the npm rehearsal\n{}",
-        ran.describe()
-    );
-    let mut made_work = folders;
-    made_work.extend(machine.calls("work"));
-    for folder in made_work {
-        assert!(
-            Path::new(&folder).is_absolute()
-                && fs::symlink_metadata(&folder)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-            "expected every work folder to be gone: {folder:?}\n{}",
-            ran.describe()
-        );
-    }
-    for dir in ["tmp", "config", "data"] {
-        let left = names_in(&machine.dir(dir));
-        assert!(
-            left.is_empty(),
-            "expected nothing left in the test's {dir} folder, found {left:?}\n{}",
-            ran.describe()
-        );
-    }
-    let pids = machine.calls("pids");
-    if !pids.is_empty() {
-        let _ = blackbox::wait::until(
-            format!("no leftover fake server process among {pids:?}"),
-            Duration::from_secs(5),
-            Duration::from_millis(20),
-            || {
-                pids.iter()
-                    .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
-                    .then_some(())
-            },
-        );
-    }
-}
-
-fn assert_npm_refused(machine: &Machine, ran: &Ran, sentinels: &NpmSentinels) {
-    assert!(
-        ran.code.is_some_and(|code| code != 0),
-        "expected try-tool.sh --npm to fail (an exit code other than 0)\n{}",
-        ran.describe()
-    );
-    assert!(
-        !is_usage(ran),
-        "expected the intended --npm failure, not a usage refusal\n{}",
-        ran.describe()
-    );
-    assert!(
-        !ran.said().trim().is_empty(),
-        "expected the --npm failure to say why\n{}",
-        ran.describe()
-    );
-    let path_calls = machine.calls("vibe_path");
-    assert!(
-        path_calls.is_empty(),
-        "expected never to call a vibe on PATH, it was called as {path_calls:?}\n{}",
-        ran.describe()
-    );
-    let non_version: Vec<(String, String)> = native_calls(machine)
-        .into_iter()
-        .filter(|(_, args)| args.trim() != "--version")
-        .collect();
-    assert!(
-        non_version.is_empty(),
-        "expected no tool command (such as `vibe new`) before the --npm failure, saw {non_version:?}\n{}",
-        ran.describe()
-    );
-    assert!(
-        machine.calls("npm_project").is_empty(),
-        "expected no Application project npm install before the --npm failure\n{}",
-        ran.describe()
-    );
-    assert_npm_cleanup(machine, ran);
-    sentinels.assert_untouched(ran);
-}
-
-fn assert_private_npm_isolation(machine: &Machine, ran: &Ran) {
-    let calls = machine.calls("npm_private");
-    assert!(
-        calls.iter().any(|line| line.contains("pack")),
-        "expected pack.mjs to invoke npm pack, private npm calls were {calls:?}\n{}",
-        ran.describe()
-    );
-    let installs: Vec<&String> = calls
-        .iter()
-        .filter(|line| line.contains("tool.tgz") && line.contains("native.tgz"))
-        .collect();
-    assert!(
-        installs.iter().any(|line| line.contains("install")),
-        "expected one npm install of both local tarballs, private npm calls were {calls:?}\n{}",
-        ran.describe()
-    );
-    let flags = machine.calls("npm_flags");
-    assert_eq!(
-        flags.len(),
-        calls.len(),
-        "expected one flag record per private npm call\n{}",
-        ran.describe()
-    );
-    for (call, flags) in calls.iter().zip(&flags) {
-        assert!(
-            flags.contains("offline=yes"),
-            "expected private npm call {call:?} to be offline: {flags}\n{}",
-            ran.describe()
-        );
-        assert!(
-            flags.contains("home_set=yes")
-                && flags.contains("home_outer=no")
-                && flags.contains("home_under_outer=no"),
-            "expected private npm call {call:?} to get a disposable HOME: {flags}\n{}",
-            ran.describe()
-        );
-        if call.contains(".tgz") {
-            assert!(
-                flags.contains("ignore=yes"),
-                "expected private npm install {call:?} to disable lifecycle scripts: {flags}\n{}",
-                ran.describe()
-            );
-        }
-    }
-    assert!(
-        machine.calls("npm_leaks").is_empty(),
-        "expected no inherited npm credential to reach private npm\n{}",
-        ran.describe()
-    );
-    let inherited: Vec<String> = machine
-        .calls("npm_config")
-        .into_iter()
-        .filter(|line| line.ends_with("=outer"))
-        .collect();
-    assert!(
-        inherited.is_empty(),
-        "expected no inherited npm configuration to reach private npm, saw {inherited:?}\n{}",
-        ran.describe()
-    );
-    let node_calls = machine.calls("node_calls");
-    assert!(
-        node_calls.iter().any(|line| line.contains("pack.mjs")),
-        "expected pack.mjs to run through Node, node calls were {node_calls:?}\n{}",
-        ran.describe()
-    );
-}
-
-#[test]
-fn npm_rehearsal_runs_every_tool_command_through_the_installed_launcher() {
-    let machine = Machine::new();
-    let sentinels = NpmSentinels::new(&machine);
-    write_npm_rehearsal_shims(&machine, &sentinels, false, false);
-    let archive = npm_archive(&machine, true);
-    let env = sentinels.env();
-    let ran = machine.try_tool_npm(&archive, &env);
-    ran.expect_ok();
-    assert_private_npm_isolation(&machine, &ran);
-    assert_npm_cleanup(&machine, &ran);
-    sentinels.assert_untouched(&ran);
-    assert!(
-        machine
-            .calls("npm_project")
-            .iter()
-            .any(|line| line.starts_with("project ")),
-        "expected the Application project's npm install to go through the project flow\n{}",
-        ran.describe()
-    );
-
-    let native = native_calls(&machine);
-    let version = package_version();
-    let archive_folder = format!("vibe-{version}-{TARGET}");
-    let installed_prefix = format!("node_modules/@vibe-local/{}/", installed_native_package());
-    assert!(
-        native.iter().any(|(path, args)| {
-            args.trim() == "--version" && !path.contains(&installed_prefix)
-        }),
-        "expected the archive's own vibe to be asked its version first: {native:?}\n{}",
-        ran.describe()
-    );
-    assert!(
-        native
-            .iter()
-            .any(|(path, args)| { args.trim() == "--version" && path.contains(&installed_prefix) }),
-        "expected the installed launcher to be asked its version: {native:?}\n{}",
-        ran.describe()
-    );
-    for command in ["new", "request", "serve", "sign-in", "check"] {
-        let calls: Vec<&(String, String)> = native
-            .iter()
-            .filter(|(_, args)| args.split_whitespace().next() == Some(command))
-            .collect();
-        assert!(
-            !calls.is_empty(),
-            "expected the rehearsal to run `vibe {command}`: {native:?}\n{}",
-            ran.describe()
-        );
-        for (path, args) in calls {
-            assert!(
-                path.contains(&installed_prefix),
-                "expected `vibe {command}` to run through the installed native package, got {path} ({args})\n{}",
-                ran.describe()
-            );
-            assert!(
-                !path.contains(&archive_folder),
-                "expected `vibe {command}` not to fall back to the archive executable {path}\n{}",
-                ran.describe()
-            );
-        }
-    }
-    let installed_calls = native
-        .iter()
-        .filter(|(path, _)| path.contains(&installed_prefix))
-        .count();
-    let launcher_calls = machine
-        .calls("node_calls")
-        .into_iter()
-        .filter(|line| {
-            line.contains("node_modules/.bin/vibe")
-                || line.contains("node_modules/@vibe-local/tool")
-        })
-        .count();
-    assert!(
-        launcher_calls >= installed_calls,
-        "expected every installed tool invocation to go through the Node launcher: \
-         {launcher_calls} launcher calls for {installed_calls} native calls\n{}",
-        ran.describe()
-    );
-    assert!(
-        machine.calls("vibe_path").is_empty(),
-        "expected no fallback to a vibe on PATH"
-    );
-
-    assert_eq!(machine.calls("events"), ["probe", "sign-in", "check"]);
-    assert_eq!(machine.calls("server"), ["stopped"]);
-    let pg = machine.calls("pg");
-    assert!(
-        pg.last().is_some_and(|args| args.contains("stop")),
-        "expected Postgres to be stopped: {pg:?}\n{}",
-        ran.describe()
-    );
-}
-
-#[test]
-fn npm_packing_failure_is_refused_before_project_creation() {
-    let machine = Machine::new();
-    let sentinels = NpmSentinels::new(&machine);
-    write_npm_rehearsal_shims(&machine, &sentinels, false, false);
-    let archive = npm_archive(&machine, false);
-    let env = sentinels.env();
-    let ran = machine.try_tool_npm(&archive, &env);
-    assert_npm_refused(&machine, &ran, &sentinels);
-    let said = ran.said().to_ascii_lowercase();
-    assert!(
-        said.contains("license") || said.contains("missing"),
-        "expected packing to refuse the missing licence files\n{}",
-        ran.describe()
-    );
-    let private_calls = machine.calls("npm_private");
-    assert!(
-        !private_calls
-            .iter()
-            .any(|line| line.contains("tool.tgz") && line.contains("native.tgz")),
-        "expected no private installation after packing failed: {private_calls:?}\n{}",
-        ran.describe()
-    );
-}
-
-#[test]
-fn npm_install_failure_is_refused_before_project_creation() {
-    let machine = Machine::new();
-    let sentinels = NpmSentinels::new(&machine);
-    write_npm_rehearsal_shims(&machine, &sentinels, false, true);
-    let archive = npm_archive(&machine, true);
-    let env = sentinels.env();
-    let ran = machine.try_tool_npm(&archive, &env);
-    assert_npm_refused(&machine, &ran, &sentinels);
-    assert_eq!(
-        machine.calls("npm_observed"),
-        ["install-failed"],
-        "expected the private npm installation to be reached and fail\n{}",
-        ran.describe()
-    );
-    let said = ran.said().to_ascii_lowercase();
-    assert!(
-        said.contains("install") || said.contains("npm") || said.contains("vibe-test"),
-        "expected the refusal to say the private npm installation failed\n{}",
-        ran.describe()
-    );
-}
-
-#[test]
-fn installed_launcher_version_failure_is_refused_before_project_creation() {
-    let machine = Machine::new();
-    let sentinels = NpmSentinels::new(&machine);
-    write_npm_rehearsal_shims(&machine, &sentinels, true, false);
-    let archive = npm_archive(&machine, true);
-    let env = sentinels.env();
-    let ran = machine.try_tool_npm(&archive, &env);
-    assert_npm_refused(&machine, &ran, &sentinels);
-    assert_eq!(
-        machine.calls("mismatch_served"),
-        ["served"],
-        "expected the installed launcher version check to run and see the wrong version\n{}",
-        ran.describe()
-    );
-    let installed_version = native_calls(&machine).into_iter().any(|(path, args)| {
-        path.contains("node_modules/@vibe-local/") && args.trim() == "--version"
-    });
-    assert!(
-        installed_version,
-        "expected the installed launcher to be asked its version\n{}",
-        ran.describe()
-    );
-    let said = ran.said().to_ascii_lowercase();
-    assert!(
-        said.contains("version") || ran.said().contains("0.0.0-blackbox"),
-        "expected the refusal to say the installed launcher's version was wrong\n{}",
-        ran.describe()
-    );
-}
-
-#[test]
-fn an_unknown_option_is_a_usage_refusal() {
-    let machine = Machine::new();
-    let (folder, name) = names();
-    let program = machine.stand_in(&format!("vibe {}", package_version()));
-    let archive = machine.pack(&name, &[(&format!("{folder}/vibe"), &program)]);
-    let ran = machine.try_tool_with(&archive, &["--not-a-real-option"], REFUSAL_TIMEOUT, &[]);
-    assert!(
-        !ran.ok() && is_usage(&ran),
-        "expected an unknown option to be a usage refusal\n{}",
-        ran.describe()
-    );
 }
