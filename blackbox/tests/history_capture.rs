@@ -169,16 +169,27 @@ fn partitions() -> Vec<Migration> {
     )]
 }
 
+#[derive(Clone, Copy)]
+struct PartitionRefusal<'a> {
+    migration: &'a str,
+    line: &'a str,
+    partition: &'a str,
+    context: &'a str,
+}
+
 fn assert_partition_capture_refused(
     own: &Own,
     db: &OwnDatabase,
     sent: &mut Vec<Migration>,
-    migration: &str,
     more: &[Migration],
-    line: &str,
-    partition: &str,
-    context: &str,
+    refusal: PartitionRefusal<'_>,
 ) {
+    let PartitionRefusal {
+        migration,
+        line,
+        partition,
+        context,
+    } = refusal;
     let before_database = db.fingerprint();
     let before_history = history(db);
     let before_versions = own.version_numbers(APP);
@@ -404,11 +415,13 @@ END $$;"#;
         &own,
         &db,
         &mut sent,
-        migration,
         &[Migration::new(migration, &[block])],
-        "line 1",
-        "public.high",
-        "a parent insert in the block that creates the partition",
+        PartitionRefusal {
+            migration,
+            line: "line 1",
+            partition: "public.high",
+            context: "a parent insert in the block that creates the partition",
+        },
     );
     assert!(
         !db.has_table("high"),
@@ -430,11 +443,13 @@ END $$;"#;
         &own,
         &db,
         &mut sent,
-        migration,
         &[Migration::new(migration, &[block])],
-        "line 1",
-        "public.high",
-        "a parent move in the block that creates the partition",
+        PartitionRefusal {
+            migration,
+            line: "line 1",
+            partition: "public.high",
+            context: "a parent move in the block that creates the partition",
+        },
     );
     assert!(
         !db.has_table("high"),
@@ -467,15 +482,18 @@ fn a_direct_update_or_a_cancelled_write_in_the_creating_statement_is_refused() {
         let statement = format!(
             "DO $$ BEGIN\n  CREATE TABLE {partition} PARTITION OF parts FOR VALUES FROM (20) TO (30);\n  {write}\nEND $$;"
         );
+        let qualified = format!("public.{partition}");
         assert_partition_capture_refused(
             &own,
             &db,
             &mut sent,
-            migration,
             &[Migration::new(migration, &[statement.as_str()])],
-            "line 1",
-            &format!("public.{partition}"),
-            migration,
+            PartitionRefusal {
+                migration,
+                line: "line 1",
+                partition: &qualified,
+                context: migration,
+            },
         );
         assert!(
             !db.has_table(partition),
@@ -501,14 +519,16 @@ END $$;"#;
         &own,
         &db,
         &mut sent,
-        unsafe_migration,
         &[
             Migration::new("0001_safe", &[safe, write]),
             Migration::new(unsafe_migration, &["SELECT 1;", unsafe_statement]),
         ],
-        "line 3",
-        "public.high",
-        "earlier statements and migrations of the Version",
+        PartitionRefusal {
+            migration: unsafe_migration,
+            line: "line 3",
+            partition: "public.high",
+            context: "earlier statements and migrations of the Version",
+        },
     );
     assert!(
         !db.has_table("earlier_schema"),
@@ -540,11 +560,13 @@ END $$;"#;
         &own,
         &db,
         &mut sent,
-        migration,
         &[Migration::new(migration, &[statement])],
-        "line 1",
-        "public.incoming",
-        "dynamic ATTACH of a populated table",
+        PartitionRefusal {
+            migration,
+            line: "line 1",
+            partition: "public.incoming",
+            context: "dynamic ATTACH of a populated table",
+        },
     );
     assert_eq!(
         db.superuser()
@@ -588,11 +610,13 @@ END $$;"#;
         &own,
         &db,
         &mut sent,
-        migration,
         &[Migration::new(migration, &[statement])],
-        "line 1",
-        "public.incoming",
-        "dynamic ATTACH of a populated table hidden by forced row security",
+        PartitionRefusal {
+            migration,
+            line: "line 1",
+            partition: "public.incoming",
+            context: "dynamic ATTACH of a populated table hidden by forced row security",
+        },
     );
     assert_eq!(
         db.superuser()
@@ -667,11 +691,13 @@ $d$;"#;
         &own,
         &db,
         &mut sent,
-        migration,
         &[Migration::new(migration, &[guard, block])],
-        "line 3",
-        "public.high",
-        "a partition created and written in one statement with track_counts off",
+        PartitionRefusal {
+            migration,
+            line: "line 3",
+            partition: "public.high",
+            context: "a partition created and written in one statement with track_counts off",
+        },
     );
     assert!(
         !db.has_table("high"),
