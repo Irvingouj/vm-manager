@@ -1736,7 +1736,7 @@ vibe deploy [--project <directory>] [--allow-data-loss] [--timeout <seconds>] [-
 The project, `node`, the packages, the folder of its own in `TMPDIR`, the process groups, an interruption and the way a tool's words are quoted are as for `vibe check`. `--timeout` (300 seconds without it; `deploy-timed-out`, the message naming what it was doing) holds everything the command does on the machine; sending the Version has its own end, below. What is looked at, in this order, each ending the command when it does not hold:
 
 1. The command line (`2`), the project (`not-a-project`), the sign-in (`4`).
-2. **Git.** `git` on the `PATH` (`git-missing`, exit code `1`); the project is inside a Git repository with at least one commit (`not-a-repository`, exit code `1`; also a repository whose commits are not named by 40 hex digits, the SHA-256 object format, since the platform records a commit by them); and **nothing of the project's folder is uncommitted**: no file changed, staged, removed or untracked (ignored files do not count), else reason `uncommitted-changes`, exit code `1`, with `"files": [ "<path relative to the project>", ... ]` (each file by its own path, also those of a folder git does not know and those whose names have spaces or other letters, a file renamed by both its names, in the order of their paths; at most 50, and `"more": <n>` when there are more), and a message that says to commit them and deploy again. The Version's commit is the repository's `HEAD`.
+2. **Git.** `git` on the `PATH` (`git-missing`, exit code `1`); the project directory is the working-tree root of a Git repository with at least one commit (`not-a-repository`, exit code `1`; also a repository whose commits are not named by 40 hex digits, the SHA-256 object format, since the platform records a commit by them); a project in a strict subdirectory of a repository is refused as `nested-project` (see "A dedicated repository rooted at the project" under "Git hosting"); and **nothing of the project's folder is uncommitted**: no file changed, staged, removed or untracked (ignored files do not count), else reason `uncommitted-changes`, exit code `1`, with `"files": [ "<path relative to the project>", ... ]` (each file by its own path, also those of a folder git does not know and those whose names have spaces or other letters, a file renamed by both its names, in the order of their paths; at most 50, and `"more": <n>` when there are more), and a message that says to commit them and deploy again. The Version's commit is the repository's `HEAD`.
 3. `node` and the packages, as for `vibe check`.
 4. **The Application.** A Manifest that cannot be read has no name to look for: this step is left out and the checks of step 6 end the deploy. When the installation has an Application of the Manifest's name and the User is not a Contributor of it: exit code `3`, reason `not-a-contributor`; the message names its Contributors and says to ask one of them, or to choose another `name` in `manifest.ts`. Nothing is built or sent. When it has none, the deploy will create it.
 5. **Each declared Resource is pulled again**, as `vibe pull` does. A structure that has changed since it was pulled is written into `resources/<name>/` (the only files a deploy changes in the project). A Resource the User holds no Grant on cannot be pulled, and neither can one whose shared database does not answer (`structure-unavailable`): the pulled definition in the project is used as it is, with the fingerprint its second line gives, and the deploy warns (below). A declared Resource that is not registered, or not pulled, is left to the checks.
@@ -6088,10 +6088,29 @@ Choices made by the agent for this ticket:
 - `vibe source-target [--project <directory>] [--application <name>]
   [--json]` previews the target without building, refreshing Resources,
   creating an Application, publishing or contacting an external Git host.
-  With `--application` accept a plain Git repository. Otherwise use the
-  project's Application. JSON includes `application`, `git_commit` and
-  `confirmation`. Show the same approval scope as the command it previews.
-  The preview never grants permission to send source.
+  With `--application` accept a plain Git repository at its working-tree
+  root (see "A dedicated repository rooted at the project" below).
+  Otherwise use the project's Application. JSON includes `application`,
+  `git_commit` and `confirmation`. Show the same approval scope as the
+  command it previews. The preview never grants permission to send source.
+- **A dedicated repository rooted at the project.** `vibe deploy`,
+  `vibe push` and `vibe source-target` (including plain Git through
+  `--application`, and their MCP tool calls) accept a project only when
+  the project directory is the working-tree root of its Git repository:
+  the nearest enclosing repository's working-tree top is the project
+  directory itself. A project in a strict subdirectory of a repository is
+  refused with exit code `1`, reason `nested-project`, before packing,
+  building, creating an Application, publishing source, recording a push
+  or Version, or asking for source confirmation. The message says that the
+  project is inside a larger repository, to separate it into its own
+  repository at the project root, and that nothing was built or sent. No
+  flag overrides this, and the tool never selects a subdirectory, filters
+  objects, rewrites history or makes a new commit. A project whose own
+  working-tree root is the project directory (including a linked worktree)
+  is accepted even if another repository encloses it. A dedicated
+  repository at the root can still contain sensitive history; this refusal
+  grants no permission to upload source, and each publication still needs
+  the Builder's explicit approval.
 - For every target require both `--allow-source-upload` and
   `--confirm-source <confirmation>` in the CLI and MCP. Return exit 3
   `source-upload-confirmation-required` and `error.confirmation` for
@@ -6177,14 +6196,15 @@ Choices made by the agent for this ticket:
   `source-upload-confirmation-required`,
   before creating an Application or publishing anything. Ask the Builder
   to approve sending the whole repository history reachable from the
-  selected commit, including deleted files and files outside a project
-  subdirectory. One approval covers passing both flags for that upload;
-  `--confirm-source` is the confirmation value returned by the preview,
-  not an additional approval request. Identify the destination
-  installation, Application and audience (Contributors for hosted source).
-  Send no other refs or objects.
-  This applies at the repository root too. Neither `--allow-data-loss` nor
-  `--allow-source-upload` answers the other question.
+  selected commit, including deleted files and every file of the directory
+  whose working-tree root is the project. One approval covers passing both
+  flags for that upload; `--confirm-source` is the confirmation value
+  returned by the preview, not an additional approval request. Identify
+  the destination installation, Application and audience (Contributors for
+  hosted source). Send no other refs or objects. Neither
+  `--allow-data-loss` nor `--allow-source-upload` answers the other
+  question. A nested project is always refused as `nested-project`, and no
+  approval overrides that refusal.
 - `vibe deploy` keeps the existing local checks, including the data-loss
   question, before publishing any source. After those checks and creation
   of a missing Application, push the exact checked commit before submitting

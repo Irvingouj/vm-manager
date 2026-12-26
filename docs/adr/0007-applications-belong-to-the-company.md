@@ -31,11 +31,14 @@ the signed-in Resource list must be present before deployment can create
 an Application. Release numbers alone do not establish this capability.
 
 The tool uses its signed-in API connection to send a self-contained Git
-pack. Git receives no platform credential. The tool selects one committed
-HEAD, even for a project below the repository root. It asks for the
-Builder's consent on each push and deploy because that history can contain
-deleted files and other projects. Gitlinks do not transfer the contents of
-other repositories.
+pack. Git receives no platform credential. The project is the working-tree
+root of a dedicated Git repository for the Application; the tool selects
+its committed HEAD. It refuses a project in a strict subdirectory of a
+repository (`nested-project`) and neither selects only that subdirectory
+nor rewrites history. It asks for the Builder's consent on each push and
+deploy because the repository's history can contain deleted files and
+sensitive files, even at the root. Gitlinks do not transfer the contents
+of other repositories.
 
 Both sides index the tool pack in a fresh repository with strict object
 checks and compare the reachable object count with the pack count.
