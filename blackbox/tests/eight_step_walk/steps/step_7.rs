@@ -8,6 +8,7 @@ use blackbox::DOMAIN;
 use blackbox::browser::{self, describe_steps};
 use blackbox::dashboard;
 use blackbox::reference;
+use blackbox::sessions::GRACE;
 use blackbox::tool::Machine;
 use serde_json::json;
 
@@ -89,18 +90,51 @@ pub fn step_7_hedy_finds_app_on_dashboard_and_with_her_tool(
         "expected the Dashboard's link to need no second provider authorization\n{}",
         describe_steps(&steps)
     );
-    let incidents = reference::assert_http_incidents(
-        &last.response,
-        200,
-        "Hedy opening incident-board from the Dashboard",
+    let content_type = last.response.headers_named("content-type");
+    assert!(
+        content_type
+            .iter()
+            .any(|value| value.to_ascii_lowercase().starts_with("text/html")),
+        "expected Hedy's Dashboard link to show incident-board's HTML page, got content type {content_type:?}\n{}",
+        last.response.describe()
     );
-    world.assert_note_on_incident_one(
-        &incidents,
-        grace.note_id,
-        &grace.updated_body,
-        local,
-        "Hedy sees Grace's edited note",
+    let html = last.response.text();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&html).is_err(),
+        "expected Hedy's Dashboard link to show a complete HTML page, not JSON\n{html}"
     );
+    assert!(
+        html.to_ascii_lowercase().contains("<html"),
+        "expected Hedy's Dashboard link to show a complete HTML page\n{html}"
+    );
+    let note_hook = format!("data-vm-note=\"{}\"", grace.note_id);
+    for expected in [
+        "Disk full on db-7",
+        world.db.row_marker.as_str(),
+        grace.updated_body.as_str(),
+        GRACE,
+        "data-vm-incident=\"1\"",
+        "data-vm-incident=\"3\"",
+        "data-vm-note-author",
+        note_hook.as_str(),
+    ] {
+        assert!(
+            html.contains(expected),
+            "expected Hedy's page to show {expected:?}\n{html}"
+        );
+    }
+    for hidden in ["Login page slow", local.note_body.as_str()] {
+        assert!(
+            !html.contains(hidden),
+            "expected Hedy's page not to show the closed incident or local note {hidden:?}\n{html}"
+        );
+    }
+    for title in &local.local_incident_titles {
+        assert!(
+            !html.contains(title.as_str()),
+            "expected Hedy's page not to show the local incident title {title:?}\n{html}"
+        );
+    }
     let records = world.at.vm.records_of(&last.response);
     assert_eq!(
         records.request["application"],
