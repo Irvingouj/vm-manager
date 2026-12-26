@@ -1917,15 +1917,22 @@ fn a_remaining_static_row_keeps_release_claimed_until_cleanup_can_delete_it() {
         Duration::from_secs(10),
         Duration::from_millis(50),
         || {
-            let app = sql.value("SELECT 1 FROM applications WHERE name='board' AND retiring");
-            if app.is_none()
+            if sql
+                .value("SELECT 1 FROM applications WHERE name='board' AND retiring")
+                .is_some()
+            {
+                return Some(());
+            }
+            if sql
+                .value("SELECT 1 FROM applications WHERE name='board'")
+                .is_none()
                 && sql
                     .value("SELECT 1 FROM static_files WHERE application_name='board'")
                     .is_some()
             {
                 panic!("cleanup released the Application while its static row remained");
             }
-            app.map(|_| ())
+            None
         },
     );
     let carol_api = vm.api_as(&carol());
