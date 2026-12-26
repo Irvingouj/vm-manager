@@ -255,7 +255,7 @@ vibe request --as outsider /
 
 ## 8. Deploy it
 
-A deploy sends the project's last commit, so the project must be a Git repository with everything committed:
+A deploy sends the project's last commit, so the project must be the working-tree root of its own Git repository, with everything committed. A project inside a larger repository is refused; separate it into its own repository at the project root:
 
 ```sh
 git init
@@ -265,8 +265,9 @@ vibe source-target --json
 ```
 
 Show the Builder the installation, User, Application, commit and destination.
-Ask for approval to upload all Git history reachable from that commit,
-including deleted files and files outside the project directory. All
+Ask for approval to upload all Git history reachable from that commit in
+the project's own repository, including deleted files and history beyond
+the project's current commit. All
 Contributors can read hosted Git. For [external Git](adr/0007-applications-belong-to-the-company.md#external-git-publication-2026-12-24-details-chosen-by-the-agent),
 the external host controls access. After approval, substitute the preview’s
 `confirmation` in `vibe deploy --allow-source-upload --confirm-source <confirmation>`.

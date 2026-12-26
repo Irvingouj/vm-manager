@@ -132,7 +132,7 @@ impl Target {
             ),
         };
         let message = format!(
-            "Ask the Builder before uploading the whole repository history reachable from commit {git_commit}, including deleted files and other projects outside the project directory. Installation {domain} ({installation}), User {}, Application {application}, {scope}",
+            "Ask the Builder before uploading the whole repository history reachable from commit {git_commit}, including deleted files and every file of the project directory. Installation {domain} ({installation}), User {}, Application {application}, {scope}",
             kept.user
         );
         Preview {
@@ -280,6 +280,9 @@ impl Repository {
             .ancestors()
             .find(|p| p.join(".git").exists())
             .ok_or_else(no_commit)?;
+        if root != project {
+            return Err(nested_project());
+        }
         let output = run(
             command(root).args([
                 "rev-parse",
@@ -397,6 +400,14 @@ impl Repository {
 
 fn no_commit() -> Ending {
     Ending::new(Exit::Failed,"not-a-repository","Use a Git repository with a committed HEAD (40 hex digits). Commit your work and try again.".to_owned())
+}
+
+fn nested_project() -> Ending {
+    Ending::new(
+        Exit::Failed,
+        "nested-project",
+        "The project is inside a larger Git repository: separate it into its own repository rooted at the project directory (git init, then commit), then try again. Nothing was built or sent.".to_owned(),
+    )
 }
 
 pub(super) struct Packed {

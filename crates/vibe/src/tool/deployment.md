@@ -17,8 +17,11 @@ Commit the reviewed changes. Sign in and verify the installation with
 `vibe whoami`. For an existing Application you must be a Contributor.
 Get the Builder's approval: the first deploy creates the Application,
 and each deploy normally changes the serving Version immediately.
-Each deploy also publishes the whole Git history reachable from the selected
-commit, including deleted files and files outside the project subdirectory.
+The project must be the working-tree root of its own Git repository: a
+project inside a larger repository is refused as `nested-project`, with
+nothing built or sent. Each deploy publishes the whole Git history reachable
+from the selected commit in that repository, including deleted files and
+history beyond the project's current commit.
 Run `vibe source-target --json` to preview the destination without a build,
 Resource refresh or upload. For a plain Git repository, use
 `vibe source-target --application <name> --json`. Show the Builder the
