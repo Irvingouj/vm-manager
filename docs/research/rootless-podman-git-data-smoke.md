@@ -99,16 +99,16 @@ source/test/product file was changed for this evidence.
 ## Integrated debug binary workflow smoke (9ba63053)
 
 Date: 2026-12-26 UTC. This is a separate rootless Podman smoke of the actual
-integrated debug binary from `9ba63053cf671830061e3671f28be13e76049f40`
-(`/home/irvingou/.cache/vm-verify-201/target/debug/vibe`), not another run of
-the older `vibe 0.1.10` artifact. The verification checkout was read only; no
-file in it was changed and its binary still hashed
+integrated debug binary built from `9ba63053cf671830061e3671f28be13e76049f40`
+(`target/debug/vibe` in that verification checkout), not another run of the
+older `vibe 0.1.10` artifact. The verification checkout was read only; no file
+in it was changed and its binary still hashed
 `c8c3cac7de88621eda7c7ddc495234024deda84457235239195cf7fec7ccbe45` afterward.
 
 ### Binary, loader and image
 
-- A private copy (`/tmp/opencode/issue52-podman-integrated/bin/vibe`, same
-  SHA-256 `c8c3cac7de88621eda7c7ddc495234024deda84457235239195cf7fec7ccbe45`)
+- A private copy of that binary (same SHA-256
+  `c8c3cac7de88621eda7c7ddc495234024deda84457235239195cf7fec7ccbe45`)
   reported `vibe 0.1.11` (`execution core: openworkers-core v0.18.1,
   openworkers-runtime-v8 v0.18.7 (patched, vendor/VENDORED.md)`).
 - Its highest required symbol version was `GLIBC_2.39`. The reused
@@ -117,10 +117,9 @@ file in it was changed and its binary still hashed
 - A new local image (ID
   `22f2fb5e7f9c6103c92421854d98b666c01e7490d21fa79e66d8f9f062460302`,
   `User=65532:65532`, entrypoint `/usr/local/bin/vibe`, size 292,742,574 bytes)
-  was imported into an isolated rootless Podman store under
-  `/tmp/opencode/issue52-podman-integrated` (`--root`, `--runroot`, `--tmpdir`,
-  `--storage-driver overlay`, `--events-backend none`). The image tar was built
-  from the existing `vibe-rootfs` by replacing only
+  was imported into an isolated rootless Podman store (`--root`, `--runroot`,
+  `--tmpdir`, `--storage-driver overlay`, `--events-backend none`). The image
+  tar was built from the existing `vibe-rootfs` by replacing only
   `/usr/local/bin/vibe` with the private copy and setting the archive's
   Dockerfile-intended ownership (`git-data`, `git-data/vibe` and `/home/nonroot`
   `65532:65532`; other entries root). No image or package was downloaded.
@@ -149,26 +148,11 @@ runs every `serve` invocation as user `65532:65532` inside Podman:
   `XDG_DATA_HOME=/var/lib/vibe/git-data`, `TMPDIR=/tmp`, and the rig's
   disposable `VIBE_DATABASE_URL`/`VIBE_SECRET_KEY` (values never logged).
 - The selected test was run once under an unprivileged user-systemd memory cap
-  (`VIBE_TEST_SCOPE_CAP=4G`), `taskset -c 0`, `nice -n 19`, and a 240 s timeout:
-
-```sh
-VIBE_TEST_SCOPE_CAP=4G scripts/test-scope.sh taskset -c 0 nice -n 19 \
-  timeout --kill-after=10s 240s env -i \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    HOME="$BASE/home" XDG_CACHE_HOME="$BASE/cache" \
-    XDG_CONFIG_HOME="$BASE/config" XDG_DATA_HOME="$BASE/data" \
-    TMPDIR="$BASE/work-tmp" LANG=C.UTF-8 \
-    CARGO_MANIFEST_DIR="$BASE/rig/blackbox" \
-    VIBE_BIN="$BASE/vibe-wrapper.py" \
-    VIBE_TEST_PG_BIN=/home/irvingou/.cache/vm-blackbox/postgres-18.6.0-linux-amd64/bin \
-    "$BASE/bin/git_hosting" \
-    another_contributor_clones_pushes_then_deploys_and_versions_survive_restart \
-    --exact --nocapture --test-threads=1
-```
-
-(`$BASE` was `/tmp/opencode/issue52-podman-integrated`; the wrapper and image
-builder are kept in
-`/tmp/opencode/issue52-podman-integrated-evidence/`.) The result was:
+  (`VIBE_TEST_SCOPE_CAP=4G`), `taskset -c 0`, `nice -n 19`, and a 240 s timeout.
+  Its disposable `HOME`, XDG directories, `TMPDIR` and rig manifest directory
+  were empty temporary locations, `VIBE_BIN` named the local Podman wrapper,
+  and `VIBE_TEST_PG_BIN` named an existing local Postgres 18.6.0 `bin`
+  directory. The result was:
 
 ```text
 running 1 test
@@ -176,6 +160,9 @@ test another_contributor_clones_pushes_then_deploys_and_versions_survive_restart
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 10.05s
 ```
+
+The wrapper and image builder used for this measurement were local untracked
+helpers; they are not part of this repository.
 
 This test exercised the real 0.1.11 debug program with synthetic identities
 only (`dana`/`alice` in `builders`, stand-in sign-in) and a disposable local
@@ -207,37 +194,67 @@ refs/vibe/tips/776c1a85...: 776c1a85ba93f86588fa5e29521e3bc1cc462f93 (Documentat
 refs/vibe/tips/f9b42b8a...: f9b42b8abc36acaf96f60a9220ad95887a2fb769 (A new project)
 ```
 
-Afterward `podman system reset --force` and `rm -rf` removed only this isolated
-store/workspace; the default rootless Podman store remained empty, no process
-from this run remained, and the reused artifact hashes were unchanged:
+The isolated store and temporary workspace for this smoke were then discarded;
+the default rootless Podman store remained empty, no process from this run
+remained, and the reused artifact hashes were unchanged:
 `vibe-rootfs` `8752b932cbfe1db7459cce9dec7f6926160c2b3baff4b107a173df5d58a84318`,
 `distroless-rootfs` `36873387029f20ba23b23da3b723897c9d0ccac3d4c74aeef7e5dbc6fb4b5973`.
 
-### Reproduction outline
+### Reproducing the workflow
 
-With the kept scripts in `/tmp/opencode/issue52-podman-integrated-evidence/`:
+The repository contains the black-box test
+(`blackbox/tests/git_hosting.rs`, case
+`another_contributor_clones_pushes_then_deploys_and_versions_survive_restart`)
+and the scoped runners (`scripts/test-scope.sh`, `scripts/test-capped.sh`), so
+the host-run workflow can be repeated from a checkout of `9ba63053` whose Node
+workspace dependencies and a local Postgres 18 `bin` directory are already
+present. Point `VIBE_TEST_PG_BIN` at that directory; omit the `env` line below
+if the harness finds a cached Postgres 18 on its own.
 
 ```sh
-BASE=/tmp/opencode/issue52-podman-integrated
-VERIFY=/home/irvingou/.cache/vm-verify-201
-ROOTFS=/tmp/opencode/issue52-debian-runtime/vibe-rootfs
-rm -rf "$BASE"; mkdir -p "$BASE"/{bin,root,runroot,tmp} "$BASE/rig/blackbox" \
-  "$BASE"/{home,cache,config,data,work-tmp,shm}
-cp --reflink=auto "$VERIFY/target/debug/vibe" "$BASE/bin/vibe"
-python3 /tmp/opencode/issue52-podman-integrated-evidence/build_image.py \
-  "$ROOTFS" "$BASE/bin/vibe" "$BASE/rootfs.tar"
-POD=(podman --root "$BASE/root" --runroot "$BASE/runroot" --tmpdir "$BASE/tmp" \
-  --storage-driver overlay --events-backend none)
-"${POD[@]}" import --change 'USER 65532:65532' \
-  --change 'ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
-  --change 'ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' \
-  --change 'ENV MALLOC_MMAP_THRESHOLD_=32768' \
-  --change 'ENTRYPOINT ["/usr/local/bin/vibe"]' --change 'CMD ["serve"]' \
-  "$BASE/rootfs.tar" localhost/vibe-integrated-smoke:local
-# set up rig symlinks (blackbox/fixtures -> verify-201/blackbox/fixtures,
-# sdk/node_modules/etc -> verify-201), copy and run as above, then:
-"${POD[@]}" system reset --force; rm -rf "$BASE"
+VIBE_TEST_SCOPE_CAP=4G \
+  scripts/test-scope.sh taskset -c 0 nice -n 19 timeout --kill-after=10s 240s \
+  env VIBE_TEST_PG_BIN=/path/to/postgres-18/bin \
+  cargo test -p blackbox --test git_hosting \
+  another_contributor_clones_pushes_then_deploys_and_versions_survive_restart \
+  -- --exact --nocapture --test-threads=1
 ```
+
+To repeat the measured Podman variant from such a checkout, use a locally
+supplied wrapper for `VIBE_BIN` instead of the checkout binary:
+
+```sh
+VIBE_TEST_SCOPE_CAP=4G \
+  scripts/test-scope.sh taskset -c 0 nice -n 19 timeout --kill-after=10s 240s \
+  env VIBE_BIN=/path/to/local-podman-wrapper \
+      VIBE_TEST_PG_BIN=/path/to/postgres-18/bin \
+  cargo test -p blackbox --test git_hosting \
+  another_contributor_clones_pushes_then_deploys_and_versions_survive_restart \
+  -- --exact --nocapture --test-threads=1
+```
+
+The following are required for that Podman variant but are not in this
+repository and cannot be supplied by a checkout alone:
+
+- A local wrapper that accepts the rig's `serve` arguments and environment,
+  runs non-serve commands with the checkout-built `vibe`, and runs `serve` as
+  `65532:65532` in a rootless Podman image with the measured confinement
+  (`--pull=never`, `--read-only`, `--cap-drop=ALL`,
+  `--security-opt=no-new-privileges`, bounded non-executable `/tmp` tmpfs,
+  `--network=host` for loopback-only serving). It must map the rig's
+  disposable `XDG_DATA_HOME` to one named Podman volume at
+  `/var/lib/vibe/git-data`, pass only the image environment plus
+  `XDG_DATA_HOME`, `TMPDIR`, and the rig's disposable
+  `VIBE_DATABASE_URL`/`VIBE_SECRET_KEY`, and manage container lifecycle so each
+  `serve` start or restart uses a fresh container on that volume and no
+  container outlives the rig process.
+- A local base rootfs and imported image containing `/usr/local/bin/vibe`,
+  local `git`, `prlimit`, the loader and its libraries. This smoke reused the
+  existing external `vibe-rootfs` artifact and a local image import; the
+  wrapper, rootfs/image, and local Postgres/Node dependency caches are not
+  tracked by the repository.
+- Isolated Podman storage (`--root`, `--runroot`, `--tmpdir`) for the wrapper's
+  containers and volumes, so no existing Podman store is reused.
 
 ### Evidence status and limits
 
