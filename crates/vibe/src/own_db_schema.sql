@@ -253,6 +253,22 @@ CREATE UNLOGGED TABLE IF NOT EXISTS vm.partition_touches (
     table_name text NOT NULL
 );
 
+-- Present only inside a Version's migration transaction, while the
+-- partition-touch triggers the migration audit needs are installed. The
+-- migration role cannot write here; a rollback removes it with the
+-- temporary triggers, and the host removes both before the commit.
+CREATE UNLOGGED TABLE IF NOT EXISTS vm.migration_audit (
+    one boolean PRIMARY KEY DEFAULT true CHECK (one)
+);
+
+-- The root partition-touch triggers the platform installed for the
+-- migration audit in this transaction. Any trigger calling
+-- `vm.capture_touch()` that is not one of these or their Postgres clones
+-- was made by a migration and is refused.
+CREATE UNLOGGED TABLE IF NOT EXISTS vm.migration_touch_roots (
+    trigger_oid oid PRIMARY KEY
+);
+
 -- Records that a row of the partition being changed was touched during a
 -- migration statement. The table owner is the migration role only while a
 -- migration session runs as that role; an Application's runtime session
@@ -623,30 +639,36 @@ BEGIN
             CASE WHEN v_table.event = 'update_pair' THEN 'ROW' ELSE 'STATEMENT' END, v_table.fn);
         v_made := v_made + 1;
     END LOOP;
-    -- A partitioned table carries one row trigger for row touches, cloned
-    -- by Postgres to its partitions now and to each partition made or
-    -- attached later. A partition of such a tree already has the clone.
-    FOR v_table IN
-        SELECT c.oid AS table_oid, c.oid::pg_catalog.regclass AS relation
-          FROM pg_catalog.pg_class c
-          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.relkind = 'p'
-           AND n.nspname <> 'vm' AND n.nspname <> 'information_schema'
-           AND pg_catalog.left(n.nspname, 3) <> 'pg_'
-           AND pg_catalog.pg_has_role(c.relowner, 'USAGE')
-           AND c.oid = pg_catalog.pg_partition_root(c.oid)
-           AND (p_tables IS NULL OR c.oid = ANY (p_tables))
-           AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger g
-                            WHERE g.tgrelid = c.oid
-                              AND g.tgfoid = 'vm.capture_touch()'::pg_catalog.regprocedure)
-         ORDER BY c.oid
-    LOOP
-        v_name := 'vm_capture_touch_' || v_table.table_oid::text;
-        EXECUTE pg_catalog.format(
-            'CREATE TRIGGER %I AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION vm.capture_touch()',
-            v_name, v_table.relation);
-        v_made := v_made + 1;
-    END LOOP;
+    -- Inside a Version's migration transaction only, every partitioned
+    -- root carries a row trigger for row touches (Postgres clones it to
+    -- its existing and future partitions). It is dropped again before the
+    -- Version commits; outside a migration no touch trigger is made.
+    IF EXISTS (SELECT FROM vm.migration_audit) THEN
+        FOR v_table IN
+            SELECT c.oid AS table_oid, c.oid::pg_catalog.regclass AS relation
+              FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind = 'p'
+               AND n.nspname <> 'vm' AND n.nspname <> 'information_schema'
+               AND pg_catalog.left(n.nspname, 3) <> 'pg_'
+               AND pg_catalog.pg_has_role(c.relowner, 'USAGE')
+               AND c.oid = pg_catalog.pg_partition_root(c.oid)
+               AND (p_tables IS NULL OR c.oid = ANY (p_tables))
+               AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger g
+                                WHERE g.tgrelid = c.oid
+                                  AND g.tgfoid = 'vm.capture_touch()'::pg_catalog.regprocedure)
+             ORDER BY c.oid
+        LOOP
+            v_name := 'vm_capture_touch_' || v_table.table_oid::text;
+            EXECUTE pg_catalog.format(
+                'CREATE TRIGGER %I AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION vm.capture_touch()',
+                v_name, v_table.relation);
+            INSERT INTO vm.migration_touch_roots (trigger_oid)
+            SELECT g.oid FROM pg_catalog.pg_trigger g
+             WHERE g.tgrelid = v_table.table_oid AND g.tgname = v_name;
+            v_made := v_made + 1;
+        END LOOP;
+    END IF;
     RETURN v_made;
 END
 $f$;
@@ -671,9 +693,18 @@ $f$;
 -- partitioned table in its partition tree. A trigger of a migration's own
 -- that calls the touch function has another name, shape, or table.
 CREATE OR REPLACE FUNCTION vm.partition_touch_ok(p_trigger oid) RETURNS boolean
-LANGUAGE sql STABLE PARALLEL SAFE
+LANGUAGE sql STABLE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
+WITH RECURSIVE chain(oid, parentid) AS (
+    SELECT g.oid, g.tgparentid
+      FROM pg_catalog.pg_trigger g
+     WHERE g.oid = p_trigger
+    UNION ALL
+    SELECT p.oid, p.tgparentid
+      FROM pg_catalog.pg_trigger p
+      JOIN chain c ON p.oid = c.parentid
+)
 SELECT EXISTS (
     SELECT 1
       FROM pg_catalog.pg_trigger g
@@ -698,7 +729,10 @@ SELECT EXISTS (
                 AND EXISTS (SELECT FROM pg_catalog.pg_trigger p
                              WHERE p.oid = g.tgparentid
                                AND p.tgname = g.tgname
-                               AND p.tgfoid = g.tgfoid))))
+                               AND p.tgfoid = g.tgfoid)))
+       AND EXISTS (SELECT FROM chain c
+                     JOIN vm.migration_touch_roots r ON r.trigger_oid = c.oid
+                    WHERE c.parentid = 0))
 $f$;
 
 CREATE OR REPLACE FUNCTION vm.capture_new_tables() RETURNS integer
@@ -725,7 +759,7 @@ $f$;
 -- `vm.capture_new_tables()` makes them, enabled, and no other trigger
 -- calling a function of `vm`.
 CREATE OR REPLACE FUNCTION vm.capture_whole(p_table oid) RETURNS boolean
-LANGUAGE sql STABLE PARALLEL UNSAFE
+LANGUAGE sql STABLE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
 SELECT NOT EXISTS (
@@ -756,8 +790,9 @@ SELECT NOT EXISTS (
                     WHERE g.tgrelid = p_table
                       AND g.tgfoid = 'vm.capture_touch()'::pg_catalog.regprocedure
                       AND NOT vm.partition_touch_ok(g.oid))
-   AND (NOT EXISTS (SELECT FROM pg_catalog.pg_class c
-                     WHERE c.oid = p_table AND (c.relkind = 'p' OR c.relispartition))
+   AND (NOT EXISTS (SELECT FROM vm.migration_audit)
+        OR NOT EXISTS (SELECT FROM pg_catalog.pg_class c
+                        WHERE c.oid = p_table AND (c.relkind = 'p' OR c.relispartition))
         OR EXISTS (SELECT FROM pg_catalog.pg_trigger g
                     WHERE g.tgrelid = p_table AND vm.partition_touch_ok(g.oid)))
 $f$;
@@ -959,7 +994,7 @@ DROP FUNCTION IF EXISTS vm.application_code(oid, oid);
 -- table's owner) is such code.
 CREATE OR REPLACE FUNCTION vm.capture_problems()
 RETURNS TABLE (rule text, message text)
-LANGUAGE sql STABLE PARALLEL UNSAFE
+LANGUAGE sql STABLE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
 WITH tabs AS (
@@ -1012,6 +1047,7 @@ SELECT 'capture-missing',
   FROM tabs t
   JOIN pg_catalog.pg_class c ON c.oid = t.oid
  WHERE (c.relkind = 'p' OR c.relispartition)
+   AND EXISTS (SELECT FROM vm.migration_audit)
    AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger g
                     WHERE g.tgrelid = t.oid AND vm.partition_touch_ok(g.oid))
 UNION ALL
@@ -1572,9 +1608,37 @@ AS $f$
 DECLARE
     v_made integer;
     v_table oid;
+    v_root record;
+    v_name text;
 BEGIN
     PERFORM vm.rewrite_who(p_token);
     DELETE FROM vm.partition_touches;
+    -- The migration audit lives only inside this transaction. Installing
+    -- on roots is idempotent across the Version's migrations and retries.
+    INSERT INTO vm.migration_audit (one) VALUES (true) ON CONFLICT (one) DO NOTHING;
+    PERFORM pg_catalog.set_config('vm.migration_audit', 'on', true);
+    FOR v_root IN
+        SELECT c.oid AS table_oid, c.oid::pg_catalog.regclass AS relation
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind = 'p'
+           AND n.nspname <> 'vm' AND n.nspname <> 'information_schema'
+           AND pg_catalog.left(n.nspname, 3) <> 'pg_'
+           AND pg_catalog.pg_has_role(c.relowner, 'USAGE')
+           AND c.oid = pg_catalog.pg_partition_root(c.oid)
+           AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger g
+                            WHERE g.tgrelid = c.oid
+                              AND g.tgfoid = 'vm.capture_touch()'::pg_catalog.regprocedure)
+         ORDER BY c.oid
+    LOOP
+        v_name := 'vm_capture_touch_' || v_root.table_oid::text;
+        EXECUTE pg_catalog.format(
+            'CREATE TRIGGER %I AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION vm.capture_touch()',
+            v_name, v_root.relation);
+        INSERT INTO vm.migration_touch_roots (trigger_oid)
+        SELECT g.oid FROM pg_catalog.pg_trigger g
+         WHERE g.tgrelid = v_root.table_oid AND g.tgname = v_name;
+    END LOOP;
     -- The tables gone: a table with storage by its file node, which
     -- Postgres has in its cache and has none of a table gone; a
     -- partitioned table, which has none ever, one by one (a few).
@@ -2332,6 +2396,8 @@ CREATE OR REPLACE FUNCTION vm.rewrite_done(p_token text, p_end boolean) RETURNS 
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
+DECLARE
+    v_touch record;
 BEGIN
     PERFORM vm.rewrite_who(p_token);
     DELETE FROM vm.partition_touches;
@@ -2343,6 +2409,25 @@ BEGIN
         -- under a new parent without statement triggers, or drop a table
         -- whose statement trigger it disabled. No such pair can outlive it.
         DELETE FROM vm.update_pairs p WHERE p.xid = pg_catalog.pg_current_xact_id();
+        -- The partition-touch triggers existed only for this transaction's
+        -- migration audit: drop their roots (Postgres drops the clones).
+        FOR v_touch IN
+            SELECT g.tgname, g.tgrelid::pg_catalog.regclass AS relation
+              FROM pg_catalog.pg_trigger g
+              JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE g.tgfoid = 'vm.capture_touch()'::pg_catalog.regprocedure
+               AND NOT g.tgisinternal
+               AND n.nspname <> 'vm' AND n.nspname <> 'information_schema'
+               AND pg_catalog.left(n.nspname, 3) <> 'pg_'
+               AND g.tgparentid = 0
+             ORDER BY g.tgrelid, g.tgname
+        LOOP
+            EXECUTE pg_catalog.format('DROP TRIGGER %I ON %s', v_touch.tgname, v_touch.relation);
+        END LOOP;
+        DELETE FROM vm.migration_audit;
+        DELETE FROM vm.migration_touch_roots;
+        PERFORM pg_catalog.set_config('vm.migration_audit', 'off', true);
         DELETE FROM vm.rewrite_nodes;
         DELETE FROM vm.rewrite_mark;
     END IF;
