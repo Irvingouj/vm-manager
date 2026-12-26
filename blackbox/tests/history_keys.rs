@@ -15,7 +15,7 @@ use blackbox::history_earlier::{
     CURRENT_FORM, FORM_NINE, assert_form, duplicate_ids, with_programs,
 };
 use blackbox::lost_answer::HeldPostgres;
-use blackbox::out_of_reach::capture_triggers;
+use blackbox::out_of_reach::{capture_triggers, platform_role};
 use blackbox::outbound_surface::DbProxy;
 use blackbox::own_database::{
     Own, OwnDatabase, assert_ok, comment_of, ident, literal, own_execute, own_query,
@@ -3299,7 +3299,8 @@ fn a_failed_rotation_audit_mark_keeps_the_name_reserved_until_a_retry_succeeds()
         "SELECT 1 FROM pg_database WHERE datname={}",
         literal(&db.name)
     );
-    db.superuser().batch(
+    let platform_role = platform_role(&db);
+    db.superuser().batch(&format!(
         "CREATE SEQUENCE public.fixture_audit_mark_attempts;
          CREATE FUNCTION public.reject_audit_mark() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -3310,8 +3311,25 @@ fn a_failed_rotation_audit_mark_keeps_the_name_reserved_until_a_retry_succeeds()
            RETURN NEW;
          END $$;
          CREATE TRIGGER reject_audit_mark BEFORE UPDATE ON vm.key_rotations
-         FOR EACH ROW EXECUTE FUNCTION public.reject_audit_mark();",
+         FOR EACH ROW EXECUTE FUNCTION public.reject_audit_mark();
+         GRANT USAGE ON SCHEMA public TO {};
+         GRANT USAGE ON SEQUENCE public.fixture_audit_mark_attempts TO {};",
+        ident(&platform_role),
+        ident(&platform_role),
+    ));
+    let proof = db.superuser();
+    proof.batch(&format!("SET ROLE {}", ident(&platform_role)));
+    let proved_attempt = proof.value("SELECT nextval('public.fixture_audit_mark_attempts')::text");
+    assert_eq!(
+        proved_attempt.as_deref(),
+        Some("1"),
+        "the fixture's platform role must be able to run nextval for the trigger"
     );
+    proof.batch(
+        "RESET ROLE;
+         ALTER SEQUENCE public.fixture_audit_mark_attempts RESTART;",
+    );
+    drop(proof);
 
     let guard = db.superuser();
     admin::delete(&own.api(), APP);
