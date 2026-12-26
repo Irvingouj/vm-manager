@@ -19,6 +19,9 @@ For contribution to be real, the source has to be somewhere every Contributor's 
 - The platform keeps Applications as well as running them.
 - The platform keeps an Application's source only in its built-in Git
   repositories; independent Git remotes remain outside it.
+- New Versions require platform verification that the selected commit and
+  its source are available in built-in Git; clients sending only a bundle
+  and commit ID must upgrade.
 - Who pushed a change is recorded by the platform from the signed-in identity, not taken from what the commit claims.
 - Deploying from a Git source raises where the build happens, which is unresolved.
 
@@ -259,11 +262,11 @@ under the Application lock.
 
 The tool supplies a request id for retry. The server issues the receipt
 and records it with the publication. Recover that result on a matching
-retry without publishing twice. Before accepting a Version, verify the
-id and receipt together. Only a legacy submission omitting both can be
-unverified (#202). These checks establish the source location; the Builder
-still supplies the bundle. Keep the Loader and own database lifecycle
-checks independent of the Git protocol.
+retry without publishing twice. Every new Version requires platform
+verification of the id, receipt, Application, commit and User together
+(product decision #202). These checks establish the source location; the
+Builder still supplies the bundle. Keep the Loader and own database
+lifecycle checks independent of the Git protocol.
 
 
 ### Source v2 protocol details (chosen by the agent)
@@ -299,9 +302,27 @@ expire with the push.
 After a lost reply, check `vibe pushes <name>`, built-in
 `refs/heads/main`, and `vibe versions <name>` before asking for approval
 again. A fresh invocation can record another push for the same tip and a
-deploy can create another Version. Only a hosted Version omitting both
-`application_id` and `hosted_receipt` can be unverified. Null, partial or
-mismatched claims are refused. This preserves legacy SHA-only submissions.
+deploy can create another Version. Every new Version requires verified
+source; omitting `application_id` or `hosted_receipt`, null, partial or
+mismatched claims is refused.
+
+### Verified source for every new Version (product decision #202)
+
+Every new Version, including one submitted directly through the API,
+requires platform verification that the corresponding Git commit and
+source are available in built-in Git. The submission must carry both
+`application_id` and `hosted_receipt`; the id, receipt, signed-in User and
+commit must agree with a recorded built-in Git push for the Application.
+The platform checks this before loading the bundle, before migrations and
+under the recording lock. Bundle-and-SHA-only submissions and older
+clients that omit either field are refused with no effect; they must
+upgrade before deploying.
+
+This verifies source availability, not how the submitted bundle was built.
+Versions already recorded keep their original source status and remain
+available: historical unverified Versions stay readable as `unverified`,
+and no new Version may be unverified. Local runs create local Versions
+without an installation submission or hosted source and are unaffected.
 
 ### Static files and Version admission carry the immutable id (chosen by the agent)
 

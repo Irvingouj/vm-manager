@@ -234,7 +234,7 @@ The creator is its first Contributor. A `description` of `null` is the same as n
   "git_commit": "<40 hex characters>" }
 ```
 
-All three fields are required (and, from the ticket "Static files", an optional `static`: "Static files: On the platform's API"). `declared_access.resources` may be an empty object; `kind` is `postgres`; `access` is `structure`, `read` or `write`. `bundle` is any text, and a Version is made only of a bundle that loads ("A Version is made only of a bundle that loads": until that ticket what did not run was still a Version). Answers `201` with the Version, which from then on is the Application's serving Version:
+All three fields are required (and, from the ticket "Static files", an optional `static`: "Static files: On the platform's API"; and from Git hosting, the required verified-source fields `application_id` and `hosted_receipt`: "Every new Version requires verified source" below). `declared_access.resources` may be an empty object; `kind` is `postgres`; `access` is `structure`, `read` or `write`. `bundle` is any text, and a Version is made only of a bundle that loads ("A Version is made only of a bundle that loads": until that ticket what did not run was still a Version). Answers `201` with the Version, which from then on is the Application's serving Version:
 
 ```json
 { "application": "incident-board", "number": 1, "declared_access": { ... }, "git_commit": "...",
@@ -6179,13 +6179,32 @@ to, push to, synchronize with or back up those remotes.
   have gone live. A missing answer or an unparseable success answer keeps
   the same guidance. There is no external write warning,
   `external_push_may_remain` member or external ref to check.
-- A verified Version submission includes both `application_id` and
-  `hosted_receipt`. Require the id, receipt, User, commit and destination
-  to agree before load, before migrations and under the recording lock.
-  Include `application_id` in verified Version `source` and check it in
-  the CLI. Reject partial, malformed or explicitly null fields. Only
-  omission of both on a genuine legacy SHA-only submission to a hosted
-  Application means `unverified` (#202).
+- **Every new Version requires verified source (product decision #202).**
+  A Version submission includes both `application_id` and
+  `hosted_receipt` with `bundle`, `declared_access` and `git_commit`;
+  both are required. Require the id, receipt, User and commit to agree
+  before load, before migrations and under the recording lock, and verify
+  that the receipt names a recorded built-in Git push for that Application,
+  commit and signed-in User. Include `application_id` in every verified
+  Version `source` and check it in the CLI. A body omitting either or both
+  (including a bundle-and-SHA-only legacy submission), giving either as
+  null or the wrong type, carrying a non-positive `application_id`, or
+  carrying a malformed receipt is refused as `400 malformed` before any
+  load, migration, Version, own-database or serving effect. An
+  `application_id` naming another Application is refused as `404 not-found`;
+  a well-formed receipt that does not name a recorded push for this
+  Application, commit and signed-in User is refused as `404 no-source`,
+  checked before load, before migrations and again under the recording
+  lock. Older clients must upgrade before deploying; there is no legacy
+  omission and the Version form no longer offers one. Verification
+  establishes availability of the commit and source in built-in Git, not
+  how the bundle was built. Local runs make local Versions, not
+  installation Version submissions, and need no hosted source.
+- Existing Versions recorded before this requirement remain available with
+  their original `source.status`: those without a verified receipt stay
+  `unverified`, and verified ones stay `hosted`. No new Version may be
+  recorded as `unverified`; an existing Version cannot be changed to gain a
+  receipt.
 
 - Source operations negotiated for one Application cannot write to a
   replacement with the same name. This holds even for the same Contributor
@@ -6244,11 +6263,13 @@ to, push to, synchronize with or back up those remotes.
   A new Application reusing the name cannot inherit it. Lifecycle cleanup
   removes only the platform's hosted data inside its Git store; employees'
   independent Git remotes are outside the platform and never contacted.
-- A legacy Version sent with a SHA alone has unverified source. Only
-  platform verification of the exact pushed commit for that Application
-  can attach a verified source location to a new deployment. A request's
-  assertion is insufficient. This says nothing about how the bundle was
-  built.
+- Every new Version records `source` as `hosted` with its verified
+  receipt. Versions already recorded without a receipt stay `unverified`
+  and remain available; no new Version may be recorded as `unverified`.
+  Only platform verification of the exact pushed commit for that
+  Application can attach a verified source location to a new deployment.
+  A request's assertion is insufficient. This says nothing about how the
+  bundle was built.
 
 #### Source v2 static files and Version lookup (chosen by the agent)
 
@@ -6293,11 +6314,10 @@ to, push to, synchronize with or back up those remotes.
   creating it, and the original claiming rules still apply. Only those
   routes can select the free-name behavior. A stale identity request at a
   free name must leave nothing for a subsequent creation to claim.
-- Carry the Application id established at Version admission through
-  `registry/versions.rs::static_refusal` to the initial `static_held`
-  lookup. This also applies when a legacy Version omits the wire id: use
-  the identity selected by the authenticated Editor. Preserve the existing
-  no-files and oversized-list short circuits.
+- Carry the Application id of the authenticated Editor at Version
+  admission through `registry/versions.rs::static_refusal` to the initial
+  `static_held` lookup. Preserve the existing no-files and oversized-list
+  short circuits.
 - Qualify the inventory read by the active Application's name and expected
   id in one statement or the same database snapshot, or lock the matching
   Application only in the statement that reads its inventory. Distinguish
@@ -6352,11 +6372,12 @@ to, push to, synchronize with or back up those remotes.
   retry already up to date adds no second push. Explicit tool publication
   for deployment may record the same tip with a new receipt.
   `GET /v1/applications/<name>/pushes` returns the command's history.
-- A `hosted_receipt` in a Version submission must match the
-  Application, commit and signed-in User before migrations. The Version
+- Every new Version submission includes `application_id` and a
+  `hosted_receipt` matching the Application, commit and signed-in User
+  before migrations; submission without either is refused. The Version
   response and history include `source` with `status: "hosted"` and the
-  matching `receipt`, or `status: "unverified"` when submitted without
-  one, even if the commit was previously pushed.
+  matching `receipt`. Historical Versions recorded before this requirement
+  may still answer `status: "unverified"`.
 
 ### Hosted repository recovery (chosen by the agent)
 
@@ -6431,9 +6452,10 @@ interrupted before its first committed push, remain retryable.
 
 - A fresh installation applies steps 1 through 30. From step 28 apply
   retention (29), then hosted Git (30); from step 29 apply only 30.
-  Restart applies neither again. Preserve Versions as unverified legacy
-  commits, Contributor access, drift evidence and stored deletion deadlines.
-  A retained Application remains inaccessible until restoration.
+  Restart applies neither again. Preserve existing Versions with their
+  original source status (legacy commits recorded before verification stay
+  `unverified`), Contributor access, drift evidence and stored deletion
+  deadlines. A retained Application remains inaccessible until restoration.
 - Deletion blocks Git discovery, both RPCs, tool source access and push
   history. Restore within retention reopens the same repository and audit.
   At expiry reclaim the hosted directory and push records by immutable
@@ -6500,8 +6522,10 @@ interrupted before its first committed push, remain retryable.
   creating an Application or sending source, `vibe deploy` requires that
   capability. Without it, exit 1 `source-unavailable`, tell the Builder
   to upgrade the installation and leave no empty Application. Never infer
-  the capability from the release version. A legacy SHA-only Version on
-  hosted Git has `source.status` `unverified` in the Version API.
+  the capability from the release version. Historical Versions recorded
+  before source verification (or migrated from an earlier installation) have
+  `source.status` `unverified` in the Version API; new submissions without
+  verified source are refused.
 - Git must support `--no-lazy-fetch` (upstream Git 2.45 or later).
   Check the actual option. Distinguish `git-missing`, `git-too-old` and
   on Linux `prlimit-missing` (exit 1). The tool needs `/usr/bin/prlimit`
