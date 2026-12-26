@@ -243,6 +243,71 @@ the same project without any approval flags. It exited 1 with
 This checks Git discovery on the Builder's machine. Hosted Git, upload
 confirmation and the server's Git dependencies were not exercised.
 
+## Hosted Git CLI paths, dependencies and Windows gaps (#52)
+
+**Verified on Linux x64 glibc.** At implementation commit `c5e2cafd` with
+the [Git path tests](../../blackbox/tests/git_path_bytes.rs), a capped
+single-thread run passed all 6 cases. They exercise supported CLI discovery
+(`vibe source-target` and refusal paths) for a repository beneath a real
+non-UTF-8 ancestor (`parent-\xff`), a linked worktree beneath that ancestor,
+paths containing spaces and Unicode, a repository path ending in a carriage
+return, a nested project beneath a non-UTF-8 ancestor (refused as
+`nested-project`), and ambiguous multiline discovery output (refused as
+`not-a-repository`) without side effects. The same scoped verification passed
+`nested_project` (13/13), `git_compatibility` (7/7) and `deploy_git` (8/8);
+`cargo fmt --all --check` and workspace Clippy also passed.
+
+On Unix, repository root, index and object discovery now keeps native path
+bytes from Git (`OsStringExt`, split only at LF), preserves trailing CR
+bytes, rejects NUL bytes, extra or missing records, and fails closed as
+`not-a-repository`; the canonical reported root is still compared with the
+project, so nested-project refusals and linked worktrees keep their existing
+behavior (`blackbox/CONTRACT.md`, "Git hosting: A dedicated repository rooted
+at the project"). Non-Unix keeps the previous UTF-8 text parsing.
+
+**Deliberate dependencies (read from source).** The chosen Git CLI paths in
+[`hosted_git.rs`](../../crates/vibe/src/hosted_git.rs) and
+[`tool/source.rs`](../../crates/vibe/src/tool/source.rs) require Git 2.45 or
+later (`--no-lazy-fetch`), `/usr/bin/prlimit` on Linux, and a sanitized
+`PATH` containing only absolute entries ([`config.rs`](../../crates/vibe/src/config.rs)).
+Git runs with a cleared environment and disabled repository/system config,
+transport and lazy fetching; `git-missing`, `git-too-old`,
+`prlimit-missing`, `not-a-repository` and `nested-project` remain exit-code-1
+refusals with nothing built, written or published. These are deliberate
+requirements, not fallbacks: do not run Git against an untrusted pack without
+the Linux limits. See `blackbox/CONTRACT.md` ("Git compatibility and
+deployment limits") and ADR 0007. Linux refusal cases are covered by
+`git_compatibility`; macOS and Windows execution of these requirements is
+not verified here.
+
+**New Windows gaps (read from source; not verified).** No Windows-native
+build or run was performed. #40 already records Windows native build and
+execution as unverified, and [`disk.rs`](../../crates/vibe/src/disk.rs) has
+pre-existing unconditional Unix imports. The #52 paths add new Unix-only
+assumptions that must be addressed before claiming Windows support:
+
+- [`disk.rs`](../../crates/vibe/src/disk.rs) `publish_folder` (used by
+  `vibe clone`) calls `rustix::fs::renameat_with` with
+  `RenameFlags::NOREPLACE`; locked rustix 1.1.6 provides that API on Apple,
+  Linux and Redox, not Windows.
+- [`hosted_git/store.rs`](../../crates/vibe/src/hosted_git/store.rs) opens
+  `/` and requires components to start with `Component::RootDir`, then uses
+  `openat`, `mkdirat`, `statat` and `Dir` for hosted repositories. Windows
+  drive-prefixed paths start with a prefix component and are rejected/unported.
+- [`hosted_git.rs`](../../crates/vibe/src/hosted_git.rs) `limited_git`'s
+  non-Linux branch (which includes Windows) sets `GIT_CONFIG_GLOBAL`,
+  `GIT_GRAFT_FILE` and `core.hooksPath` to `/dev/null`, and falls back to
+  `/usr/bin:/bin`; Windows uses `NUL` and native path rules, so this branch
+  is not Windows-ready. `config.rs` also filters `PATH` to absolute entries.
+- `tool/source.rs` parses native bytes only on Unix; its `cfg(not(unix))`
+  branch retains UTF-8 `lines()` parsing, with Windows path encoding,
+  line-ending and native Git invocation behavior unverified.
+
+Required Windows evidence remains native compilation and `vibe.exe`
+execution, Windows path handling (non-ASCII, CR, spaces), Git discovery and
+environment/path rules, and a hosted Git flow on Windows. No platform-specific
+fixes were attempted in this Unix path-byte change.
+
 ## Deployment refusal over the installed MCP entry point
 
 **Verified on Linux x64 glibc only, following `9f725469`.** The
