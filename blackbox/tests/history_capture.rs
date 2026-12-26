@@ -1229,9 +1229,61 @@ fn multi_level_partitioned_moves_are_refused_with_vm007() {
         &own,
         &db,
         "application",
-        "UPDATE deep SET id = 160 WHERE id = 110",
+        "UPDATE deep SET id = 170 WHERE id = 110",
         "deep",
         "a move between subpartitions of one partitioned partition",
+    );
+}
+
+#[test]
+fn a_moving_update_refused_by_the_target_constraint_keeps_the_postgres_error() {
+    let own = Own::start();
+    let db = own.install(
+        APP,
+        &[Migration::new(
+            "0000_parts",
+            &[
+                "CREATE TABLE parts (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);",
+                "CREATE TABLE low PARTITION OF parts FOR VALUES FROM (0) TO (10);",
+                "CREATE TABLE high PARTITION OF parts FOR VALUES FROM (10) TO (20);",
+            ],
+        )],
+    );
+    execute(&own, "INSERT INTO parts VALUES (1, 10)");
+    execute(&own, "INSERT INTO parts VALUES (12, 20)");
+    let before_database = db.fingerprint();
+    let before_history = history(&db);
+    assert_eq!(before_history.len(), 2, "{before_history:#?}");
+    let (response, answer) = own.one(
+        &alice(),
+        APP,
+        &own_execute("user", "UPDATE parts SET id = 12 WHERE id = 1"),
+    );
+    assert_eq!(
+        answer["error"]["kind"], "database",
+        "expected a database error, got {answer}"
+    );
+    assert_eq!(
+        answer["error"]["code"], "23505",
+        "expected Postgres's unique violation, not VM007, got {answer}"
+    );
+    let entry = own.entry_of(&response);
+    assert_eq!(entry["operation"], "execute", "{entry}");
+    assert_eq!(entry["outcome"], "failed", "{entry}");
+    assert_eq!(entry["error"], "23505", "{entry}");
+    assert_eq!(entry["actor"], "user", "{entry}");
+    assert_eq!(entry["application"], APP, "{entry}");
+    assert_eq!(db.fingerprint(), before_database, "expected rows unchanged");
+    assert_eq!(history(&db), before_history, "expected history unchanged");
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 1"),
+        vec!["10".to_owned()],
+        "expected the moving row still at its old key"
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 12"),
+        vec!["20".to_owned()],
+        "expected the conflicting row still unchanged"
     );
 }
 
