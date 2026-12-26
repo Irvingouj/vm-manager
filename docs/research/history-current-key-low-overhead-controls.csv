@@ -1,0 +1,185 @@
+holders,position,scope,check,expected,observed,pass
+0,1,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,1,probe,tracking_none_all_calls,120,120,true
+0,1,probe,same_backend,one pid across 90 transactions,pid=2844161,true
+0,1,probe,distinct_xids,90,90,true
+0,1,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,1,probe,wrapper_calls,120,120,true
+0,1,probe,timed_rows,81,81,true
+0,1,probe,elapsed_valid,120,120,true
+0,1,probe,seen_measured_xids,81,81,true
+0,1,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,1,history,final_value,40,40,true
+0,1,history,row_count,40,40,true
+0,1,history,attribution,every row board/alice/user with request,all match,true
+0,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,1,history,sequence,values 1..40,last=40,true
+0,1,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,1,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=309.000; tracking=all,true
+0,1,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,1,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2832.000; tracking=all,true
+0,1,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,1,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+0,1,calibration,row_unchanged,40,40,true
+0,2,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,2,probe,tracking_none_all_calls,120,120,true
+0,2,probe,same_backend,one pid across 90 transactions,pid=2844881,true
+0,2,probe,distinct_xids,90,90,true
+0,2,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,2,probe,wrapper_calls,120,120,true
+0,2,probe,timed_rows,81,81,true
+0,2,probe,elapsed_valid,120,120,true
+0,2,probe,seen_measured_xids,81,81,true
+0,2,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,2,history,final_value,40,40,true
+0,2,history,row_count,40,40,true
+0,2,history,attribution,every row board/alice/user with request,all match,true
+0,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,2,history,sequence,values 1..40,last=40,true
+0,2,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,2,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=300.000; tracking=all,true
+0,2,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,2,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=3062.000; tracking=all,true
+0,2,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,2,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=16.000; tracking=all,true
+0,2,calibration,row_unchanged,40,40,true
+0,3,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,3,probe,tracking_none_all_calls,120,120,true
+0,3,probe,same_backend,one pid across 90 transactions,pid=2846817,true
+0,3,probe,distinct_xids,90,90,true
+0,3,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,3,probe,wrapper_calls,120,120,true
+0,3,probe,timed_rows,81,81,true
+0,3,probe,elapsed_valid,120,120,true
+0,3,probe,seen_measured_xids,81,81,true
+0,3,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,3,history,final_value,40,40,true
+0,3,history,row_count,40,40,true
+0,3,history,attribution,every row board/alice/user with request,all match,true
+0,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,3,history,sequence,values 1..40,last=40,true
+0,3,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,3,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=403.000; tracking=all,true
+0,3,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,3,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2949.000; tracking=all,true
+0,3,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,3,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+0,3,calibration,row_unchanged,40,40,true
+0,4,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,4,probe,tracking_none_all_calls,120,120,true
+0,4,probe,same_backend,one pid across 90 transactions,pid=2847133,true
+0,4,probe,distinct_xids,90,90,true
+0,4,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,4,probe,wrapper_calls,120,120,true
+0,4,probe,timed_rows,81,81,true
+0,4,probe,elapsed_valid,120,120,true
+0,4,probe,seen_measured_xids,81,81,true
+0,4,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,4,history,final_value,40,40,true
+0,4,history,row_count,40,40,true
+0,4,history,attribution,every row board/alice/user with request,all match,true
+0,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,4,history,sequence,values 1..40,last=40,true
+0,4,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,4,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=334.000; tracking=all,true
+0,4,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,4,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=6353.000; tracking=all,true
+0,4,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,4,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+0,4,calibration,row_unchanged,40,40,true
+24,1,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,1,probe,tracking_none_all_calls,120,120,true
+24,1,probe,same_backend,one pid across 90 transactions,pid=2843511,true
+24,1,probe,distinct_xids,90,90,true
+24,1,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,1,probe,wrapper_calls,120,120,true
+24,1,probe,timed_rows,81,81,true
+24,1,probe,elapsed_valid,120,120,true
+24,1,probe,seen_measured_xids,81,81,true
+24,1,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,1,history,final_value,40,40,true
+24,1,history,row_count,40,40,true
+24,1,history,attribution,every row board/alice/user with request,all match,true
+24,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,1,history,sequence,values 1..40,last=40,true
+24,1,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,1,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=317.000; tracking=all,true
+24,1,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,1,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=3084.000; tracking=all,true
+24,1,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,1,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+24,1,calibration,row_unchanged,40,40,true
+24,2,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,2,probe,tracking_none_all_calls,120,120,true
+24,2,probe,same_backend,one pid across 90 transactions,pid=2845679,true
+24,2,probe,distinct_xids,90,90,true
+24,2,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,2,probe,wrapper_calls,120,120,true
+24,2,probe,timed_rows,81,81,true
+24,2,probe,elapsed_valid,120,120,true
+24,2,probe,seen_measured_xids,81,81,true
+24,2,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,2,history,final_value,40,40,true
+24,2,history,row_count,40,40,true
+24,2,history,attribution,every row board/alice/user with request,all match,true
+24,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,2,history,sequence,values 1..40,last=40,true
+24,2,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,2,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=311.000; tracking=all,true
+24,2,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,2,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2840.000; tracking=all,true
+24,2,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,2,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=17.000; tracking=all,true
+24,2,calibration,row_unchanged,40,40,true
+24,3,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,3,probe,tracking_none_all_calls,120,120,true
+24,3,probe,same_backend,one pid across 90 transactions,pid=2846463,true
+24,3,probe,distinct_xids,90,90,true
+24,3,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,3,probe,wrapper_calls,120,120,true
+24,3,probe,timed_rows,81,81,true
+24,3,probe,elapsed_valid,120,120,true
+24,3,probe,seen_measured_xids,81,81,true
+24,3,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,3,history,final_value,40,40,true
+24,3,history,row_count,40,40,true
+24,3,history,attribution,every row board/alice/user with request,all match,true
+24,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,3,history,sequence,values 1..40,last=40,true
+24,3,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,3,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=298.000; tracking=all,true
+24,3,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,3,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=3038.000; tracking=all,true
+24,3,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,3,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=16.000; tracking=all,true
+24,3,calibration,row_unchanged,40,40,true
+24,4,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,4,probe,tracking_none_all_calls,120,120,true
+24,4,probe,same_backend,one pid across 90 transactions,pid=2847375,true
+24,4,probe,distinct_xids,90,90,true
+24,4,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,4,probe,wrapper_calls,120,120,true
+24,4,probe,timed_rows,81,81,true
+24,4,probe,elapsed_valid,120,120,true
+24,4,probe,seen_measured_xids,81,81,true
+24,4,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,4,history,final_value,40,40,true
+24,4,history,row_count,40,40,true
+24,4,history,attribution,every row board/alice/user with request,all match,true
+24,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,4,history,sequence,values 1..40,last=40,true
+24,4,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,4,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=345.000; tracking=all,true
+24,4,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,4,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2914.000; tracking=all,true
+24,4,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,4,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+24,4,calibration,row_unchanged,40,40,true
