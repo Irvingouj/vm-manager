@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use crate::application_name::ApplicationName;
 use crate::boundary::BodyMessage;
+use crate::platform_db::{DbError, PlatformDatabase, Prepared, Transaction};
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 
@@ -607,6 +608,128 @@ pub struct Storage {
     pub open: Arc<Open>,
     pub cursors: cursor::Sealer,
     pub root: Option<Arc<Root>>,
+    pub(crate) private_root: Arc<PrivateRoot>,
+}
+
+/// The configured private Storage root bound to this installation (ADR
+/// 0050). The row in `private_storage_root` binds one root; a portable
+/// marker inside its reserved private subtree is matched to the
+/// installation's durable identity (derived from the storage cursor key)
+/// rather than a path, device or inode, so a restored copy matches and a
+/// missing or substituted root does not. Binding is lazy: the first
+/// private Storage operation writes the marker and row; cleanup likewise
+/// recognizes pre-marker private files on a usable original root.
+pub struct PrivateRoot {
+    database: Arc<PlatformDatabase>,
+    root: Option<Arc<Root>>,
+    files: Arc<Files>,
+    marker: String,
+}
+
+impl std::fmt::Debug for PrivateRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateRoot(<hidden>)")
+    }
+}
+
+async fn binding_row(db: &impl Prepared) -> Result<bool, DbError> {
+    db.query_opt("SELECT one FROM private_storage_root LIMIT 1", &[])
+        .await
+        .map(|row| row.is_some())
+        .map_err(DbError::from)
+}
+
+async fn record_binding(db: &impl Prepared) -> Result<(), DbError> {
+    db.execute(
+        "INSERT INTO private_storage_root (one) VALUES (true) ON CONFLICT (one) DO NOTHING",
+        &[],
+    )
+    .await
+    .map(|_| ())
+    .map_err(DbError::from)
+}
+
+impl PrivateRoot {
+    pub(crate) fn new(
+        database: Arc<PlatformDatabase>,
+        root: Option<Arc<Root>>,
+        files: Arc<Files>,
+        cursors: &cursor::Sealer,
+    ) -> Self {
+        Self {
+            database,
+            root,
+            files,
+            marker: cursors.private_storage_marker(),
+        }
+    }
+
+    /// Whether one private Storage operation may proceed: when bound,
+    /// the configured root must be usable and carry the matching marker;
+    /// when not bound yet, the root is bound on this first use.
+    pub(crate) async fn ready_for_operation(&self, application: &ApplicationName) -> bool {
+        let Some(root) = self.root.as_ref() else {
+            return false;
+        };
+        let bound = self
+            .database
+            .pool()
+            .run(async |client| binding_row(client).await)
+            .await;
+        match bound {
+            Ok(true) => {
+                root.verify_bound(&self.files, &self.marker, Some(application))
+                    .await
+            }
+            Ok(false) => match root
+                .bind_for_use(&self.files, &self.marker, application)
+                .await
+            {
+                directory::PrivateBinding::Bound => self
+                    .database
+                    .pool()
+                    .run(async |client| record_binding(client).await)
+                    .await
+                    .is_ok(),
+                directory::PrivateBinding::Unused
+                | directory::PrivateBinding::Missing
+                | directory::PrivateBinding::Refused => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Whether expiry cleanup has removed this Application's private
+    /// files from a usable root whose marker matches the binding (or
+    /// bound a pre-marker usable root first). A bound root that is
+    /// missing, unreadable or carries a different marker never releases.
+    /// An installation with no binding and no usable root may proceed.
+    pub(crate) async fn remove_for_expiry(
+        &self,
+        transaction: &Transaction<'_>,
+        application: &ApplicationName,
+        id: i64,
+    ) -> Result<bool, DbError> {
+        let bound = binding_row(transaction).await?;
+        let Some(root) = self.root.as_ref() else {
+            return Ok(!bound);
+        };
+        if bound {
+            return Ok(root
+                .remove_bound_private(&self.files, &self.marker, application, id)
+                .await);
+        }
+        match root.bind_for_cleanup(&self.files, &self.marker).await {
+            directory::PrivateBinding::Unused | directory::PrivateBinding::Missing => Ok(true),
+            directory::PrivateBinding::Refused => Ok(false),
+            directory::PrivateBinding::Bound => {
+                record_binding(transaction).await?;
+                Ok(root
+                    .remove_bound_private(&self.files, &self.marker, application, id)
+                    .await)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

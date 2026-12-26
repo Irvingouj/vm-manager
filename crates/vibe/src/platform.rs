@@ -161,12 +161,22 @@ impl Workers {
             let groups = Arc::clone(administrators.groups());
             // One bound on readings of what memory does not know, for both.
             let read_backs = crate::resources::read_backs();
+            let cursors = storage::cursor::Sealer::from_database(&database)
+                .await
+                .map_err(unreadable("the key of the listing cursors"))?;
+            let private_root = Arc::new(storage::PrivateRoot::new(
+                Arc::clone(&database),
+                root.as_ref().map(Arc::clone),
+                Arc::clone(&self.files),
+                &cursors,
+            ));
             let registry = Registry::load(
                 Arc::clone(&database),
                 Arc::clone(&own),
                 Arc::clone(&read_backs),
                 Arc::clone(&groups),
                 Arc::clone(&retention),
+                Arc::clone(&private_root),
             )
             .await
             .map_err(unreadable("the Applications"))?;
@@ -185,9 +195,13 @@ impl Workers {
             let outbound = Outbound::load(Arc::clone(&database))
                 .await
                 .map_err(unreadable("the list of the hosts Applications may call"))?;
-            let cursors = storage::cursor::Sealer::from_database(&database)
-                .await
-                .map_err(unreadable("the key of the listing cursors"))?;
+            let storage = Arc::new(Storage {
+                files: Arc::clone(&self.files),
+                open: Arc::new(storage::Open::new(Arc::clone(&self.mentions))),
+                cursors,
+                root,
+                private_root,
+            });
             Ok::<_, OpenError>(Loaded {
                 follower,
                 database,
@@ -196,12 +210,7 @@ impl Workers {
                 registry: Arc::new(registry),
                 resources: Arc::new(resources),
                 outbound: Arc::new(outbound),
-                storage: Arc::new(Storage {
-                    files: Arc::clone(&self.files),
-                    open: Arc::new(storage::Open::new(Arc::clone(&self.mentions))),
-                    cursors,
-                    root,
-                }),
+                storage,
                 administrators,
                 limits: Arc::new(limits),
                 retention,

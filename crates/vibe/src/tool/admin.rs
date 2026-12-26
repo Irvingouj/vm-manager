@@ -114,7 +114,11 @@ pub enum AdminCommand {
     Enable(SwitchArgs),
     /// Restore a deleted Application within its retention period: 30 days by
     /// default, and a Platform administrator can set another period for
-    /// future deletions.
+    /// future deletions. After the retention period ends, cleanup permanently
+    /// removes the own database, Application private Storage, Secrets, Jobs
+    /// and their history, Application Logs, Change history, Versions, static
+    /// files and staged pieces, permissions, and hosted Git repository push
+    /// records; external Git repositories are untouched.
     Restore(SwitchArgs),
     /// Read the Operation log, newest page first, filtered.
     OperationLog(OperationLogArgs),

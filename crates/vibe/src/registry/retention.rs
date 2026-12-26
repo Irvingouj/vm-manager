@@ -42,7 +42,7 @@ impl Registry {
                 // At most 1,000 live Jobs. Keep each worker's reservation
                 // until it ends; a raised revision prevents rescheduling.
                 // Only the affected Users may now exceed the 100 terminal
-                // Jobs limit. Quarantine their oldest unoccupied results.
+                // Jobs limit. Delete their oldest unoccupied results.
                 tx.execute(
                     "WITH cancelled AS (
                         UPDATE jobs SET state=$2, ended_at=clock_timestamp(),
@@ -52,7 +52,7 @@ impl Registry {
                     ), counts AS (
                         SELECT c.user_id, count(*) AS added FROM cancelled c GROUP BY c.user_id
                     )
-                    UPDATE jobs SET application=$3 WHERE seq IN (
+                    DELETE FROM jobs WHERE seq IN (
                         SELECT old.seq FROM counts c CROSS JOIN LATERAL (
                             SELECT j.seq, j.lease FROM jobs j WHERE j.application=$1 AND j.user_id=c.user_id
                               AND j.ended_at IS NOT NULL
@@ -60,7 +60,7 @@ impl Registry {
                             OFFSET greatest(0, 100-c.added)
                         ) old WHERE old.lease IS NULL
                     )",
-                    &[&name.as_str(), &State::Cancelled, &quarantined(writer.id(), name)],
+                    &[&name.as_str(), &State::Cancelled],
                 )
                 .await?;
                 let row = tx
@@ -201,13 +201,15 @@ impl Registry {
         if expired.provisioned && !self.own.retire(&expired.name, expired.id).await? {
             return Ok(());
         }
-        self.quarantine(&expired, cleanup).await
+        self.cleanup(&expired, cleanup).await
     }
 
-    /// Keep linked records under a spelling no Application can have. Each
-    /// full batch commits separately. The name is released only in the last
-    /// transaction, after the database and the last Version are gone.
-    async fn quarantine(&self, expired: &Expired, cleanup: &mut Cleanup) -> Result<(), DbError> {
+    /// Permanently deletes an expired Application's associated rows and
+    /// private files. Each full batch commits separately. The name is
+    /// released (by deleting the `applications` row) only in the last
+    /// transaction, after every Version, linked row, private namespace
+    /// and own-database record is gone.
+    async fn cleanup(&self, expired: &Expired, cleanup: &mut Cleanup) -> Result<(), DbError> {
         self.database
             .pool()
             .run(async |client: &mut Client| {
@@ -244,18 +246,48 @@ impl Registry {
                     &[&expired.id],
                 )
                 .await?;
-                let retired = quarantined(expired.id, &expired.name);
-                if expired.move_linked_rows(&tx, &retired).await? == Batch::Full {
+                if expired.remove_linked_rows(&tx).await? == Batch::Full {
                     return tx.commit().await.map_err(DbError::from);
                 }
-                let released = expired.release_if_empty(&tx, &retired).await?;
-                if released && expired.provisioned {
-                    // The rename becomes visible only when every remaining
-                    // role is closed. A failed ALTER rolls it all back.
+                if !self.remove_private_files(&tx, expired).await? {
+                    return tx.commit().await.map_err(DbError::from);
+                }
+                if expired.provisioned {
+                    // Close every remaining old role before the
+                    // own-database record and the name are released.
                     self.own.close_retired_roles(&tx, expired.id).await?;
+                }
+                tx.execute(
+                    "DELETE FROM own_databases WHERE application_id=$1",
+                    &[&expired.id],
+                )
+                .await?;
+                let removed = tx
+                    .execute(
+                        "DELETE FROM applications WHERE id=$1 AND name=$2 AND retiring",
+                        &[&expired.id, &expired.name.as_str()],
+                    )
+                    .await?;
+                if removed != 1 {
+                    return Err(DbError::unexpected("expired Application not deleted"));
                 }
                 tx.commit().await.map_err(DbError::from)
             })
+            .await
+    }
+
+    /// Removes both of the expired Application's private namespaces on the
+    /// file threads, bounded per turn, only through the root bound to
+    /// this installation (binding a usable original root first when no
+    /// binding row exists yet). A missing or different bound root, or a
+    /// failed removal, leaves the Application claimed.
+    async fn remove_private_files(
+        &self,
+        transaction: &Transaction<'_>,
+        expired: &Expired,
+    ) -> Result<bool, DbError> {
+        self.private_root
+            .remove_for_expiry(transaction, &expired.name, expired.id)
             .await
     }
 }
@@ -327,25 +359,45 @@ impl Expired {
         })
     }
 
-    async fn move_linked_rows(
-        &self,
-        tx: &Transaction<'_>,
-        retired: &str,
-    ) -> Result<Batch, DbError> {
+    /// Permanently removes the retiring Application's linked rows in
+    /// bounded batches. Rows keyed by an earlier quarantined name are never
+    /// matched; rows keyed by its immutable id belong to this Application.
+    async fn remove_linked_rows(&self, tx: &Transaction<'_>) -> Result<Batch, DbError> {
         let name = self.name.as_str();
+        let id = self.id;
         for statement in [
-            "UPDATE jobs SET application=$2 WHERE ctid IN
-                 (SELECT ctid FROM jobs WHERE application=$1 LIMIT 256)",
-            "UPDATE change_history SET application=$2 WHERE ctid IN
+            "DELETE FROM change_history WHERE ctid IN
                  (SELECT ctid FROM change_history WHERE application=$1 LIMIT 256)",
-            "UPDATE application_usage SET application=$2 WHERE ctid IN
+            "DELETE FROM application_usage WHERE ctid IN
                  (SELECT ctid FROM application_usage WHERE application=$1 LIMIT 256)",
-            "UPDATE application_sessions SET application=$2 WHERE ctid IN
+            "DELETE FROM application_sessions WHERE ctid IN
                  (SELECT ctid FROM application_sessions WHERE application=$1 LIMIT 256)",
-            "UPDATE session_codes SET application=$2 WHERE ctid IN
-                 (SELECT ctid FROM session_codes WHERE application=$1 LIMIT 256)",
         ] {
-            if tx.execute(statement, &[&name, &retired]).await? == 256 {
+            if tx.execute(statement, &[&name]).await? == 256 {
+                return Ok(Batch::Full);
+            }
+        }
+        for statement in [
+            "DELETE FROM application_entries WHERE ctid IN
+                 (SELECT ctid FROM application_entries WHERE application_id=$1 LIMIT 256)",
+            "DELETE FROM application_secrets WHERE ctid IN
+                 (SELECT ctid FROM application_secrets WHERE application_id=$1 LIMIT 256)",
+            "DELETE FROM log_entries WHERE ctid IN
+                 (SELECT ctid FROM log_entries WHERE application_id=$1 LIMIT 256)",
+            "DELETE FROM own_database_states WHERE ctid IN
+                 (SELECT ctid FROM own_database_states WHERE application_id=$1 LIMIT 256)",
+        ] {
+            if tx.execute(statement, &[&id]).await? == 256 {
+                return Ok(Batch::Full);
+            }
+        }
+        for statement in [
+            "DELETE FROM jobs WHERE ctid IN
+                 (SELECT ctid FROM jobs WHERE application=$1 OR application_id=$2 LIMIT 256)",
+            "DELETE FROM session_codes WHERE ctid IN
+                 (SELECT ctid FROM session_codes WHERE application=$1 OR application_id=$2 LIMIT 256)",
+        ] {
+            if tx.execute(statement, &[&name, &id]).await? == 256 {
                 return Ok(Batch::Full);
             }
         }
@@ -368,28 +420,6 @@ impl Expired {
             }
         }
         Ok(Batch::Drained)
-    }
-
-    async fn release_if_empty(&self, tx: &Transaction<'_>, retired: &str) -> Result<bool, DbError> {
-        // A concurrent lease settlement can replace a selected tuple.
-        // Check the post-write snapshot before allowing reuse, even
-        // when every batch reported fewer rows than its limit.
-        let released = tx
-            .execute(
-                "UPDATE applications a SET name=$2 WHERE a.id=$1
-                   AND NOT EXISTS (SELECT FROM versions v WHERE v.application_id=a.id)
-                   AND NOT EXISTS (SELECT FROM hosted_git_pushes g WHERE g.application_id=a.id)
-                   AND NOT EXISTS (SELECT FROM jobs j WHERE j.application=a.name)
-                   AND NOT EXISTS (SELECT FROM change_history h WHERE h.application=a.name)
-                   AND NOT EXISTS (SELECT FROM application_usage u WHERE u.application=a.name)
-                   AND NOT EXISTS (SELECT FROM application_sessions s WHERE s.application=a.name)
-                   AND NOT EXISTS (SELECT FROM session_codes c WHERE c.application=a.name)
-                   AND NOT EXISTS (SELECT FROM static_file_pieces p WHERE p.application_name=a.name)
-                   AND NOT EXISTS (SELECT FROM static_files f WHERE f.application_name=a.name)",
-                &[&self.id, &retired],
-            )
-            .await?;
-        Ok(released == 1)
     }
 }
 

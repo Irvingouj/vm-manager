@@ -855,7 +855,7 @@ impl ApiError {
                 "this name is one of the platform's own ({}): choose another",
                 crate::origin::reserved_names_text()
             ),
-            Self::ConfirmationRequired(name) => format!("Ask the Builder first. Deleting {name} stops it immediately. Its Versions and own database are permanently lost when the retention period ends: the period is 30 days by default, and a Platform administrator can set another period for future deletions. Only with the Builder's explicit agreement, confirm with --confirm {name}."),
+            Self::ConfirmationRequired(name) => format!("Ask the Builder first. Deleting {name} stops it immediately. When the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and the local hosted Git repository and its push records, including platform records of external Git pushes. External Git repositories themselves are untouched. Backups may still contain copies made before removal. The retention period is 30 days by default, and a Platform administrator can set another period for future deletions. Only with the Builder's explicit agreement, confirm with --confirm {name}."),
             Self::NameTaken(Taken::Application) => {
                 "an Application with this name exists: choose another name".to_owned()
             }

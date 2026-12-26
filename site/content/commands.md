@@ -550,7 +550,7 @@ Delete an Application. Ask the Builder first.
 
 For every invocation, ask the Builder first and get explicit agreement for that deletion before repeating the exact name with --confirm. Serving stops immediately and the Application disappears from lists.
 
-Only a Platform administrator can restore it with vibe admin restore <application> within the 30-day retention period; the period is 30 days by default, and a Platform administrator can set another period for future deletions. Restoration is unavailable through MCP. When the retention period ends, cleanup permanently removes the own database, Versions, static files and staged pieces, and the local hosted Git repository and its push records, including platform records of external Git pushes. External Git repositories themselves are untouched. Backups may still contain copies made before removal.
+Only a Platform administrator can restore it with vibe admin restore <application> within the 30-day retention period; the period is 30 days by default, and a Platform administrator can set another period for future deletions. Restoration is unavailable through MCP. When the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and the local hosted Git repository and its push records, including platform records of external Git pushes. External Git repositories themselves are untouched. Backups may still contain copies made before removal.
 
 Usage: vibe delete [OPTIONS] <APPLICATION>
 
@@ -936,7 +936,7 @@ Commands:
   drift             Report shared database drift for all serving Versions, including disabled Applications
   disable           Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
   enable            Enable a disabled Application: it is served again by the Version that serves now
-  restore           Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions
+  restore           Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions. After the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and hosted Git repository push records; external Git repositories are untouched
   operation-log     Read the Operation log, newest page first, filtered
   outbound          Allow Applications to call a host, or stop allowing it: add, remove
   secret            Set or remove an Application Secret for one HTTPS destination
@@ -1141,7 +1141,7 @@ Options:
 ### `vibe admin restore`
 
 ```text
-Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions
+Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions. After the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and hosted Git repository push records; external Git repositories are untouched
 
 Usage: vibe admin restore [OPTIONS] <APPLICATION>
 

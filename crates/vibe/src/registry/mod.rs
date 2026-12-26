@@ -79,6 +79,7 @@ use tokio::sync::Semaphore;
 use crate::log;
 use crate::own_db::OwnDatabases;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
+use crate::storage::PrivateRoot;
 
 /// SQL: whether the entry `e` (of `application_entries`) names the person
 /// whose id is `$user`, whose Groups from the directory are `$groups` and
@@ -224,6 +225,9 @@ pub struct Registry {
     groups: Arc<crate::platform_groups::GroupsMemory>,
     /// The installation's retention period for future deletions, from memory.
     retention: Arc<crate::retention::Installation>,
+    /// The bound private Storage root, for deleting an expired
+    /// Application's private namespaces.
+    private_root: Arc<PrivateRoot>,
     /// What loads a bundle sent to be a Version (the runner, given once it is
     /// started by `platform`). Until then a Version cannot be loaded, and
     /// is not made ("A Version is never made unchecked").
@@ -320,6 +324,7 @@ impl Registry {
         reading_back: Arc<Semaphore>,
         groups: Arc<crate::platform_groups::GroupsMemory>,
         retention: Arc<crate::retention::Installation>,
+        private_root: Arc<PrivateRoot>,
     ) -> Result<Self, DbError> {
         let namespace = database
             .pool()
@@ -421,6 +426,7 @@ impl Registry {
             log_counts: Mutex::default(),
             groups,
             retention,
+            private_root,
             loader: std::sync::OnceLock::new(),
             git: crate::hosted_git::Repositories::default(),
             bindings: std::sync::OnceLock::new(),

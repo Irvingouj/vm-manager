@@ -337,10 +337,12 @@ pub enum ToolCommand {
     /// days by default, and a Platform administrator can set another period
     /// for future deletions. Restoration is unavailable through MCP. When the
     /// retention period ends, cleanup permanently removes the own database,
-    /// Versions, static files and staged pieces, and the local hosted Git
-    /// repository and its push records, including platform records of
-    /// external Git pushes. External Git repositories themselves are
-    /// untouched. Backups may still contain copies made before removal.
+    /// Application private Storage, Secrets, Jobs and their history,
+    /// Application Logs, Change history, Versions, static files and staged
+    /// pieces, permissions, and the local hosted Git repository and its push
+    /// records, including platform records of external Git pushes. External
+    /// Git repositories themselves are untouched. Backups may still contain
+    /// copies made before removal.
     Delete(admin::DeleteArgs),
     /// Serve an earlier Version again, at once: the one before the serving
     /// Version, or --to <number>. Migrations are not undone.

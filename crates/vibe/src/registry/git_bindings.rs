@@ -117,14 +117,18 @@ async fn activate(
     comparison: &Comparison,
 ) -> Result<Option<Active>, DbError> {
     let row = tx
-        .query_one(
+        .query_opt(
             "SELECT CASE WHEN retiring AND name=$2 THEN NULL ELSE name END AS stored
              FROM applications WHERE id=$1 FOR UPDATE",
             &[&id, &remote.application.as_str()],
         )
         .await?;
-    // Retirement can already have deleted the binding while it still
-    // needs more batches to release the name. It cannot be restored.
+    // Retirement can already have deleted the binding or the whole row
+    // while the name is being released. An expired Application cannot be
+    // bound again.
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let Some(stored) = column::<Option<String>>(&row, "stored")? else {
         return Ok(None);
     };

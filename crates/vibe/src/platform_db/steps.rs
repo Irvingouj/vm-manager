@@ -1016,6 +1016,20 @@ pub const STEPS: &[Step] = &[
         );
     ",
     },
+    Step {
+        number: 32,
+        name: "the installation's bound private Storage root",
+        sql: "
+        -- One row once this installation has bound a Storage root for
+        -- Application private Storage (ADR 0050): the portable marker in
+        -- that root's reserved private subtree matches the installation's
+        -- durable identity. Presence binds the root; no path, device or
+        -- inode is stored.
+        CREATE TABLE private_storage_root (
+            one boolean PRIMARY KEY DEFAULT true CHECK (one)
+        );
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

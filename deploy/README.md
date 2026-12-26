@@ -360,6 +360,23 @@ Disabling an Application or changing its serving Version retains its files.
 The 5 GiB limit is per file; all namespaces share the filesystem's capacity
 and quota. Monitor free space and inodes for the whole mount.
 
+The platform lazily binds the configured `--storage-root` by writing the
+hidden portable marker `.vibe-staging/private-v1/.vibe-installation` on the
+first private Storage operation (or when cleanup first finds pre-marker
+private files on a usable root). The marker matches the installation's
+durable identity, not an absolute path, device or inode. Include it in
+Storage backups and restores: a restored copy under new paths, inodes or
+host with hidden entries preserved matches and is accepted. After binding,
+a missing root, no `--storage-root`, a different root or an empty directory
+substituted at the same path is not adopted, and expiry keeps the
+Application claimed and its name reserved until the bound root is usable
+again. An installation that never used private Storage has no marker or
+binding and can expire Applications without a storage root. Before this
+marker existed, pre-marker private files can be tied to a root only when
+that original root, including hidden entries, is present at the first use
+or cleanup after upgrade; otherwise restore that root or remove those old
+files separately.
+
 For shared files, make one folder in it for each Storage Resource, as the image's user:
 
 ```sh
@@ -480,13 +497,18 @@ resume immediately.
 At expiry restoration closes. When cleanup claims the Application it
 disables login and clears passwords for its own database roles. An open
 database connection can delay removal. The worker retries after failures
-and releases the name only after removing the own database, Versions,
-static files and staged static pieces, and the local hosted Git repository
-and this Application's platform push records, including records of
-external Git pushes, and isolating linked records. External Git repositories
-and their contents are untouched. If the name stays reserved, check the platform
-logs and ask the DBA to investigate open sessions, database ownership and
-role permissions. Leave the reserved names and roles intact.
+and permanently removes the own database, Application private Storage,
+Secrets, Jobs and their history, Application Logs, Change history,
+Versions, static files and staged pieces, permissions, and the local
+hosted Git repository and this Application's push records, including
+platform records of external Git pushes, before releasing the name.
+External Git repositories and their contents are untouched. Private
+Storage is removed only through a usable configured storage root whose
+portable marker matches the installation's binding; a missing, different
+or substituted root keeps the Application claimed and the name reserved
+until the bound root returns. If the name stays reserved, check the
+platform logs and ask the DBA to investigate open sessions, database
+ownership and role permissions. Leave the reserved names and roles intact.
 
 Before dropping an own database the worker ships outstanding Change
 history in batches. The installation login needs to connect to that
@@ -498,15 +520,14 @@ Allow one transaction per affected Application. If startup fails at this step, c
 installation role's permissions and the recorded database owner with
 the DBA. Do not re-enable the old logins or discard the outbox.
 
-Budget for retained databases and Versions, plus ongoing space for
-isolated records and private files after expiry. This includes historical
-rows and sealed Secrets in the platform database. The Operation log follows
-its own policy. Shared Resources and external Git repositories are unchanged.
-Keep isolated files in backups, including hidden Storage directories and
-their extended attributes. Backup copies can still contain data removed
-from the running installation, including an expired local hosted Git
-repository in a `git-data` archive. Protect and expire those copies under
-your backup policy.
+Keep backups of the installation, including the storage root with its
+hidden Storage directories and their extended attributes, and the
+`git-data` volume. Backup copies can still contain data removed from the
+running installation, including an expired Application's Application
+private Storage or local hosted Git repository in a `git-data` archive.
+Protect and expire those copies under your backup policy. The Operation
+log follows its own policy. Shared Resources and external Git repositories
+are unchanged.
 
 ## Backing up and restoring
 
@@ -585,7 +606,7 @@ sudo -u postgres pg_ctl -D "$d" stop -m fast -w
 sudo -u postgres tar -C "$d" -cf - . > /secure/vibe-db-backup/cluster.tar
 ```
 
-Transfer that archive securely to `$b/cluster.tar` on the installation host. For **either** cluster, finish there. Archive the entire Storage directory, including hidden entries. Use GNU tar with user extended attributes on both backup and restore: copying only file bytes loses stored content types. If `VIBE_STORAGE_DIR` points outside the site, first run `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe/storage -cf - . > "$b/storage.tar"` with the actual path. Include any out-of-tree configuration and link targets separately.
+Transfer that archive securely to `$b/cluster.tar` on the installation host. For **either** cluster, finish there. Archive the entire Storage directory, including hidden entries (including `.vibe-staging/private-v1/.vibe-installation`, the portable root marker). Use GNU tar with user extended attributes on both backup and restore: copying only file bytes loses stored content types. If `VIBE_STORAGE_DIR` points outside the site, first run `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe/storage -cf - . > "$b/storage.tar"` with the actual path. Include any out-of-tree configuration and link targets separately.
 
 ```sh
 sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -cf - . > "$b/site.tar"
@@ -610,7 +631,7 @@ chmod 600 .env
 export COMPOSE_PROJECT_NAME=vibe-recovery
 ```
 
-Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
+Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Include the hidden `.vibe-staging/private-v1/.vibe-installation` marker; new paths, inodes and hosts are accepted because it matches the installation's durable identity. Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
 
 **Both configurations.** Restore Git and Postgres together before starting `vibe`. With the supplied volume naming, refuse an existing project or volume. Create containers without starting them. Remove only the empty seed directory; refuse any other contents. Use the same Compose overrides throughout, including `-f compose.yaml -f compose.own-postgres.yaml` for external Postgres.
 
