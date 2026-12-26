@@ -4,8 +4,9 @@
 
 **Verified locally.** The median paired increase in elapsed time for a
 GET was **2.852 ms** in the first run and **3.781 ms** in an independent
-repeat. The [product decision](https://github.com/Irvingouj/vm-manager/issues/196)
-is open.
+repeat. The [product owner accepted this baseline for Milestone 1](https://github.com/Irvingouj/vm-manager/issues/196#issuecomment-8079908416).
+Keep fresh request contexts. These local debug measurements establish no
+production latency guarantee.
 
 | Measurement | Script bytes | First median (ms) | First p95 (ms) | Repeat median (ms) | Repeat p95 (ms) |
 |---|---:|---:|---:|---:|---:|
