@@ -21,8 +21,9 @@ use blackbox::own_database::{
     Own, OwnDatabase, assert_ok, comment_of, ident, literal, own_execute, own_query,
 };
 use blackbox::people::{administrator, alice, installer};
-use blackbox::postgres::{Platform, shared};
+use blackbox::postgres::{Platform, PrivatePostgres, shared};
 use blackbox::scenario::Scenario;
+use blackbox::server_log::{Entry, entries, log_everything, sent_by};
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
 use blackbox::transactions::{
@@ -322,8 +323,7 @@ fn retired_history(db: &OwnDatabase) -> Vec<(String, String)> {
     retired_history_via(&db.superuser())
 }
 
-fn direct_rotate_pending_audits(db: &OwnDatabase, by: &str, count: usize) {
-    let sql = db.superuser();
+fn direct_rotate_pending_audits_on(sql: &Sql, by: &str, count: usize) {
     for index in 0..count {
         let expected = i64::try_from(index).unwrap() + 2;
         let generation = sql
@@ -336,6 +336,42 @@ fn direct_rotate_pending_audits(db: &OwnDatabase, by: &str, count: usize) {
             .unwrap_or_else(|error| panic!("expected a generation, got {error}"));
         assert_eq!(generation, expected, "direct rotation {index}");
     }
+}
+
+fn direct_rotate_pending_audits(db: &OwnDatabase, by: &str, count: usize) {
+    let sql = db.superuser();
+    direct_rotate_pending_audits_on(&sql, by, count);
+}
+
+fn logged_statement(entry: &Entry) -> Option<&str> {
+    if let Some(sql) = entry.text.strip_prefix("LOG:  statement: ") {
+        return Some(sql);
+    }
+    let rest = entry.text.strip_prefix("LOG:  execute ")?;
+    let (_, sql) = rest.split_once(": ")?;
+    Some(sql)
+}
+
+fn normalized_sql(sql: &str) -> String {
+    sql.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn is_rotation_audit_batch(sql: &str) -> bool {
+    let normalized = normalized_sql(sql);
+    normalized.contains("vm.key_rotations")
+        && normalized.contains("not emitted")
+        && normalized.contains("limit")
+}
+
+fn is_drop_database_of(entry: &Entry, database: &str) -> bool {
+    let Some(sql) = logged_statement(entry) else {
+        return false;
+    };
+    let normalized = normalized_sql(sql);
+    normalized.contains("drop database") && normalized.contains(&database.to_ascii_lowercase())
 }
 
 fn record_generations(records: &[Value]) -> Vec<i64> {
@@ -3662,12 +3698,12 @@ fn unguarded_expiry_drains_a_backlog_beyond_one_turn_and_retries_a_failed_mark_u
             )
         },
         |(rows, attempts, records)| {
-            *attempts >= attempts_before + 1
+            *attempts > attempts_before
                 && record_generations(records)
                     .iter()
                     .filter(|generation| **generation == 66)
                     .count()
-                    >= gen66_before + 1
+                    > gen66_before
                 && rows
                     .iter()
                     .filter(|(generation, _, emitted)| (2..=65).contains(generation) && *emitted)
@@ -3676,7 +3712,7 @@ fn unguarded_expiry_drains_a_backlog_beyond_one_turn_and_retries_a_failed_mark_u
         },
     );
     assert!(
-        attempts >= attempts_before + 1,
+        attempts > attempts_before,
         "cleanup must repeat the failed audit mark: {attempts} attempts after {attempts_before}"
     );
     assert_eq!(rows.len(), 70, "{rows:?}");
@@ -3711,7 +3747,7 @@ fn unguarded_expiry_drains_a_backlog_beyond_one_turn_and_retries_a_failed_mark_u
             .iter()
             .filter(|generation| **generation == 66)
             .count()
-            >= gen66_before + 1,
+            > gen66_before,
         "cleanup must repeat generation 66's audit record: {records:?}"
     );
     for record in &records {
@@ -3921,4 +3957,132 @@ fn form_ten_expired_database_missing_rotation_table_keeps_the_name_and_database_
         "a missing rotation audit table must not report rotation audits"
     );
     drop(platform);
+}
+
+#[test]
+fn retirement_turn_drains_49_pending_rotation_audits_with_at_most_four_batch_reads() {
+    let postgres = PrivatePostgres::start().expect("a Postgres of the test's own");
+    let name = format!("vm_retire_bound_{}", token());
+    let platform = Platform::on(&postgres, &name);
+    let own = Own::start_with(&VmOptions::new().platform(&platform));
+    own.create(APP);
+    own.send_ok(APP, &history_standard());
+    let admin = administrator();
+    let state = Sql::connect(platform.url()).expect("the harness's platform connection");
+    let login_role = state
+        .value("SELECT current_user::text")
+        .expect("the harness's platform login");
+    let db_name = state
+        .value(&format!(
+            "SELECT datname FROM pg_database WHERE shobj_description(oid, 'pg_database') = {}",
+            literal(&comment_of(APP))
+        ))
+        .expect("the Application's own database");
+
+    admin::delete(&own.api(), APP);
+    let stopped = admin::stop_and_expire(own.vm, APP);
+
+    let own_sql = Sql::connect(&postgres.url(&db_name))
+        .unwrap_or_else(|error| panic!("cannot reach the stopped own database: {error}"));
+    direct_rotate_pending_audits_on(&own_sql, &admin.id, 49);
+    assert_eq!(
+        own_sql
+            .value("SELECT generation::text FROM vm.keys")
+            .as_deref(),
+        Some("50")
+    );
+    let pending = own_sql
+        .value("SELECT count(*)::text FROM vm.key_rotations WHERE NOT emitted")
+        .unwrap_or_else(|| panic!("expected a pending rotation audit count"));
+    assert_eq!(pending, "49", "expected 49 pending rotation audits");
+    drop(own_sql);
+    let sessions = blackbox::wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        || {
+            state.value(&format!(
+                "SELECT count(*)::text FROM pg_stat_activity
+                  WHERE datname = {} AND pid <> pg_backend_pid()",
+                literal(&db_name)
+            ))
+        },
+        |count| count.as_deref() == Some("0"),
+    );
+    assert_eq!(
+        sessions.as_deref(),
+        Some("0"),
+        "expected no harness session open on the stopped own database"
+    );
+
+    log_everything(&postgres);
+    let vm = stopped.start();
+    let (released, records, drop_seen) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            let released = state
+                .value(&format!(
+                    "SELECT 1 FROM applications WHERE name = {}",
+                    literal(APP)
+                ))
+                .is_none()
+                && state
+                    .value(&format!(
+                        "SELECT 1 FROM pg_database WHERE datname = {}",
+                        literal(&db_name)
+                    ))
+                    .is_none();
+            let records = rotated_records(&vm);
+            let drop_seen = entries(&postgres)
+                .iter()
+                .any(|entry| is_drop_database_of(entry, &db_name));
+            (released, records, drop_seen)
+        },
+        |(released, records, drop_seen)| *released && records.len() >= 49 && *drop_seen,
+    );
+    assert!(released, "the expired Application's name was not released");
+    assert!(
+        drop_seen,
+        "expected a DROP DATABASE statement for the retired own database in the server log"
+    );
+    assert_eq!(records.len(), 49, "{records:?}");
+    assert_eq!(
+        record_generations(&records),
+        (2_i64..=50).collect::<Vec<_>>()
+    );
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+
+    let all_entries = entries(&postgres);
+    let drop_positions: Vec<usize> = all_entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| is_drop_database_of(entry, &db_name))
+        .map(|(position, _)| position)
+        .collect();
+    assert_eq!(
+        drop_positions.len(),
+        1,
+        "expected exactly one DROP DATABASE statement for {db_name} in the server log"
+    );
+    let drop_at = drop_positions[0];
+    // The retirement connection authenticates as the installation login and
+    // only sets role to the own database's platform role, so the server log's
+    // `user=` prefix names the login.
+    let sent = sent_by(&all_entries[..drop_at], &db_name, &login_role);
+    let batch_reads: Vec<_> = sent
+        .iter()
+        .filter(|statement| is_rotation_audit_batch(&statement.sql))
+        .collect();
+    // 49 pending records require four reads of at most 16; an ordinary startup
+    // drain (four reads) plus the retirement turn (at least one read) would
+    // exceed the contract's four-read bound.
+    assert_eq!(
+        batch_reads.len(),
+        4,
+        "expected exactly 4 rotation audit batch SELECTs in the one retirement turn for 49 pending records as login {login_role} on {db_name}, got {}: {batch_reads:#?}",
+        batch_reads.len()
+    );
 }
