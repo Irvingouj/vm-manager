@@ -440,9 +440,11 @@ BEGIN
             SELECT FROM pg_catalog.pg_class c
              WHERE c.oid = TG_RELID AND (c.relkind = 'p' OR c.relispartition)) THEN
             IF v_pairs <> v_old_count OR v_pairs <> v_new_count THEN
-                -- A capture trigger disabled or missing on a partition leaf
-                -- is a capture change the check at the migration's end
-                -- reports; record nothing and leave the statement to it.
+                -- A touched partition leaf in this statement's tree with
+                -- its capture_pair trigger disabled or missing is a capture
+                -- change the check at the migration's end reports; record
+                -- nothing and leave the statement to it. An untouched leaf
+                -- (for example a new empty partition) does not hide VM007.
                 IF (v_who ->> 'actor') = 'migration'
                    AND EXISTS (
                        WITH RECURSIVE targets(id) AS (
@@ -454,6 +456,13 @@ BEGIN
                          FROM targets t
                          JOIN pg_catalog.pg_class c ON c.oid = t.id
                         WHERE c.relkind = 'r'
+                          AND (EXISTS (SELECT FROM vm.partition_touches pt
+                                        WHERE pt.relid = c.oid)
+                               OR NOT EXISTS (
+                                   SELECT FROM pg_catalog.pg_trigger g
+                                    WHERE g.tgrelid = c.oid
+                                      AND g.tgfoid = 'vm.capture_touch()'::pg_catalog.regprocedure
+                                      AND g.tgenabled IN ('O', 'A')))
                           AND NOT EXISTS (
                               SELECT FROM pg_catalog.pg_trigger g
                                WHERE g.tgrelid = c.oid
