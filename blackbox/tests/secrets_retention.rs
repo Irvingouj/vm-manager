@@ -22,6 +22,7 @@ fn the_same_secret_and_host_require_a_fresh_binding_after_name_reuse() {
     let version = version_body_of(&sdk::build(&project.dir).unwrap());
     let outbound = Outbound::start();
     let vm = &outbound.vm;
+    let sql = platform_sql(vm);
     let owner = vm.api_as(&alice());
     let deploy = || {
         owner.create_application("board").expect_status(201);
@@ -62,8 +63,29 @@ fn the_same_secret_and_host_require_a_fresh_binding_after_name_reuse() {
     };
 
     deploy();
+    let old_id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    let retired = format!(":{old_id}:board");
     bind_and_call(&original, 1);
-    expire_board(vm, &platform_sql(vm));
+    expire_board(vm, &sql);
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM applications WHERE id={old_id} OR name={}",
+            blackbox::admin::literal(&retired)
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Application row or a quarantined copy remains"
+    );
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM application_secrets WHERE application_id={old_id}"
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Application's Secrets remain"
+    );
     deploy();
     let before = origin.accepted();
     assert_eq!(

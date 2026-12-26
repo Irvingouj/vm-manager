@@ -71,6 +71,9 @@ pub(crate) enum FormProblem {
     /// A limit's value outside its range: the range and the unit.
     #[error("{}", crate::limits::range_words(*.0))]
     OutOfRange(crate::limits::LimitName),
+    /// The retention period outside 1 to 365 days.
+    #[error("days is a whole number from 1 to 365")]
+    RetentionOutOfRange,
 }
 
 /// A member that, when it is there, is a `T` or `null`: `null` is
@@ -991,6 +994,30 @@ impl LimitIn {
     ) -> Result<crate::limits::LimitValue, FormProblem> {
         crate::limits::LimitValue::new(name, self.value)
             .map_err(|out| FormProblem::OutOfRange(out.name))
+    }
+}
+
+/// `PUT /v1/retention`
+pub(super) const RETENTION_FORM: &str = r#"{ "days": N }, days is a whole number from 1 to 365"#;
+
+/// The body that sets the retention period: what the API reads and the tool
+/// writes. The whole number is serde's `u64`: a fraction, a number with an
+/// exponent (`5e0`), a negative one, a text and `null` are refused by the
+/// type; a `+` is no JSON.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetentionIn {
+    pub(crate) days: u64,
+}
+
+impl Sends for RetentionIn {
+    const FORM: &'static str = RETENTION_FORM;
+}
+
+impl RetentionIn {
+    /// The period, from 1 to 365 days (the one constructor).
+    pub(super) fn read(self) -> Result<crate::retention::Days, FormProblem> {
+        crate::retention::Days::new(self.days).map_err(|_| FormProblem::RetentionOutOfRange)
     }
 }
 

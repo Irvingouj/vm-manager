@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendar::Timestamp;
 use crate::platform_db::{Client, DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
-use crate::read_back::{Read, ReadBack, ReadsBack};
+use crate::read_back::{Read, ReadBack, ReadsBack, Unsettled};
 use crate::user::UserId;
 
 words! {
@@ -449,28 +449,6 @@ struct Mark {
     set_by: SetBy,
 }
 
-/// A write whose answer has not come: dropped before it did (the
-/// administrator's connection closed), it has the table read back, as a write
-/// whose outcome is not known does. Memory is not changed meanwhile.
-struct Unsettled<'a> {
-    installation: &'a Installation,
-    state: Settling,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Settling {
-    Open,
-    Settled,
-}
-
-impl Drop for Unsettled<'_> {
-    fn drop(&mut self) {
-        if self.state == Settling::Open {
-            self.installation.read_back.later();
-        }
-    }
-}
-
 impl Installation {
     /// Reads the table into memory. A row that is no limit's, or whose value
     /// is outside its range, sets nothing: the program starts all the same,
@@ -546,10 +524,7 @@ impl Installation {
     /// what it was and has the table read back.
     pub async fn set(self: &Arc<Self>, value: LimitValue, by: &UserId) -> Result<Written, DbError> {
         self.read_back.ensure(self, RELOAD_PAUSE);
-        let mut unsettled = Unsettled {
-            installation: self,
-            state: Settling::Open,
-        };
+        let unsettled = Unsettled::new(&self.read_back);
         let written = tokio::time::timeout(WRITE_TIME, async {
             let _turn = self.turn.lock().await;
             let found = self.upsert(value, by).await?;
@@ -571,7 +546,7 @@ impl Installation {
             })
         })
         .await;
-        unsettled.state = Settling::Settled;
+        unsettled.settle();
         self.settle(written, "setting a limit")
     }
 
@@ -579,10 +554,7 @@ impl Installation {
     /// this returns; [`Changed::No`] when nobody had set it.
     pub async fn put_back(self: &Arc<Self>, name: LimitName) -> Result<Written, DbError> {
         self.read_back.ensure(self, RELOAD_PAUSE);
-        let mut unsettled = Unsettled {
-            installation: self,
-            state: Settling::Open,
-        };
+        let unsettled = Unsettled::new(&self.read_back);
         let written = tokio::time::timeout(WRITE_TIME, async {
             let _turn = self.turn.lock().await;
             let removed = self.delete_row(name).await?;
@@ -602,7 +574,7 @@ impl Installation {
             })
         })
         .await;
-        unsettled.state = Settling::Settled;
+        unsettled.settle();
         self.settle(written, "putting a limit back")
     }
 

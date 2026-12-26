@@ -8,7 +8,7 @@ function metadata(file: FileInfo) {
 interface Handles {
   id: string;
   application(): Storage;
-  user(): Storage;
+  userOwnStorage(): boolean;
   shared?(): Storage;
 }
 
@@ -19,16 +19,15 @@ export async function handle(request: Request, handles: Handles): Promise<Respon
   if (action === "ping") return new Response(handles.id);
 
   try {
+    if (action === "user-storage") {
+      return Response.json({ present: handles.userOwnStorage() });
+    }
     if (action === "snapshot") {
       const app = await handles.application().get(key);
-      const user = await handles.user().get(key);
-      return Response.json({
-        application: app ? await app.text() : null,
-        user: user ? await user.text() : null,
-      });
+      return Response.json({ application: app ? await app.text() : null });
     }
     const files = scope === "shared" ? handles.shared?.()
-      : scope === "application" ? handles.application() : handles.user();
+      : scope === "application" ? handles.application() : undefined;
     if (!files) return new Response(null, { status: 404 });
     switch (action) {
       case "put":

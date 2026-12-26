@@ -13,7 +13,7 @@ use blackbox::api::{assert_served_by, marked_bundle, state_of};
 use blackbox::dashboard::Dashboard;
 use blackbox::history::{self, APP};
 use blackbox::history_op::{changes_of, history_call};
-use blackbox::history_shipping::{BATCH_ROWS, count_with, inserted_title};
+use blackbox::history_shipping::{BATCH_ROWS, count_with};
 use blackbox::logs::{from_to, go_back};
 use blackbox::out_of_reach::{self, platform_role};
 use blackbox::own_database::{
@@ -26,7 +26,10 @@ use blackbox::sessions::{ADA, administered, application_of_tool, post_as_tool};
 use blackbox::sharing::{add, group, user};
 use blackbox::sql::Sql;
 use blackbox::static_files::{File, send_site};
-use blackbox::storage::{Stopped, Storage, kill, tree, version_body_with_kinds};
+use blackbox::storage::{
+    FILE_WRITERS, MARKETING, Stopped, Storage, kill, legacy_private_application,
+    legacy_private_user, tree,
+};
 use blackbox::tool::{assert_delete_help, signed_in_as};
 use blackbox::{Vm, assert_api_error, fixture_bundle, sdk, wait};
 use serde_json::{Value, json};
@@ -481,11 +484,21 @@ fn pending_changes(db: &OwnDatabase, own: Own, rows: i64) -> (Stopped, Sql) {
     (stopped, sql)
 }
 
-fn quarantine(sql: &Sql) -> String {
+fn retired_name(sql: &Sql) -> String {
     let id = sql
         .value("SELECT id FROM applications WHERE name='board'")
         .unwrap();
     format!(":{id}:{APP}")
+}
+
+fn audit_change_inserts(sql: &Sql, table: &str) {
+    sql.batch(&format!(
+        "CREATE TABLE {table} (title text);
+         CREATE FUNCTION {table}_record() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO {table} VALUES (NEW.new->>'title'); RETURN NEW; END $$;
+         CREATE TRIGGER {table}_record AFTER INSERT ON change_history
+           FOR EACH ROW EXECUTE FUNCTION {table}_record()"
+    ));
 }
 
 fn wait_for_shipment(vm: &Vm, db: &OwnDatabase, sql: &Sql, signal: &str) {
@@ -513,7 +526,7 @@ fn only_the_worker_holding_the_own_database_lock_can_ship_and_drop_it() {
     let own = out_of_reach::start();
     let db = own.install(APP, &history::history_standard());
     let (stopped, sql) = pending_changes(&db, own, 1);
-    let retired = quarantine(&sql);
+    let retired = retired_name(&sql);
     // This platform session stands in for another worker. No connection
     // to the own database stays open to prevent DROP independently.
     let key = sql
@@ -563,7 +576,18 @@ fn only_the_worker_holding_the_own_database_lock_can_ship_and_drop_it() {
     );
     replace(&vm, APP);
     assert!(sql.value(&exists).is_none());
-    assert_eq!(count_with(&sql, &retired, &inserted_title("pending-1")), 1);
+    assert_eq!(
+        sql.value("SELECT is_called FROM fixture_attempt")
+            .as_deref(),
+        Some("t"),
+        "the pending change was never shipped"
+    );
+    assert_eq!(count_with(&sql, &retired, "true"), 0);
+    assert_eq!(count_with(&sql, APP, "true"), 0);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("0")
+    );
 }
 
 #[test]
@@ -571,7 +595,7 @@ fn a_silently_skipped_change_keeps_the_batch_pending_until_restart() {
     let own = out_of_reach::start();
     let db = own.install(APP, &history::history_standard());
     let (stopped, sql) = pending_changes(&db, own, 3);
-    let retired = quarantine(&sql);
+    let retired = retired_name(&sql);
     // Keep the original ids outside the transaction even if the whole
     // shipment rolls back. Only the middle row is silently skipped.
     sql.batch(
@@ -608,21 +632,20 @@ fn a_silently_skipped_change_keeps_the_batch_pending_until_restart() {
     sql.batch("DROP TRIGGER fixture_hold ON change_history");
     let vm = stopped.start();
     replace(&vm, APP);
+    for sequence in ["fixture_first", "fixture_middle", "fixture_last"] {
+        assert_eq!(
+            sql.value(&format!("SELECT is_called FROM {sequence}"))
+                .as_deref(),
+            Some("t"),
+            "{sequence} was never attempted"
+        );
+    }
     assert_eq!(
         sql.value("SELECT count(*) FROM change_history").as_deref(),
-        Some("3")
+        Some("0")
     );
-    for (title, sequence) in [
-        ("pending-1", "fixture_first"),
-        ("pending-2", "fixture_middle"),
-        ("pending-3", "fixture_last"),
-    ] {
-        let condition = format!(
-            "{} AND h.id=(SELECT last_value FROM {sequence} WHERE is_called)",
-            inserted_title(title)
-        );
-        assert_eq!(count_with(&sql, &retired, &condition), 1, "{title}");
-    }
+    assert_eq!(count_with(&sql, &retired, "true"), 0);
+    assert_eq!(count_with(&sql, APP, "true"), 0);
 }
 
 #[test]
@@ -631,7 +654,7 @@ fn failed_retirement_shipment_preserves_the_outbox_and_retries_in_bounded_batche
     let own = out_of_reach::start();
     let db = own.install(APP, &history::history_standard());
     let (stopped, sql) = pending_changes(&db, own, ROWS);
-    let retired = quarantine(&sql);
+    let retired = retired_name(&sql);
     let vm = stopped.start();
     wait_for_shipment(
         &vm,
@@ -644,8 +667,7 @@ fn failed_retirement_shipment_preserves_the_outbox_and_retries_in_bounded_batche
         sql.value("SELECT count(*) FROM change_history").as_deref(),
         Some("0")
     );
-    // Record the inserting transactions, since later quarantine updates
-    // can replace the original xmin on change_history.
+    // Record the inserting transactions.
     let roles = role_names(&db);
     let installer = literal(vm.platform().role());
     let observer = sql
@@ -695,18 +717,13 @@ fn failed_retirement_shipment_preserves_the_outbox_and_retries_in_bounded_batche
         (1..=BATCH_ROWS).contains(&largest),
         "largest batch: {largest}"
     );
-    assert_eq!(count_with(&sql, &retired, "true"), ROWS);
-    // Compare the multiset so one duplicated change cannot hide a lost one.
-    assert!(
-        sql.value(&format!(
-            "SELECT 'pending-' || n FROM generate_series(1,{ROWS}) n
-         EXCEPT ALL SELECT h.new->>'title' FROM change_history h
-         WHERE h.application={} AND h.table_name='things' AND h.kind='insert'",
-            literal(&retired)
-        ))
-        .is_none()
-    );
+    assert_eq!(count_with(&sql, &retired, "true"), 0);
     assert_eq!(count_with(&sql, APP, "true"), 0);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("0"),
+        "the shipped Change history was quarantined instead of deleted"
+    );
     let own = Own { vm };
     let version = version_body_with_migrations(
         &fixture_bundle("operations.js"),
@@ -726,7 +743,7 @@ fn retirement_resumes_final_shipment_after_connections_were_disabled() {
     let own = out_of_reach::start();
     let db = own.install(APP, &history::history_standard());
     let (stopped, sql) = pending_changes(&db, own, 1);
-    let retired = quarantine(&sql);
+    let retired = retired_name(&sql);
     let vm = stopped.start();
     wait_for_shipment(
         &vm,
@@ -752,11 +769,20 @@ fn retirement_resumes_final_shipment_after_connections_were_disabled() {
         Some("f")
     );
     sql.batch("DROP TRIGGER fixture_hold ON change_history");
+    audit_change_inserts(&sql, "fixture_resumed_shipments");
     let vm = stopped.start();
     replace(&vm, APP);
-    assert_eq!(count_with(&sql, &retired, "true"), 1);
-    assert_eq!(count_with(&sql, &retired, &inserted_title("pending-1")), 1);
+    assert_eq!(
+        sql.batch("SELECT title FROM fixture_resumed_shipments"),
+        vec![vec![Some("pending-1".to_owned())]],
+        "the unacknowledged change was not shipped exactly once"
+    );
+    assert_eq!(count_with(&sql, &retired, "true"), 0);
     assert_eq!(count_with(&sql, APP, "true"), 0);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("0")
+    );
     assert!(OwnDatabase::find(vm.platform(), APP).is_none());
     assert!(remaining_logins(&db).is_empty());
 }
@@ -766,7 +792,7 @@ fn interrupted_outbox_acknowledgment_does_not_duplicate_the_committed_change() {
     let own = out_of_reach::start();
     let db = own.install(APP, &history::history_standard());
     let (stopped, sql) = pending_changes(&db, own, 1);
-    let retired = quarantine(&sql);
+    let retired = retired_name(&sql);
     db.rows(
         "CREATE FUNCTION fixture_no_ack() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'fixture: interrupted acknowledgment'; END $$;
@@ -774,20 +800,31 @@ fn interrupted_outbox_acknowledgment_does_not_duplicate_the_committed_change() {
            FOR EACH ROW EXECUTE FUNCTION fixture_no_ack()",
     );
     sql.batch("DROP TRIGGER fixture_hold ON change_history");
+    audit_change_inserts(&sql, "fixture_interrupted_shipments");
     let vm = stopped.start();
     wait_for_shipment(&vm, &db, &sql, "SELECT 1 FROM change_history");
     let stopped = kill(vm);
-    let id = sql.value("SELECT id FROM change_history").unwrap();
     assert_eq!(history::outbox_count(&db), 1);
     db.rows("DROP TRIGGER fixture_ack ON vm.outbox");
     let vm = stopped.start();
     replace(&vm, APP);
     assert_eq!(
-        sql.value("SELECT count(*) FROM change_history").as_deref(),
-        Some("1")
+        sql.value("SELECT count(*) FROM fixture_interrupted_shipments")
+            .as_deref(),
+        Some("1"),
+        "interrupted acknowledgment duplicated or lost the change"
     );
-    assert_eq!(sql.value("SELECT id FROM change_history"), Some(id));
-    assert_eq!(count_with(&sql, &retired, &inserted_title("pending-1")), 1);
+    assert_eq!(
+        sql.value("SELECT title FROM fixture_interrupted_shipments")
+            .as_deref(),
+        Some("pending-1")
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("0")
+    );
+    assert_eq!(count_with(&sql, &retired, "true"), 0);
+    assert_eq!(count_with(&sql, APP, "true"), 0);
 }
 
 #[test]
@@ -795,8 +832,9 @@ fn the_last_transaction_committing_during_retirement_is_shipped_before_drop() {
     let own = out_of_reach::start();
     let db = own.install(APP, &history::history_standard());
     let (stopped, sql) = pending_changes(&db, own, 1);
-    let retired = quarantine(&sql);
+    let retired = retired_name(&sql);
     sql.batch("DROP TRIGGER fixture_hold ON change_history");
+    audit_change_inserts(&sql, "fixture_last_shipments");
     // Stage the one genuine captured change without interpreting its private
     // columns. Only the fixture transaction can see it until COMMIT.
     let writer = db.superuser();
@@ -822,10 +860,23 @@ fn the_last_transaction_committing_during_retirement_is_shipped_before_drop() {
     drop(writer);
     replace(&vm, APP);
     assert_eq!(
-        count_with(&sql, &retired, &inserted_title("pending-1")),
-        1,
-        "the last committed outbox change was lost"
+        sql.value("SELECT title FROM fixture_last_shipments")
+            .as_deref(),
+        Some("pending-1"),
+        "the last committed outbox change was not shipped"
     );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM fixture_last_shipments")
+            .as_deref(),
+        Some("1"),
+        "the last committed outbox change was shipped more than once"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history").as_deref(),
+        Some("0")
+    );
+    assert_eq!(count_with(&sql, &retired, "true"), 0);
+    assert_eq!(count_with(&sql, APP, "true"), 0);
 }
 
 fn assert_live_roles(db: &OwnDatabase) {
@@ -946,9 +997,11 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
     let original_id = sql
         .value("SELECT id FROM applications WHERE name='board'")
         .unwrap();
-    let quarantined = format!(
-        "SELECT count(*) FROM change_history WHERE application={}",
-        literal(&format!(":{original_id}:{APP}"))
+    let retired = format!(":{original_id}:{APP}");
+    let retired_changes = format!(
+        "SELECT count(*) FROM change_history WHERE application IN ({}, {})",
+        literal(APP),
+        literal(&retired)
     );
     delete(&own.api(), APP);
     let stopped = kill(own.vm);
@@ -978,8 +1031,6 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
            RETURN NULL;
          END $$;
          CREATE TRIGGER fixture_bound AFTER DELETE ON change_history
-           REFERENCING OLD TABLE AS removed_changes FOR EACH STATEMENT EXECUTE FUNCTION fixture_limit();
-         CREATE TRIGGER fixture_quarantine_bound AFTER UPDATE ON change_history
            REFERENCING OLD TABLE AS removed_changes FOR EACH STATEMENT EXECUTE FUNCTION fixture_limit()"
     );
     let vm = restart_after_expiry(stopped.start(), APP);
@@ -1049,11 +1100,7 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
         ))
         .is_none()
     );
-    assert_eq!(sql.value(&quarantined).as_deref(), Some("300"));
-    assert!(
-        sql.value("SELECT 1 FROM change_history WHERE application='board'")
-            .is_none()
-    );
+    assert_eq!(sql.value(&retired_changes).as_deref(), Some("0"));
     assert!(OwnDatabase::find(vm.platform(), APP).is_none());
     let owner = vm.api_as(&carol());
     let version = version_body_with_migrations(
@@ -1101,7 +1148,23 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
             .json()["jobs"],
         json!([])
     );
-    assert_eq!(sql.value(&quarantined).as_deref(), Some("300"));
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM change_history WHERE application={}",
+            literal(&retired)
+        ))
+        .as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM change_history WHERE application={}",
+            literal(APP)
+        ))
+        .as_deref(),
+        Some("1"),
+        "only the replacement's own Change history remains"
+    );
     let listed = admin::every_application(&own.vm, 10).0;
     assert_eq!(admin::names(&listed), [APP]);
     assert_eq!(listed[0]["serving_version"], 1);
@@ -1177,15 +1240,313 @@ fn data_and_history_restore_then_expire_while_the_operation_log_survives_reuse()
         vm.get_as(&previous, APP, "/").expect_status(403);
     }
     assert!(admin.operation_log_entries().contains(&entry));
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM change_history WHERE application IN ({}, {})",
+            literal(APP),
+            literal(&format!(":{id}:{APP}"))
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Change history was quarantined instead of deleted"
+    );
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM application_secrets WHERE application_id={}",
+            literal(&id)
+        ))
+        .as_deref(),
+        Some("0")
+    );
 }
 
 #[test]
-fn both_private_scopes_restore_and_remain_isolated_on_name_reuse() {
+fn expiry_deletes_all_associated_data_and_leaves_operation_log_neighbour_and_isolated_rows() {
+    let (own, db) = history::installed();
+    let sql = platform_sql(&own.vm);
+    let id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    let retired = format!(":{id}:{APP}");
+    let owner = own.api();
+    owner
+        .change_contributors(APP, &add(&[group("staff")]))
+        .expect_status(200);
+    owner
+        .change_sharing(APP, &add(&[user("bob")]))
+        .expect_status(200);
+    admin::place_usage(&own.vm, APP, 0, &bob().id, 3);
+    let old_secret = Dummy::fresh();
+    old_secret.set(&own.vm, APP, secrets::NAME, "api.example.com", "bearer");
+    let (response, answer) = own.one(
+        &bob(),
+        APP,
+        &own_execute("user", "INSERT INTO things(title) VALUES ('retained')"),
+    );
+    assert_ok(&answer, "write before expiry");
+    let entry = own.entry_of(&response);
+    history::wait_shipped(&db);
+    own.install("neighbour", &[]);
+    let digest = "a".repeat(64);
+    let isolated = ":999999:board";
+    let isolated_digest = "e".repeat(64);
+    sql.batch(&format!(
+        "INSERT INTO static_files (application_name, sha256, size, sent_by)
+           VALUES ({app}, {digest}, 1, 'alice');
+         INSERT INTO static_file_pieces (application_name, sha256, upload, piece, bytes)
+           VALUES ({app}, {digest}, 17, 0, decode('6b', 'hex'));
+         INSERT INTO version_static_files (application_id, number, application_name, path, sha256, size)
+           VALUES ({id}, 1, {app}, 'old.txt', {digest}, 1);
+         INSERT INTO application_usage (application, day, user_id, requests)
+           VALUES ({isolated}, CURRENT_DATE, 'bob', 5);
+         INSERT INTO static_files (application_name, sha256, size, sent_by)
+           VALUES ({isolated}, {isolated_digest}, 1, 'alice');
+         INSERT INTO change_history (application, id, at, schema_name, table_name, kind, key, old, new,
+                                     changed, user_id, actor, request, migration, structure)
+           VALUES ({isolated}, 999999999, now(), 'public', 'things', 'insert', NULL, NULL,
+                   jsonb_build_object('title', 'isolated'), NULL, 'harness', 'user',
+                   'isolated', NULL, NULL);
+         INSERT INTO users (id, name, email, first_sign_in, updated_at, groups_read)
+           VALUES ('seed-session', '', '', now(), now(), 'read');
+         WITH s AS (
+           INSERT INTO sessions (digest, user_id, groups, started_at, renewed_at, ends_at, groups_read)
+           VALUES (decode(repeat('aa', 32), 'hex'), 'seed-session', ARRAY['staff'],
+                   now(), now(), now() + interval '1 hour', 'read')
+           RETURNING id
+         )
+         INSERT INTO application_sessions (digest, session_id, application)
+           SELECT decode(repeat('bb', 32), 'hex'), id, {app} FROM s;
+         INSERT INTO session_codes (digest, session_id, application, state_digest, made_at, application_id)
+           VALUES (decode(repeat('cc', 32), 'hex'),
+                   (SELECT id FROM sessions WHERE user_id='seed-session'), {app},
+                   decode(repeat('dd', 32), 'hex'), now(), {id})",
+        app = literal(APP),
+        id = id,
+        digest = literal(&digest),
+        isolated = literal(isolated),
+        isolated_digest = literal(&isolated_digest),
+    ));
+    let count = |table: &str, condition: &str| -> i64 {
+        sql.value(&format!("SELECT count(*) FROM {table} WHERE {condition}"))
+            .unwrap_or_else(|| panic!("no count for {table}"))
+            .parse()
+            .unwrap()
+    };
+    for (table, condition, why) in [
+        (
+            "application_entries",
+            format!("application_id={id}"),
+            "permissions",
+        ),
+        (
+            "application_secrets",
+            format!("application_id={id}"),
+            "Secrets",
+        ),
+        (
+            "application_usage",
+            format!("application={}", literal(APP)),
+            "usage",
+        ),
+        (
+            "static_files",
+            format!("application_name={}", literal(APP)),
+            "static files",
+        ),
+        (
+            "static_file_pieces",
+            format!("application_name={}", literal(APP)),
+            "static pieces",
+        ),
+        (
+            "version_static_files",
+            format!("application_id={id}"),
+            "Version static files",
+        ),
+        (
+            "change_history",
+            format!("application={}", literal(APP)),
+            "Change history",
+        ),
+        (
+            "application_sessions",
+            format!("application={}", literal(APP)),
+            "Application sessions",
+        ),
+        (
+            "session_codes",
+            format!("application_id={id}"),
+            "one-time codes",
+        ),
+    ] {
+        assert!(count(table, &condition) > 0, "the fixture seeded no {why}");
+    }
+
+    delete(&owner, APP);
+    let stopped = kill(own.vm);
+    set_expiry_in_past(&sql, APP, 1);
+    let vm = stopped.start();
+    wait::until(
+        "the expired Application's name is released",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='board')")
+                .is_some()
+                && OwnDatabase::find(vm.platform(), APP).is_none())
+            .then_some(())
+        },
+    );
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM applications WHERE id={id} OR name IN ({}, {})",
+            literal(APP),
+            literal(&retired)
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Application row or a quarantined copy remains"
+    );
+    for (table, condition, why) in [
+        ("versions", format!("application_id={id}"), "Versions"),
+        (
+            "application_entries",
+            format!("application_id={id}"),
+            "permissions",
+        ),
+        (
+            "application_secrets",
+            format!("application_id={id}"),
+            "Secrets",
+        ),
+        (
+            "application_usage",
+            format!("application IN ({}, {})", literal(APP), literal(&retired)),
+            "usage",
+        ),
+        (
+            "static_files",
+            format!(
+                "application_name IN ({}, {})",
+                literal(APP),
+                literal(&retired)
+            ),
+            "static files",
+        ),
+        (
+            "static_file_pieces",
+            format!(
+                "application_name IN ({}, {})",
+                literal(APP),
+                literal(&retired)
+            ),
+            "static pieces",
+        ),
+        (
+            "version_static_files",
+            format!(
+                "application_id={id} OR application_name IN ({}, {})",
+                literal(APP),
+                literal(&retired)
+            ),
+            "Version static files",
+        ),
+        (
+            "change_history",
+            format!("application IN ({}, {})", literal(APP), literal(&retired)),
+            "Change history",
+        ),
+        (
+            "hosted_git_pushes",
+            format!("application_id={id}"),
+            "push records",
+        ),
+        (
+            "own_databases",
+            format!("application_id={id}"),
+            "own database record",
+        ),
+        (
+            "own_database_states",
+            format!("application_id={id}"),
+            "own database state",
+        ),
+        (
+            "application_sessions",
+            format!("application IN ({}, {})", literal(APP), literal(&retired)),
+            "Application sessions",
+        ),
+        (
+            "session_codes",
+            format!(
+                "application_id={id} OR application IN ({}, {})",
+                literal(APP),
+                literal(&retired)
+            ),
+            "one-time codes",
+        ),
+    ] {
+        assert_eq!(
+            count(table, &condition),
+            0,
+            "{why} of the expired Application remain"
+        );
+    }
+    // Already isolated rows under a quarantined name are not this retirement.
+    assert_eq!(
+        count(
+            "static_files",
+            &format!("application_name={}", literal(isolated))
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "application_usage",
+            &format!("application={}", literal(isolated))
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "change_history",
+            &format!("application={}", literal(isolated))
+        ),
+        1
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM applications WHERE name='neighbour'")
+            .as_deref(),
+        Some("1")
+    );
+    assert!(OwnDatabase::find(vm.platform(), "neighbour").is_some());
+    let administrator_api = vm.api_as(&administrator());
+    assert!(administrator_api.operation_log_entries().contains(&entry));
+
+    let replacement = vm.api_as(&carol());
+    replacement.create_application(APP).expect_status(201);
+    let fresh = replacement.application(APP);
+    assert_eq!(fresh["shared_with"], json!([]), "{fresh}");
+    assert!(!fresh.to_string().contains("staff"), "{fresh}");
+    assert!(replacement.versions(APP).is_empty());
+    assert_eq!(
+        replacement
+            .get(&secrets::collection(APP))
+            .expect_status(200)
+            .json(),
+        json!({"secrets":[]})
+    );
+    assert!(admin::usage_rows(&vm, APP).is_empty());
+    assert!(OwnDatabase::find(vm.platform(), APP).is_none());
+}
+
+#[test]
+fn application_private_files_restore_then_expire_and_replacement_starts_empty() {
     check_private_namespaces(Namespace::Current);
 }
 
 #[test]
-fn upgrading_keeps_legacy_files_only_for_the_original_application() {
+fn upgrading_keeps_legacy_application_files_until_expiry_then_deletes_them() {
     check_private_namespaces(Namespace::Legacy);
 }
 
@@ -1195,9 +1556,24 @@ enum Namespace {
     Legacy,
 }
 
+fn stored_private_namespace(root: &std::path::Path, text: &str) -> std::path::PathBuf {
+    let needle = format!("/docs/file ({} bytes)", text.len());
+    let stored = tree(root);
+    let matching: Vec<&String> = stored
+        .iter()
+        .filter(|line| line.ends_with(&needle))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected one private file of {text:?} bytes in {stored:?}"
+    );
+    root.join(matching[0].strip_suffix(&needle).unwrap())
+}
+
 fn check_private_namespaces(namespace: Namespace) {
     let mut storage = Storage::start();
-    let version = version_body_with_kinds(&sdk::built("private-files").bundle, &[]);
+    let version = sdk::version_body_of(&sdk::built("private-files"));
     let owner = storage.vm.api_as(&alice());
     owner.create_application(APP).expect_status(201);
     owner.share_with_everyone(APP);
@@ -1210,20 +1586,22 @@ fn check_private_namespaces(namespace: Namespace) {
         sql.batch("UPDATE applications SET private_by_id=false WHERE name='board'");
         storage.vm = stopped.start();
     }
-    let files = [
-        ("application", "private to board"),
-        ("user", "private to bob"),
-    ];
-    for (scope, text) in files {
-        storage
-            .vm
-            .request(APP, &format!("/{scope}/put"))
-            .as_user(&bob())
-            .method("POST")
-            .header("content-type", "application/octet-stream")
-            .body(text.as_bytes())
-            .send()
-            .expect_status(200);
+    let app_text = "private to board";
+    let put = storage
+        .vm
+        .request(APP, "/application/put")
+        .as_user(&bob())
+        .method("POST")
+        .header("content-type", "application/octet-stream")
+        .body(app_text.as_bytes())
+        .send();
+    assert_eq!(put.expect_status(200).json()["size"], app_text.len());
+    let app_namespace = stored_private_namespace(&storage.root(), app_text);
+    let legacy = legacy_private_application(&storage.root(), APP);
+    if matches!(namespace, Namespace::Legacy) {
+        assert_eq!(app_namespace, legacy);
+    } else {
+        assert_ne!(app_namespace, legacy);
     }
     if matches!(namespace, Namespace::Legacy) {
         let stopped = kill(storage.vm);
@@ -1234,38 +1612,104 @@ fn check_private_namespaces(namespace: Namespace) {
                 .as_deref(),
             Some("f")
         );
+        assert_eq!(stored_private_namespace(&storage.root(), app_text), legacy);
     }
+    let old_user = legacy_private_user(&storage.root(), APP, &bob().id).join("docs/file");
+    std::fs::create_dir_all(old_user.parent().unwrap()).unwrap();
+    std::fs::write(&old_user, b"old-user-file").unwrap();
+    storage.register(MARKETING);
+    storage.grant(MARKETING, FILE_WRITERS, "write");
+    let writer = alice().in_groups(&[FILE_WRITERS]);
+    let shared_put = storage
+        .vm
+        .request(APP, "/shared/put?key=shared.txt")
+        .as_user(&writer)
+        .method("POST")
+        .header("content-type", "application/octet-stream")
+        .body(b"shared-data")
+        .send();
+    assert_eq!(shared_put.expect_status(200).json()["size"], 11);
+    let shared = storage.dir(MARKETING).join("shared.txt");
+
     let owner = storage.vm.api_as(&alice());
     delete(&owner, APP);
+    assert!(
+        app_namespace.exists(),
+        "deletion before expiry removed private files"
+    );
     restore(&storage.vm, APP);
-    for (scope, text) in files {
-        assert_eq!(
-            storage
-                .vm
-                .get_as(&bob(), APP, &format!("/{scope}/serve"))
-                .expect_status(200)
-                .body(),
-            text.as_bytes()
-        );
-    }
-    let stored = tree(&storage.root());
-    assert!(!stored.is_empty());
+    let answer = storage.vm.get_as(&bob(), APP, "/application/serve");
+    assert_eq!(answer.expect_status(200).body(), app_text.as_bytes());
+    assert_eq!(std::fs::read(&old_user).unwrap(), b"old-user-file");
+
     delete(&owner, APP);
-    storage.vm = restart_after_expiry(storage.vm, APP);
-    replace(&storage.vm, APP);
+    admin::expire(&platform_sql(&storage.vm), APP);
+    wait::until(
+        "the expired Application's name is released",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='board')")
+                .is_some()
+                && !app_namespace.exists())
+            .then_some(())
+        },
+    );
+    assert!(
+        !app_namespace.exists(),
+        "expiry kept the Application's private files"
+    );
+    assert!(!legacy.exists(), "expiry kept the legacy private namespace");
+    assert_eq!(
+        std::fs::read(&old_user).unwrap(),
+        b"old-user-file",
+        "expiry erased or changed old User-scoped files"
+    );
+    assert_eq!(std::fs::read(&shared).unwrap(), b"shared-data");
+
     let new = storage.vm.api_as(&carol());
+    new.create_application(APP).expect_status(201);
     new.share_with_everyone(APP);
     new.send_version_verified(APP, &version).expect_status(201);
-    for (scope, _) in files {
+    storage
+        .vm
+        .get_as(&bob(), APP, "/application/serve")
+        .expect_status(404);
+    storage
+        .vm
+        .get_as(&bob(), APP, "/user/serve")
+        .expect_status(404);
+    let replacement = "replacement file";
+    let put = storage
+        .vm
+        .request(APP, "/application/put")
+        .as_user(&bob())
+        .method("POST")
+        .header("content-type", "application/octet-stream")
+        .body(replacement.as_bytes())
+        .send();
+    assert_eq!(put.expect_status(200).json()["size"], replacement.len());
+    assert_eq!(
         storage
             .vm
-            .get_as(&bob(), APP, &format!("/{scope}/serve"))
-            .expect_status(404);
-    }
-    let after = tree(&storage.root());
-    for path in stored {
-        assert!(after.contains(&path), "removed private Storage path {path}");
-    }
+            .get_as(&bob(), APP, "/application/serve")
+            .expect_status(200)
+            .body(),
+        replacement.as_bytes()
+    );
+    let replacement_namespace = stored_private_namespace(&storage.root(), replacement);
+    assert_ne!(
+        replacement_namespace, app_namespace,
+        "the replacement reused the old private namespace"
+    );
+    assert_eq!(std::fs::read(&old_user).unwrap(), b"old-user-file");
+    assert_eq!(std::fs::read(&shared).unwrap(), b"shared-data");
+    let shared_read = storage
+        .vm
+        .request(APP, "/shared/serve?key=shared.txt")
+        .as_user(&writer)
+        .send();
+    assert_eq!(shared_read.expect_status(200).body(), b"shared-data");
 }
 
 #[test]
@@ -1322,5 +1766,196 @@ fn recurring_work_stops_and_cannot_replay_on_restore_or_follow_the_name() {
     assert_eq!(
         vm.api_as(&bob()).get(JOBS).expect_status(200).json()["jobs"],
         json!([])
+    );
+}
+
+#[test]
+fn a_job_row_changed_by_a_concurrent_update_keeps_release_claimed_until_retried() {
+    let vm = admin::start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    admin::delete(&owner, APP);
+    let sql = platform_sql(&vm);
+    sql.batch(
+        "INSERT INTO jobs (id, application, user_id, name, state, reason, next_at, retry, revision,
+                           stand_in_groups, application_id)
+         VALUES ('fixture-held-job', 'board', 'alice', 'digest', 'blocked', 'fixture',
+                 now() + interval '1 day', false, 0, ARRAY['staff'], NULL);
+         CREATE SEQUENCE fixture_job_delete_attempts;
+         CREATE FUNCTION fixture_pause_job_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM nextval('fixture_job_delete_attempts');
+           RAISE EXCEPTION 'fixture: job delete retry paused';
+         END $$;
+         CREATE TRIGGER fixture_pause_job_delete BEFORE DELETE ON jobs
+           FOR EACH ROW WHEN (OLD.id = 'fixture-held-job')
+           EXECUTE FUNCTION fixture_pause_job_delete();
+         CREATE TABLE fixture_application_deletes (id bigint NOT NULL, job_left boolean NOT NULL);
+         CREATE FUNCTION fixture_record_application_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO fixture_application_deletes
+             VALUES (OLD.id, EXISTS (SELECT 1 FROM jobs WHERE id = 'fixture-held-job'));
+           RETURN OLD;
+         END $$;
+         CREATE TRIGGER fixture_record_application_delete BEFORE DELETE ON applications
+           FOR EACH ROW WHEN (OLD.name = 'board')
+           EXECUTE FUNCTION fixture_record_application_delete()",
+    );
+    let holder = Sql::connect(vm.platform().url()).unwrap();
+    let holder_pid = holder.value("SELECT pg_backend_pid()").unwrap();
+    holder.batch("BEGIN");
+    let updated = holder.batch(
+        "UPDATE jobs SET revision = revision + 1 WHERE id = 'fixture-held-job' RETURNING revision",
+    );
+    assert_eq!(updated.len(), 1, "the held job row was not updated");
+    admin::set_expiry_in_past(&sql, APP, 1);
+    wait::until(
+        "cleanup's job DELETE waiting on the held row",
+        Duration::from_secs(15),
+        Duration::from_millis(20),
+        || {
+            sql.value(&format!(
+                "SELECT 1 FROM pg_stat_activity
+                  WHERE datname=current_database()
+                    AND pid NOT IN (pg_backend_pid(), {holder_pid})
+                    AND {holder_pid} = ANY(pg_blocking_pids(pid))"
+            ))
+            .is_some()
+            .then_some(())
+        },
+    );
+    holder.batch("COMMIT");
+    drop(holder);
+    wait::until(
+        "the skipped job row is retried by cleanup",
+        Duration::from_secs(15),
+        Duration::from_millis(20),
+        || {
+            let app = sql.value("SELECT 1 FROM applications WHERE name='board'");
+            let job = sql.value("SELECT 1 FROM jobs WHERE id='fixture-held-job'");
+            if app.is_none() && job.is_some() {
+                panic!("the name was released while the expired Application's job row remained");
+            }
+            sql.value("SELECT 1 FROM fixture_job_delete_attempts WHERE is_called")
+                .map(|_| ())
+        },
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM applications WHERE name='board' AND retiring")
+            .as_deref(),
+        Some("1"),
+        "the first cleanup turn did not keep the Application claimed"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM jobs WHERE id='fixture-held-job'")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        vm.api_as(&carol()).create_application(APP).status,
+        409,
+        "the name was released while the job row remained"
+    );
+    assert!(
+        sql.value("SELECT 1 FROM fixture_application_deletes WHERE job_left")
+            .is_none(),
+        "the applications row delete was attempted while the job row remained"
+    );
+    sql.batch("DROP TRIGGER fixture_pause_job_delete ON jobs");
+    wait::until(
+        "cleanup deletes the job and releases the name",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value("SELECT 1 FROM applications WHERE name='board'")
+                .is_none()
+                && sql
+                    .value("SELECT 1 FROM jobs WHERE id='fixture-held-job'")
+                    .is_none())
+            .then_some(())
+        },
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM fixture_application_deletes")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM fixture_application_deletes WHERE job_left")
+            .as_deref(),
+        Some("0"),
+        "the applications row was deleted while the job row remained"
+    );
+}
+
+#[test]
+fn a_remaining_static_row_keeps_release_claimed_until_cleanup_can_delete_it() {
+    let vm = admin::start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    let sql = platform_sql(&vm);
+    let digest = "d".repeat(64);
+    sql.batch(&format!(
+        "INSERT INTO static_files (application_name, sha256, size, sent_by)
+           VALUES ('board', {digest}, 1, 'alice');
+         CREATE FUNCTION fixture_skip_static_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER fixture_skip_static_delete BEFORE DELETE ON static_files
+           FOR EACH ROW WHEN (OLD.application_name = 'board')
+           EXECUTE FUNCTION fixture_skip_static_delete()",
+        digest = literal(&digest)
+    ));
+    admin::delete(&owner, APP);
+    admin::set_expiry_in_past(&sql, APP, 1);
+    wait::until(
+        "the expired Application claimed while its static delete is skipped",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            if sql
+                .value("SELECT 1 FROM applications WHERE name='board' AND retiring")
+                .is_some()
+            {
+                return Some(());
+            }
+            if sql
+                .value("SELECT 1 FROM applications WHERE name='board'")
+                .is_none()
+                && sql
+                    .value("SELECT 1 FROM static_files WHERE application_name='board'")
+                    .is_some()
+            {
+                panic!("cleanup released the Application while its static row remained");
+            }
+            None
+        },
+    );
+    let carol_api = vm.api_as(&carol());
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='board' AND retiring")
+                .is_some(),
+            "cleanup released the Application while a static row remained"
+        );
+        assert_eq!(carol_api.create_application(APP).status, 409);
+        assert_eq!(
+            sql.value("SELECT count(*) FROM static_files WHERE application_name='board'")
+                .as_deref(),
+            Some("1")
+        );
+    });
+    sql.batch("DROP TRIGGER fixture_skip_static_delete ON static_files");
+    wait::until(
+        "name released after the static row can be deleted",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value("SELECT 1 FROM applications WHERE name='board'")
+                .is_none()
+                && sql
+                    .value("SELECT 1 FROM static_files WHERE application_name='board'")
+                    .is_none())
+            .then_some(())
+        },
     );
 }

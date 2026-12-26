@@ -160,7 +160,7 @@ impl Problem {
                 "`resource` must be the name of a Storage Resource, as a string"
             }
             Self::StorageOwn => {
-                "`own` must be exactly true for private files, and then no `resource` is given"
+                "`own` must be exactly true for private files, requires `as` \"application\", and takes no `resource`: private Storage belongs to the Application"
             }
             Self::FileKey => "`key` must be the file's key, as a string",
             Self::BodyMissing => "`body` must be given, or `null` for an empty file",
@@ -1169,13 +1169,22 @@ pub(super) enum FileTarget {
 }
 
 impl FileTarget {
-    fn read(resource: Given<String>, own: Given<Own>) -> Result<Self, Malformed> {
-        match (got(resource)?, got(own)?) {
-            (None, Some(Own)) => Ok(Self::Private),
-            (Some(name), None) => Ok(Self::Shared(name)),
-            (Some(_), Some(_)) => Err(Malformed(Problem::StorageOwn)),
-            (None, None) => Err(Malformed(Problem::StorageResource)),
+    fn read(
+        resource: Given<String>,
+        own: Given<Own>,
+        actor: Given<authz::Actor>,
+    ) -> Result<(Self, authz::Actor), Malformed> {
+        let target = match (got(resource)?, got(own)?) {
+            (None, Some(Own)) => Self::Private,
+            (Some(name), None) => Self::Shared(name),
+            (Some(_), Some(_)) => return Err(Malformed(Problem::StorageOwn)),
+            (None, None) => return Err(Malformed(Problem::StorageResource)),
+        };
+        let actor = got(actor)?.unwrap_or(authz::Actor::User);
+        if matches!(target, Self::Private) && actor != authz::Actor::Application {
+            return Err(Malformed(Problem::StorageOwn));
         }
+        Ok((target, actor))
     }
 
     pub(super) fn resolved(&self) -> Resolved<'_> {
@@ -1202,8 +1211,7 @@ pub(super) fn read_storage_for(
     match shape {
         Shape::Key | Shape::Delete => {
             let wire: KeyWireArgs = read(args.0, Problem::StorageShape)?;
-            let target = FileTarget::read(wire.resource, wire.own)?;
-            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
+            let (target, actor) = FileTarget::read(wire.resource, wire.own, wire.actor)?;
             let key = got(wire.key)?;
             let operation = if shape == Shape::Delete {
                 Asked::Delete
@@ -1218,8 +1226,7 @@ pub(super) fn read_storage_for(
         }
         Shape::Get => {
             let wire: GetWireArgs = read(args.0, Problem::StorageShape)?;
-            let target = FileTarget::read(wire.resource, wire.own)?;
-            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
+            let (target, actor) = FileTarget::read(wire.resource, wire.own, wire.actor)?;
             let file = got(wire.file)?;
             let range = got(wire.range)?;
             let conditions = got(wire.only_if)?;
@@ -1237,8 +1244,7 @@ pub(super) fn read_storage_for(
         }
         Shape::Put => {
             let wire: PutWireArgs = read(args.0, Problem::StorageShape)?;
-            let target = FileTarget::read(wire.resource, wire.own)?;
-            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
+            let (target, actor) = FileTarget::read(wire.resource, wire.own, wire.actor)?;
             let key = got(wire.key)?;
             let body = got(wire.body)?;
             let content_type = got(wire.content_type)?;
@@ -1256,8 +1262,7 @@ pub(super) fn read_storage_for(
         }
         Shape::List => {
             let wire: ListWireArgs = read(args.0, Problem::StorageShape)?;
-            let target = FileTarget::read(wire.resource, wire.own)?;
-            let actor = got(wire.actor)?.unwrap_or(authz::Actor::User);
+            let (target, actor) = FileTarget::read(wire.resource, wire.own, wire.actor)?;
             let prefix = got(wire.prefix)?;
             let delimiter = got(wire.delimiter)?;
             let limit = got(wire.limit)?;
@@ -1272,9 +1277,7 @@ pub(super) fn read_storage_for(
                     let binding = match &target {
                         FileTarget::Shared(name) => Binding::Shared(name),
                         FileTarget::Private => {
-                            private = facts
-                                .ok_or(Malformed(Problem::CursorBad))?
-                                .private_files(actor);
+                            private = facts.ok_or(Malformed(Problem::CursorBad))?.private_files();
                             Binding::Private(&private)
                         }
                     };

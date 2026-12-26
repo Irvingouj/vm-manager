@@ -1080,6 +1080,8 @@ pub(crate) struct InstallationShown<'a> {
     pub(crate) form: &'a AdministratorForm,
     /// The limits of a request, as `GET /v1/limits` answers them.
     pub(crate) limits: &'a [crate::limits::LimitView],
+    /// The installation's retention period for future deletions.
+    pub(crate) retention: &'a crate::retention::View,
 }
 
 /// The OIDC connection as the installation's page shows it: the connection,
@@ -1141,6 +1143,8 @@ pub(crate) fn installation(
         div.section { (administrator_form(shown.form)) }
 
         (limits_section(shown.limits))
+
+        (retention_section(shown.retention))
 
         @if let Some(shown) = shown.connection {
             (groups_read(shown.counts, shown.notes.refused.as_ref()))
@@ -1207,6 +1211,34 @@ fn limits_section(limits: &[crate::limits::LimitView]) -> Markup {
             p.lockline {
                 (Icon::Terminal.svg())
                 span { "A limit is changed with the command-line tool: " code.cmd { "vibe admin limits set" } "." }
+            }
+        }
+    }
+}
+
+/// The installation's retention period for future deletions: the number of
+/// days, the default and, when set, who set it and when. Read-only: the
+/// period is changed with the tool.
+fn retention_section(retention: &crate::retention::View) -> Markup {
+    html! {
+        section.section {
+            h2 id="retention-heading" { "Application retention" }
+            p data-vm-retention data-vm-days=(retention.days)
+                data-vm-default=(retention.default) {
+                "A deleted Application can be restored for " strong { (retention.days) " days" }
+                @match (&retention.set_by, retention.set_at) {
+                    (Some(by), Some(at)) => {
+                        ": set by " code.id { (by) }
+                        " on " time datetime=(at.text()) { (at.day()) } "."
+                    }
+                    (None, Some(at)) => {
+                        ": set by " code.id { "unknown" }
+                        " on " time datetime=(at.text()) { (at.day()) } "."
+                    }
+                    (_, None) => { ", the default." }
+                }
+                " A Platform administrator can set another period for future deletions with "
+                code.cmd { "vibe admin retention set" } "."
             }
         }
     }

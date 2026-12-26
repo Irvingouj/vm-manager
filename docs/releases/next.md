@@ -14,18 +14,36 @@ the deadline returned by the command.
 Before that deadline a Platform administrator can run
 `vibe admin restore <application>` outside MCP. Restoration preserves
 the previous disabled state and does not replay cancelled Jobs.
-The development default is 30 days from deletion. After expiry the
-platform removes the own database, Versions, static files and staged
-pieces, and the local hosted Git repository and the platform push records
-for that Application, before releasing the name. Employees' own Git remotes
-are outside the platform and untouched. Backups may still contain copies
-from before removal. The Operation log keeps its own
-retention policy. Isolated records and private files still take space in
-the installation and backups.
+The retention period is 30 days by default, and a Platform administrator
+can set another period for future deletions with
+`vibe admin retention set <days>` (`vibe admin retention reset` puts it
+back to the default); platform database step 31 adds the `retention` table
+for that setting, and a change never moves a deadline already stored. Each
+deletion stores the period in force when it begins. After the retention
+period ends, cleanup permanently removes the own database, Application
+private Storage, Secrets, Jobs and their history, Application Logs, Change
+history, Versions, static files and staged pieces, permissions, and the
+local hosted Git repository and its push records before releasing the
+name. Platform database step 32 records the private Storage binding. Application
+private Storage is bound to the installation by a portable hidden marker
+in the storage root recording the installation identity and the recorded
+binding identifier, so a restored copy works at new paths or inodes while
+a marker from a competing binding is refused; a missing or substituted
+bound root keeps the Application claimed and its name reserved until it
+returns; an installation that never used private Storage expires without
+a storage root. Cleanup leaves employees' own Git remotes untouched.
+Backups may still contain copies made before
+removal. The Operation log keeps its own retention policy.
+
+Application private Storage belongs to the Application and uses
+`ctx.app().ownStorage()` only. There is no built-in User Storage; files
+shared across Applications use a Storage Resource with Grants. Old
+User-scoped files remain on disk, untouched and unreachable. Upgrading,
+expiry and reusing an Application name neither erase nor expose them; an
+operator may remove them separately after confirming they are not needed.
 
 Read the [upgrade and backup guidance](../../deploy/README.md#application-retention)
-before upgrading. The retention period and long-term handling of associated
-data are pending decisions in #199 and #198.
+before upgrading.
 
 ## Deployment recovery and time limits
 

@@ -71,6 +71,16 @@ impl Sealer {
             .await
     }
 
+    /// The installation's durable identity for its private Storage root
+    /// marker: HMAC-SHA256 of a fixed domain under the durable cursor
+    /// key, as 64 lower-case hex digits. It names the installation rather
+    /// than a path, device or inode, so a restored copy matches. The key
+    /// itself is never printed.
+    pub(crate) fn private_storage_identity(&self) -> super::PrivateInstallationId {
+        let tag = hmac::sign(&self.key, b"vibe private storage root 1\0");
+        super::PrivateInstallationId::of_tag(tag.as_ref())
+    }
+
     /// The cursor of `position` for a list of `resource` with `prefix` and
     /// `delimiter`.
     pub(crate) fn seal<'a>(

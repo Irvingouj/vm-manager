@@ -557,9 +557,50 @@ pub fn assert_wrong_command_line(run: &Run) {
     }
 }
 
+/// Fails unless text says cleanup after the retention period permanently
+/// removes all the Application's associated data, not only its own database
+/// and Versions.
+pub fn assert_associated_data_removed(text: &str, context: &str) {
+    let words = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    for phrase in [
+        "permanently removes",
+        "own database",
+        "private storage",
+        "secrets",
+        "jobs",
+        "history",
+        "logs",
+        "change history",
+        "versions",
+        "permissions",
+    ] {
+        assert!(
+            words.contains(phrase),
+            "{context} lacks {phrase:?}:\n{text}"
+        );
+    }
+    for stale in [
+        "pending decision",
+        "isolated records and private files still take space",
+        "long-term handling of associated data",
+        "isolating linked records",
+        "ongoing space for isolated records",
+    ] {
+        assert!(
+            !words.contains(stale),
+            "{context} keeps the stale scope wording {stale:?}:\n{text}"
+        );
+    }
+}
+
 /// Fails unless delete help (CLI `--help` or the MCP tool description) tells
 /// the Coding agent what deletion needs and what it can lose.
 pub fn assert_delete_help(text: &str) {
+    assert_associated_data_removed(text, "delete help");
     let words = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -574,10 +615,18 @@ pub fn assert_delete_help(text: &str) {
         "on this invocation",
         "30-day",
         "retention period",
+        "30 days by default",
+        "platform administrator can set another period for future deletions",
         "only a platform administrator",
         "vibe admin restore",
         "unavailable through mcp",
         "own database",
+        "application private storage",
+        "secrets",
+        "jobs",
+        "logs",
+        "change history",
+        "permissions",
         "versions",
         "static files",
         "staged pieces",
@@ -592,6 +641,12 @@ pub fn assert_delete_help(text: &str) {
         assert!(
             words.contains(phrase),
             "delete help lacks {phrase:?}:\n{text}"
+        );
+    }
+    for fixed in ["after 30 days", "before the 30-day retention period ends"] {
+        assert!(
+            !words.contains(fixed),
+            "delete help promises a fixed 30-day deadline with {fixed:?}:\n{text}"
         );
     }
 }

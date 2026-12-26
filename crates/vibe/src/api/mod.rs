@@ -70,6 +70,7 @@ mod limits;
 mod outbound;
 mod queries;
 mod resources;
+mod retention;
 #[cfg(test)]
 mod routes_tests;
 mod secrets;
@@ -83,7 +84,7 @@ pub use administrators::made_on_host;
 pub(crate) use error::ApiError;
 pub(crate) use extract::Callers;
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
-pub(crate) use forms::{DescribeIn, GroupIn, LimitIn};
+pub(crate) use forms::{DescribeIn, GroupIn, LimitIn, RetentionIn};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use inputs::group_segment;
 pub(crate) use queries::{
@@ -149,6 +150,8 @@ pub struct Api {
     secrets: Arc<crate::credentials::application::Secrets>,
     /// The installation's limits, from memory.
     limits: Arc<crate::limits::Installation>,
+    /// The retention period for future deletions, from memory.
+    retention: Arc<crate::retention::Installation>,
     changes: Arc<Changes>,
     log: Arc<OperationLog>,
     /// Applications' log entries, read here.
@@ -207,6 +210,7 @@ impl Api {
         outbound: Arc<crate::outbound::Outbound>,
         secrets: Arc<crate::credentials::application::Secrets>,
         limits: Arc<crate::limits::Installation>,
+        retention: Arc<crate::retention::Installation>,
         storage: Arc<Storage>,
         log: Arc<OperationLog>,
         logs: Arc<Logs>,
@@ -228,6 +232,7 @@ impl Api {
             outbound,
             secrets,
             limits,
+            retention,
             log,
             logs,
             credentials,
@@ -740,6 +745,15 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .administrators()
             .put(Administrators, limits::set::<H>)
             .delete(Administrators, limits::put_back::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Retention,
+        &route()
+            .signed_in_others()
+            .get(Users, retention::show::<H>)
+            .put(Administrators, retention::set::<H>)
+            .delete(Administrators, retention::put_back::<H>)
             .finish(),
     );
     let router = table

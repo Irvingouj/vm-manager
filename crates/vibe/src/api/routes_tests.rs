@@ -255,7 +255,7 @@ async fn a_refusal_at_the_gate_carries_the_json_content_type_but_the_plain_401_i
 /// Grants, `disable` and `enable`) need the platform's parts for that, and
 /// are held by black-box tests (`blackbox/tests/api_*.rs`, `resources_*.rs`);
 /// what is answered before the lookup is tested below.
-const PLAIN: [(&str, &str); 18] = [
+const PLAIN: [(&str, &str); 19] = [
     ("/v1/applications", "GET, POST"),
     ("/v1/administrators", "GET, POST"),
     ("/v1/admin/applications", "GET"),
@@ -274,6 +274,7 @@ const PLAIN: [(&str, &str); 18] = [
     ("/v1/directory-groups", "GET"),
     ("/v1/limits", "GET"),
     ("/v1/limits/request-time", "PUT, DELETE"),
+    ("/v1/retention", "GET, PUT, DELETE"),
 ];
 
 #[tokio::test]
@@ -325,7 +326,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 55] = {
+const POLICY: [Policy; 56] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -657,6 +658,12 @@ const POLICY: [Policy; 55] = {
             pattern: "/v1/limits/{name}",
             taken: &[("PUT", Admin), ("DELETE", Admin)],
             others: Admin,
+        },
+        Policy {
+            uri: "/v1/retention",
+            pattern: "/v1/retention",
+            taken: &[("GET", User), ("PUT", Admin), ("DELETE", Admin)],
+            others: User,
         },
     ]
 };
@@ -1255,6 +1262,7 @@ fn every_body_type_is_refused_for_an_unknown_member_a_repeated_one_and_a_non_obj
     strict::<forms::LoginsIn>(r#""host":"h""#);
     strict::<forms::LocationIn>(r#""backend":"directory""#);
     strict::<forms::GrantIn>(r#""group":"g""#);
+    strict::<forms::RetentionIn>(r#""days":30"#);
     assert!(extract::ApiJson::<extract::NoMembers>::parse(br#"{"a":1}"#).is_err());
     assert!(extract::ApiJson::<extract::NoMembers>::parse(b"{}").is_ok());
     assert!(extract::ApiJson::<extract::NoMembers>::parse(b"[]").is_err());

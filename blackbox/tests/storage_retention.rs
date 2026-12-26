@@ -9,7 +9,7 @@ use blackbox::storage::{Storage, version_body_with_kinds};
 use serde_json::json;
 
 #[test]
-fn neither_private_scope_accepts_an_old_cursor_for_the_same_user_and_prefix() {
+fn an_old_application_private_cursor_cannot_continue_on_the_replacement() {
     // The private-files project normally lists the entire scope. Exercise
     // a nonempty prefix on both pages, with an earlier key outside it.
     let project = checked_project("private-cursors");
@@ -43,35 +43,41 @@ fn neither_private_scope_accepts_an_old_cursor_for_the_same_user_and_prefix() {
         owner
             .send_version_verified("board", &version)
             .expect_status(201);
-        ["application", "user"].map(|scope| {
-            let last = format!("docs/z-{scope}-{generation}");
-            for key in ["before", "docs/a", &last] {
-                let put = request(&format!("/{scope}/put?key={key}"))
-                    .method("POST")
-                    .header("content-type", "application/octet-stream")
-                    .body(generation.as_bytes())
-                    .send();
-                assert_eq!(put.expect_status(200).json()["key"], key);
-            }
-            let path = format!("/{scope}/list?limit=1");
-            let first = list(&path);
-            assert_eq!(first["keys"], json!(["docs/a"]));
-            let cursor = form_encode(first["cursor"].as_str().unwrap());
-            let next = format!("{path}&cursor={cursor}");
-            assert_eq!(
-                list(&next),
-                json!({"keys":[last],"folders":[],"cursor":null})
-            );
-            next
-        })
+        let last = format!("docs/z-application-{generation}");
+        for key in ["before", "docs/a", &last] {
+            let put = request(&format!("/application/put?key={key}"))
+                .method("POST")
+                .header("content-type", "application/octet-stream")
+                .body(generation.as_bytes())
+                .send();
+            assert_eq!(put.expect_status(200).json()["key"], key);
+        }
+        let path = "/application/list?limit=1".to_owned();
+        let first = list(&path);
+        assert_eq!(first["keys"], json!(["docs/a"]));
+        let cursor = form_encode(first["cursor"].as_str().unwrap());
+        let next = format!("{path}&cursor={cursor}");
+        assert_eq!(
+            list(&next),
+            json!({"keys":[last],"folders":[],"cursor":null})
+        );
+        next
     };
 
     let old = deploy_and_page("original");
     expire_board(vm, &platform_sql(vm));
-    deploy_and_page("replacement");
-    let replay = old.map(|path| list(&path));
-    assert!(
-        replay.iter().all(|page| page["code"] == "malformed"),
-        "old Application and User cursor answers: {replay:?}"
+    let replacement = deploy_and_page("replacement");
+    assert_ne!(old, replacement);
+    assert_eq!(
+        list(&old)["code"],
+        "malformed",
+        "an old Application's private cursor answered a page on the replacement"
+    );
+    // The replacement's own cursor still works.
+    let first = list("/application/list?limit=1");
+    let cursor = form_encode(first["cursor"].as_str().unwrap());
+    assert_eq!(
+        list(&format!("/application/list?limit=1&cursor={cursor}")),
+        json!({"keys":["docs/z-application-replacement"],"folders":[],"cursor":null})
     );
 }

@@ -102,8 +102,28 @@ fn neither_a_lease_nor_a_retry_can_dispatch_on_a_replacement() {
         literal(&held)
     ));
     assert_eq!(sql.value("SELECT count(*) FROM deadlines").unwrap(), "1");
+    let old_id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
     expire_board(&vm, &sql);
     let new_db = install(&vm);
+    let retired = format!(":{old_id}:board");
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM applications WHERE id={old_id} OR name='{retired}'"
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Application row or a quarantined copy remains"
+    );
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM jobs WHERE application_id={old_id} OR application='{retired}'"
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Application's Jobs remain"
+    );
     assert!(
         sql.value("SELECT 1 FROM deadlines WHERE now() < retry_due AND now() < lease_due")
             .is_some()

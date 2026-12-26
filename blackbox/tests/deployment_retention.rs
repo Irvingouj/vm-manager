@@ -107,8 +107,8 @@ fn delayed_inventory_lookup(inventory: Inventory) -> blackbox::Response {
     let file = File::new("old.txt", "the digest in the pending Version");
     let control = File::new("control.txt", "held by both replacements");
     put_file(&api, "board", &file.bytes).expect_status(201);
-    // Retention may keep retired rows under a different name. Observe only
-    // board, without refreshing sent_at or sending a digest to the proxy.
+    // Observe only board, without refreshing sent_at or sending a digest
+    // to the proxy.
     let snapshot = || {
         sql.batch(
             "SELECT sha256, sent_at::text, xmin::text FROM static_files

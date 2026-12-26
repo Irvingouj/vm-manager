@@ -8,7 +8,7 @@ export default defineApp(manifest, {
     return handle(request, {
       id: ctx.user().id,
       application: () => ctx.app().ownStorage(),
-      user: () => ctx.user().ownStorage(),
+      userOwnStorage: () => "ownStorage" in ctx.user(),
     });
   },
 });

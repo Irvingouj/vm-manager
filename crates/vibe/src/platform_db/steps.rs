@@ -1002,6 +1002,36 @@ pub const STEPS: &[Step] = &[
         name: "hosted bare Git repository namespace, push history and Version source receipts",
         sql: include_str!("hosted_git.sql"),
     },
+    Step {
+        number: 31,
+        name: "the installation's Application retention period",
+        sql: "
+        -- One period for the installation (ADR 0049): at most one row, the
+        -- setter's user id and time. No row means the default, 30 days.
+        CREATE TABLE retention (
+            one boolean PRIMARY KEY DEFAULT true CHECK (one),
+            days bigint NOT NULL CHECK (days BETWEEN 1 AND 365),
+            set_by text NOT NULL,
+            set_at timestamptz NOT NULL DEFAULT now()
+        );
+    ",
+    },
+    Step {
+        number: 32,
+        name: "the installation's bound private Storage root",
+        sql: "
+        -- One row once this installation has bound a Storage root for
+        -- Application private Storage (ADR 0050). binding_id is the
+        -- durable identifier chosen once at that first binding; the
+        -- portable marker in the root's reserved private subtree records
+        -- both the installation's durable identity and this binding_id.
+        -- No path, device or inode is stored.
+        CREATE TABLE private_storage_root (
+            one boolean PRIMARY KEY DEFAULT true CHECK (one),
+            binding_id text NOT NULL CHECK (binding_id ~ '^[0-9a-f]{32}$')
+        );
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

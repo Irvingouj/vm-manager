@@ -69,7 +69,7 @@ fn assert_startup(vm: &Vm, applied: &[u64]) {
         .collect();
     assert_eq!(starts.len(), 1, "{starts:?}");
     assert_eq!(starts[0]["steps_applied"], json!(applied));
-    assert_eq!(starts[0]["structure_step"], 30);
+    assert_eq!(starts[0]["structure_step"], 32);
 }
 
 /// Versions from before the hosted Git upgrade keep every field and their
@@ -147,7 +147,7 @@ fn upgrade_to_hosted_git(from: u64) {
         blackbox::admin::revert_hosted_git_step(&db);
     }
     s.vm = Vm::start(&options);
-    assert_startup(&s.vm, &((from + 1)..=30).collect::<Vec<_>>());
+    assert_startup(&s.vm, &((from + 1)..=32).collect::<Vec<_>>());
     for restart in [false, true] {
         if restart {
             s.vm = s.vm.restart();
@@ -191,7 +191,7 @@ fn upgrade_to_hosted_git(from: u64) {
 #[test]
 fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
     let mut s = Scenario::ready();
-    assert_startup(&s.vm, &(1..=30).collect::<Vec<_>>());
+    assert_startup(&s.vm, &(1..=32).collect::<Vec<_>>());
     let built = observe(&s, RESOURCE);
     publish(&s, "shop", &built, 1);
     // board's Version was sent without structures. Keep both Versions, their
@@ -223,7 +223,7 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
         .batch("ALTER TABLE incidents ADD COLUMN area text");
     let before = s.db.statements();
     s.vm = Vm::start(&options);
-    assert_startup(&s.vm, &[28, 29, 30]);
+    assert_startup(&s.vm, &[28, 29, 30, 31, 32]);
     assert_eq!(
         db.value(
             "SELECT (SELECT count(*) FROM latest_pulls) + (SELECT count(*) FROM pulled_structures)"

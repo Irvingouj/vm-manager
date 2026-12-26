@@ -143,6 +143,7 @@ pub(crate) mod resource_access;
 pub(crate) mod resource_changes;
 pub mod resource_name;
 pub mod resources;
+pub mod retention;
 pub mod route_table;
 pub mod runner;
 pub mod scheduler;

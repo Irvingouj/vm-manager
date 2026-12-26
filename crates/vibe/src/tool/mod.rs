@@ -63,6 +63,7 @@ mod new;
 mod outbound;
 mod project_tools;
 mod pull;
+mod retention;
 mod sdk;
 mod secrets;
 mod sharing;
@@ -92,6 +93,9 @@ pub use logs::LogsArgs;
 pub use new::NewArgs;
 pub use outbound::{OutboundAdminArgs, OutboundAdminCommand, OutboundArgs, OutboundChangeArgs};
 pub use pull::PullArgs;
+pub use retention::{
+    RetentionAdminArgs, RetentionAdminCommand, RetentionArgs, RetentionResetArgs, RetentionSetArgs,
+};
 pub use sdk::{SdkArgs, SdkCommand};
 pub use secrets::SecretsArgs;
 pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, SharedWith, ShowArgs};
@@ -269,6 +273,9 @@ pub enum ToolCommand {
     /// response and statements), each with its unit and default, and who
     /// set it.
     Limits(LimitsArgs),
+    /// The retention period for future deletions: 30 days by default, and
+    /// who set the period now.
+    Retention(RetentionArgs),
     /// The Applications you contribute to and those shared with you: name,
     /// description, address, and which is which.
     Applications(Output),
@@ -326,12 +333,16 @@ pub enum ToolCommand {
     /// Serving stops immediately and the Application disappears from lists.
     ///
     /// Only a Platform administrator can restore it with vibe admin restore
-    /// <application> before the 30-day retention period ends; restoration is
-    /// unavailable through MCP. After 30 days, cleanup permanently removes
-    /// the own database, Versions, static files and staged pieces, and the
-    /// local hosted Git repository and its push records, before releasing the
-    /// name. Employees' own Git remotes are outside the platform and
-    /// untouched. Backups may still contain copies made before removal.
+    /// <application> within the 30-day retention period; the period is 30
+    /// days by default, and a Platform administrator can set another period
+    /// for future deletions. Restoration is unavailable through MCP. When the
+    /// retention period ends, cleanup permanently removes the own database,
+    /// Application private Storage, Secrets, Jobs and their history,
+    /// Application Logs, Change history, Versions, static files and staged
+    /// pieces, permissions, and the local hosted Git repository and its push
+    /// records. Employees' own Git remotes are outside the platform and
+    /// untouched. Backups may still contain
+    /// copies made before removal.
     Delete(admin::DeleteArgs),
     /// Serve an earlier Version again, at once: the one before the serving
     /// Version, or --to <number>. Migrations are not undone.
@@ -660,6 +671,7 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::Secrets(args) => args.output.run(secrets::list(&args)),
         ToolCommand::Jobs(args) => Output { json: args.json }.run(args.run()),
         ToolCommand::Limits(args) => args.output.run(limits::list(&args)),
+        ToolCommand::Retention(args) => args.output.run(retention::list(&args)),
         ToolCommand::Applications(output) => output.run(applications()),
         ToolCommand::Show(args) => args.output.run(sharing::show(&args)),
         ToolCommand::Share(args) => args.share(),

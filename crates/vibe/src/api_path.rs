@@ -81,6 +81,7 @@ words! {
         DirectoryGroups => "/v1/directory-groups",
         Limits => "/v1/limits",
         Limit => "/v1/limits/{name}",
+        Retention => "/v1/retention",
     }
 }
 
@@ -206,6 +207,8 @@ pub(crate) enum ApiPath<'a> {
     Limits,
     /// One limit, by name, set or put back.
     Limit(&'a str),
+    /// The installation's retention period for future deletions.
+    Retention,
 }
 
 impl ApiPath<'_> {
@@ -267,6 +270,7 @@ impl ApiPath<'_> {
             Self::DirectoryGroups => ApiPattern::DirectoryGroups,
             Self::Limits => ApiPattern::Limits,
             Self::Limit(_) => ApiPattern::Limit,
+            Self::Retention => ApiPattern::Retention,
         }
     }
 
@@ -393,7 +397,8 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Administrators
             | Self::Groups
             | Self::DirectoryGroups
-            | Self::Limits => (None, None, None),
+            | Self::Limits
+            | Self::Retention => (None, None, None),
         };
         let mut parts = [first, second, third].into_iter().flatten();
         let mut rest = self.pattern().word();
@@ -594,6 +599,7 @@ mod tests {
             ApiPath::DirectoryGroups,
             ApiPath::Limits,
             ApiPath::Limit(name),
+            ApiPath::Retention,
         ]
     }
 
@@ -743,7 +749,8 @@ mod tests {
                     | ApiPath::Administrators
                     | ApiPath::Groups
                     | ApiPath::DirectoryGroups
-                    | ApiPath::Limits => String::new(),
+                    | ApiPath::Limits
+                    | ApiPath::Retention => String::new(),
                     _ => format!("name={}", encoded(name)),
                 };
                 assert_eq!(captures, expected, "{sent}");
