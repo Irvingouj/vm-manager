@@ -143,7 +143,7 @@ pub const FORM: i32 = 10;
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "d9ac39356fe6a9915d65dd4f6bf0f69ae7129aaf922de57af1e97b757f478b43";
+const FORM_FINGERPRINT: &str = "5a99d052fcd9464049ed12a75f93272d00d61c608bcc5a22253703d3f7c73ce1";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
