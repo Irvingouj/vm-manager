@@ -7,12 +7,13 @@
 //!
 //! Covers the ordinary request of an existing Version (`500` with
 //! `x-vm-limit: cpu`, its `request` record, the Application log's `cpu`
-//! limit row and `uncaught` record, and no top-level, handler, print or
-//! host call from the fixture), a new Version load (`422`
+//! limit row and existing CPU-limit `uncaught` record, and no top-level,
+//! handler, print or host call from the fixture), a new Version load (`422`
 //! `load-not-finished` with `limit: cpu`, `printed: []`, the
-//! `version-not-loaded` and `uncaught` records, and no Version number used
-//! or state changed), the normal control on an ordinary child, and recovery
-//! on an ordinary child against the same platform.
+//! `version-not-loaded` record (a limit-ended load adds no `uncaught`
+//! record), and no Version number used or state changed), the normal
+//! control on an ordinary child, and recovery on an ordinary child against
+//! the same platform.
 
 #![cfg(target_os = "linux")]
 
@@ -31,6 +32,7 @@ const APP: &str = "guarded";
 const FIXTURE: &str = "cpu-guard-markers.js";
 const LOAD_MARKER: &str = "cpu-guard: loaded";
 const HANDLER_MARKER: &str = "cpu-guard: handled";
+const CPU_LIMIT_ERROR: &str = "the request used more CPU time than it may";
 
 /// An ordinary disposable child: no `prlimit`, with the stand-in Sign-in.
 fn ordinary_child(platform: Option<&Platform>) -> Vm {
@@ -162,9 +164,9 @@ fn an_existing_version_request_under_a_cpu_guard_failing_child_is_refused_before
         records.all
     );
     let uncaught_error = uncaught[0]["error"].as_str().unwrap_or_default();
-    assert!(
-        !uncaught_error.is_empty(),
-        "expected the CPU `uncaught` record to carry its error, got {}",
+    assert_eq!(
+        uncaught_error, CPU_LIMIT_ERROR,
+        "expected the existing CPU-limit `uncaught` record, got {}",
         uncaught[0]
     );
 
@@ -211,17 +213,7 @@ fn a_new_version_load_under_a_cpu_guard_failing_child_is_refused_before_any_code
     assert_eq!(not_loaded["reason"], "load-not-finished", "{not_loaded}");
     assert_eq!(not_loaded["limit"], "cpu", "{not_loaded}");
     assert_eq!(not_loaded["user"], "alice", "{not_loaded}");
-    let uncaught = vm.wait_for_record("an `uncaught` record of the load", |record| {
-        event(record) == "uncaught"
-            && application_of(record) == Some(APP)
-            && request_of(record).is_none()
-    });
-    assert!(
-        uncaught["error"]
-            .as_str()
-            .is_some_and(|error| !error.is_empty()),
-        "expected the load's `uncaught` record to carry its error, got {uncaught}"
-    );
+    // A load ended at a limit adds no `uncaught` record.
     assert_no_fixture_print(&vm);
 
     let after = state_of(&api, APP);

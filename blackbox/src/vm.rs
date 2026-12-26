@@ -650,19 +650,6 @@ impl Vm {
     ) -> Result<Self, String> {
         let args = options.args();
         let binary = vm_binary();
-        let shown_binary = match options.cpu_guard_setup {
-            CpuGuardSetup::Ordinary => binary.display().to_string(),
-            #[cfg(target_os = "linux")]
-            CpuGuardSetup::ZeroPendingSignals => {
-                format!("prlimit --sigpending=0:0 -- {}", binary.display())
-            }
-        };
-        let command_line = format!(
-            "VIBE_DATABASE_URL=<{} on the test Postgres> {} {}",
-            platform.name(),
-            shown_binary,
-            args.join(" ")
-        );
         let mut command = match options.cpu_guard_setup {
             CpuGuardSetup::Ordinary => Command::new(binary),
             #[cfg(target_os = "linux")]
@@ -672,6 +659,17 @@ impl Vm {
                 command
             }
         };
+        let shown_binary = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command_line = format!(
+            "VIBE_DATABASE_URL=<{} on the test Postgres> {} {}",
+            platform.name(),
+            shown_binary,
+            args.join(" ")
+        );
         if options.clear_environment {
             command.env_clear();
         }
