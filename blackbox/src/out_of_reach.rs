@@ -729,64 +729,34 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "(a panic without a message)".to_owned())
 }
 
-/// How many hostile Versions [`run_cases`] and [`run_lenient_cases`] run at
-/// once, each case with an Application of its own: one. Every case's source
-/// and Version requests go through hosted Git work, which shares one fixed
-/// two-worker set (across repository acquire and verification perform) and
-/// answers `503` while it is full. Running cases side by side beyond that
-/// deliberate bound fails on the rig's own concurrency rather than on what
-/// CONTRACT.md says, so the cases run one at a time.
-pub const CASES_AT_ONCE: usize = 1;
-
-/// Runs `one` for every case, [`CASES_AT_ONCE`] at a time on as many
-/// threads, each taking the next case not yet taken; returns what each
-/// that failed said, in the cases' order. The threads are scoped: all have
-/// ended when this returns.
-pub fn side_by_side(
+/// Runs `one` for every case, one at a time in the cases' order; returns
+/// what each that failed said, in that same order.
+fn one_at_a_time(
     cases: &[Case],
-    one: impl Fn(usize, &Case) -> Option<String> + Sync,
+    mut one: impl FnMut(usize, &Case) -> Option<String>,
 ) -> Vec<String> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failed = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..CASES_AT_ONCE.min(cases.len()) {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(case) = cases.get(i) else { break };
-                    if let Some(why) = one(i, case) {
-                        failed
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push((i, why));
-                    }
-                }
-            });
+    let mut failed = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        if let Some(why) = one(i, case) {
+            failed.push(why);
         }
-    });
-    let mut failed = failed
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    failed.sort_by_key(|(i, _)| *i);
-    failed.into_iter().map(|(_, why)| why).collect()
+    }
+    failed
 }
 
 /// The seed evidence of every case, in the cases' order, from the slots
-/// each side-by-side thread filled.
+/// filled by the serial run.
 fn collected_evidence(
-    evidence: std::sync::Mutex<Vec<Option<RequestEvidence>>>,
+    evidence: Vec<Option<RequestEvidence>>,
     total: usize,
 ) -> Vec<RequestEvidence> {
-    let slots = evidence
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_eq!(
-        slots.len(),
+        evidence.len(),
         total,
         "expected one seed evidence slot for each of the {total} cases, got {}",
-        slots.len()
+        evidence.len()
     );
-    slots
+    evidence
         .into_iter()
         .enumerate()
         .map(|(i, slot)| {
@@ -795,8 +765,8 @@ fn collected_evidence(
         .collect()
 }
 
-/// Runs every case on `own` (see [`start`]), [`CASES_AT_ONCE`] side by
-/// side, each on a fresh Application `<prefix>-<i>` installed by
+/// Runs every case on `own` (see [`start`]), one at a time in the cases'
+/// order, each on a fresh Application `<prefix>-<i>` installed by
 /// [`install_seeded_logged`]: sends [`base`] and the
 /// case's migrations, and checks the answer, that the database is
 /// [`untouched`], that Version 1 still serves, and that the owner role
@@ -808,15 +778,12 @@ fn collected_evidence(
 )]
 pub fn run_cases(own: &Own, prefix: &str, cases: Vec<Case>) -> Vec<RequestEvidence> {
     let total = cases.len();
-    let evidence: std::sync::Mutex<Vec<Option<RequestEvidence>>> =
-        std::sync::Mutex::new((0..total).map(|_| None).collect());
-    let failures = side_by_side(&cases, |i, case| {
+    let mut evidence: Vec<Option<RequestEvidence>> = (0..total).map(|_| None).collect();
+    let failures = one_at_a_time(&cases, |i, case| {
         let application = format!("{prefix}-{i}");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let (db, seed_evidence) = install_seeded_logged(own, &application);
-            evidence
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)[i] = Some(seed_evidence);
+            evidence[i] = Some(seed_evidence);
             let before = untouched(&db);
             let pending = (case.pending)(&db);
             let migration = case
@@ -981,7 +948,7 @@ pub fn record_of_migrations(db: &OwnDatabase) -> Vec<String> {
     db.column("SELECT t::text FROM vm.migrations t ORDER BY 1")
 }
 
-/// Runs every case on `own`, [`CASES_AT_ONCE`] side by side, each on a
+/// Runs every case on `own`, one at a time in the cases' order, each on a
 /// fresh Application, for attempts
 /// whose outcome CONTRACT.md leaves to Postgres: the Version is `201` or
 /// `422`, and either way the platform's part is as before. When `422`,
@@ -1001,15 +968,12 @@ pub fn run_lenient_cases(
     keys_after: bool,
 ) -> Vec<RequestEvidence> {
     let total = cases.len();
-    let evidence: std::sync::Mutex<Vec<Option<RequestEvidence>>> =
-        std::sync::Mutex::new((0..total).map(|_| None).collect());
-    let failures = side_by_side(&cases, |i, case| {
+    let mut evidence: Vec<Option<RequestEvidence>> = (0..total).map(|_| None).collect();
+    let failures = one_at_a_time(&cases, |i, case| {
         let application = format!("{prefix}-{i}");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let (db, seed_evidence) = install_seeded_logged(own, &application);
-            evidence
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)[i] = Some(seed_evidence);
+            evidence[i] = Some(seed_evidence);
             let before = untouched(&db);
             let platform_before = platform_part_skipping(&db, Some("migrations"));
             let record_before = record_of_migrations(&db);
