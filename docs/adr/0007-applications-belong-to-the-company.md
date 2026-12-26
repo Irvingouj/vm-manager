@@ -6,7 +6,7 @@ status: accepted
 
 An Application has no owner. It belongs to the company, and the only thing controlled is who may contribute to it, meaning change and deploy it: at first the Builder who created it, then whichever people or Groups are added. Who may open an Application is a separate list.
 
-For contribution to be real, the source has to be somewhere every Contributor's agent can reach. By default it lives in a Git repository hosted by the platform itself: a lightweight Git server ships inside the platform, so nothing else has to be installed and no employee needs an account elsewhere. An Application can instead be configured to deploy from an external Git source, GitHub or any other. We chose Git because agents already use it fluently, so the employee never has to, and because it gives version history for free.
+For contribution to be real, the source has to be somewhere every Contributor's agent can reach. It lives in a Git repository hosted by the platform itself: a lightweight Git server ships inside the platform, so nothing else has to be installed and no employee needs an account elsewhere. Built-in Git is the only hosting destination the platform manages (product decision on #201). Employees may independently use external Git and deploy from their local checkout, but Vibe Manager does not configure, authenticate to, push to or synchronize with external repositories. We chose Git because agents already use it fluently, so the employee never has to, and because it gives version history for free.
 
 ## Considered Options
 
@@ -17,6 +17,8 @@ For contribution to be real, the source has to be somewhere every Contributor's 
 ## Consequences
 
 - The platform keeps Applications as well as running them.
+- The platform keeps an Application's source only in its built-in Git
+  repositories; independent Git remotes remain outside it.
 - Who pushed a change is recorded by the platform from the signed-in identity, not taken from what the commit claims.
 - Deploying from a Git source raises where the build happens, which is unresolved.
 
@@ -159,7 +161,7 @@ Before a hosted Git operation lets repository recovery initialize,
 reconcile or delete `pending` work, and before any write to the Git store,
 check under the Application row lock and repository exclusive file lock
 that every publishable ref on disk belongs to a committed hosted push
-(`hosted_git_pushes` with `external_repository IS NULL`). All hosted
+(`hosted_git_pushes`). All hosted
 operations (discovery, upload, receive, publication and checkout) take the
 same snapshot path, so a mismatch refuses each of them with the existing
 `Problem::Busy` and `503 unavailable`, leaving the whole Git data home
@@ -208,10 +210,10 @@ constant and I/O is linear in the authoritative push rows rather than
 unbounded in forged disk entries. `hosted_git` exposes a private batch
 iterator holding that scan state; the registry receives only each bounded
 batch of at most 128 validated commits and runs one
-`SELECT DISTINCT git_commit ... WHERE application_id = $1 AND external_repository IS NULL AND git_commit = ANY($2)`
+`SELECT DISTINCT git_commit ... WHERE application_id = $1 AND git_commit = ANY($2)`
 query per batch in the existing transaction. That predicate uses the prefix
 of the existing unique `(application_id, git_commit, pushed_by, receipt)`
-index, filtering `external_repository` on the index entries. Thus R loose
+index. Thus R loose
 disk refs take at most `ceil(R/128)` registration queries (none when no push
 or no ref is on disk), besides the existing history pages of at most 128
 push rows each (`ceil(P/128)` pages for P > 0, or one query finding none). In
@@ -225,76 +227,16 @@ objects, packs or media, and does not claim to detect every
 Postgres/Git-volume mismatch; restoring both from the same point remains
 required.
 
-## External Git publication (2026-12-24, details chosen by the agent)
+## Built-in Git only (product decision #201)
 
-The installer can select one existing Application by immutable id and name.
-Supply `VIBE_GIT_BINDINGS` as the absolute path of an installer-owned JSON
-file mounted read-only for the server. For example:
-
-```json
-{"revision":1,"bindings":[{"application":"board","application_id":42,
-  "repository":"https://git.example.org/team/board.git",
-  "credential_file":"/run/secrets/board-git"}]}
-```
-
-Look up the id in the installation database with
-`SELECT id FROM applications WHERE name = 'board' AND expires_at IS NULL`.
-Use a distinct repository per Application. Give the installation a separate,
-repository-scoped Bearer token that can advertise and create refs. Put it
-alone on one line in the absolute `credential_file`. Keep both regular files
-private (0400 or 0600), outside projects, with no symlink at either leaf.
-Use the same files on every server. Stop writers and restart all servers to
-change settings or rotate the token. The platform reads at most 1 MiB of
-JSON, 256 bindings and 8 KiB per token, with one extra byte to detect overflow.
-
-Use a canonical HTTPS URL (up to 2048 bytes, lowercase host and a path of
-nonempty segments containing ASCII letters, digits, `-._~`). No userinfo,
-query, fragment, redirects, proxy settings or Git credential helpers. Trust
-comes from the installation's HTTPS roots, including `VIBE_CA_FILE`. Only
-isolated stand-in tests can use loopback, and those tests are restricted to
-loopback. Use a server supporting Smart HTTP v0, SHA-1 and `report-status`.
-Protect `refs/heads/vibe/*` against changes and deletion on the external
-host. Its administrators control readership, retention and backups.
-
-Each file describes the whole installation. Use a positive signed 64-bit
-revision. Startup serializes snapshots with a transaction advisory lock and
-takes the Application locks used by publication. In that transaction it
-rejects older revisions and conflicting copies of the same revision, then
-commits the snapshot and binding generations together. Scope zero of
-`hosted_git_store` keeps the revision even after the last removal. Creating
-that row leaves the hosted volume unbound until its first use.
-
-The Vault seals the ordered list of SHA-256 comparisons with a dedicated
-HKDF purpose, authenticating the namespace and revision. Each comparison
-covers the immutable Application id, name, canonical URL, credential path
-and Bearer value without its optional final newline. Entries sort by id.
-Only ciphertext goes to Postgres. Startup with a file requires the Vault
-and must open any prior snapshot, even for an empty replacement. Comparing
-the opened values preserves unchanged generations across resealing and
-revision increases. Formatting and binding order have no effect.
-
-Remove entries with a higher revision. An absent environment variable
-leaves durable state alone. On that instance previously bound Applications
-allow history reads but refuse publication and new Versions. Reinstatement,
-URL changes, path changes and token rotations each require a fresh random
-generation. A stale instance cannot publish with a superseded generation.
-The confirmation covers this generation,
-the URL, Application id, User and commit. It identifies the approved upload;
-Contributor authorization is checked separately. An external publication
-requires a fresh offline verification and repack in a temporary repository.
-The installation sends only this pack, using a dedicated HTTPS connection
-per call. Each call has a three-second deadline and a 1 MiB response limit.
-A create-only update of `refs/heads/vibe/<commit>` is followed by a fresh
-advertisement even after a lost reply. A retry can reuse a matching ref.
-A conflicting ref, refusal or uncertain readback stops deployment.
-
-The push records its repository and generation alongside its receipt. Check
-that generation before migrations and under the Version write lock. Historical
-Versions still identify their original destination. A successful remote write
-can survive a lost reply, a local rollback, a permission change or a later
-migration failure. Retention only removes local data. Original hosted history
-remains available to Contributors until expiry; native hosted writes stop
-once a binding exists. A replacement Application starts with hosted Git.
+The platform hosts every Application's source itself. There is no external
+Git destination managed by Vibe Manager: no installer bindings file, per
+Application external target, external credential, publication route,
+destination field, ref-update header or outbound Git client. The schema of
+the then-unreleased step 30 has no external binding table or external
+destination columns. Employees may use their own Git remotes independently;
+the tool deploys the local commit to built-in Git and never reads, pushes
+to, synchronizes with, backs up or cleans up an employee's remote.
 
 ## Source v2: bind Git to the Application for its lifetime (chosen by the agent)
 
@@ -312,8 +254,8 @@ The tool checks the installation's source capability and carries the first
 id through every later source and Version write. A separate create-only
 approval can take an id only from its own successful creation. A conflict
 ends the operation. Approval describes the installation, User, Application,
-commit and destination, including any external binding generation.
-Authorization remains a fresh decision under the Application lock.
+commit and built-in Git destination. Authorization remains a fresh decision
+under the Application lock.
 
 The tool supplies a request id for retry. The server issues the receipt
 and records it with the publication. Recover that result on a matching
@@ -333,44 +275,31 @@ The signed-in Resource list carries one `Vibe-Source: 2` and one
 identifier distinguishes independent databases even under the same domain.
 It survives a restart or change of listening port. The tool requires both
 headers before preparing uploads. `vibe source-target` reads the Manifest
-or uses `--application` for a plain Git checkout. It never packs, builds,
-refreshes Resources or contacts the external host.
+or uses `--application` for a plain Git checkout. It never packs or builds.
 
 Both CLI and MCP require `--allow-source-upload` and `--confirm-source` for
 each operation. The confirmation covers the installation identifier and
-domain, User, Application name, commit and destination. Existing targets
-include the immutable id; external targets also include the repository and
-binding generation. Creation has its own `create-` prefix and requires a
-201 reply followed by a matching hosted preflight. A conflict stops the
-command. The canonical Git remote comes from `git_url` in `vibe pushes
-<name> --json`. Old paths and stale ids return 404 on all three endpoints.
+domain, User, Application name, commit and built-in destination. Existing
+targets include the immutable id. Creation has its own `create-` prefix and
+requires a 201 reply followed by a matching hosted preflight. A conflict
+stops the command. The canonical Git remote comes from `git_url` in `vibe
+pushes <name> --json`. Old paths and stale ids return 404 on all three
+endpoints.
 
 Each CLI publication generates a fresh random 128-bit `request_id` in
 lowercase hex. The CLI sends once and keeps no retry state across calls.
 Only a replay of the same HTTP publication uses the same id. Under the
 Application lock and a transaction advisory lock on the request id, compare
 the full id, Application, User and a SHA-256 digest covering expected tip,
-commit, external confirmation if present and pack digest. A match in the
-push history returns the original server-generated 128-bit receipt after
-checking current access and binding. A conflict fails. The unique request
-id and digest are nullable for native pushes. They expire with the push.
-If no transaction committed, reconcile any uncertain external ref before
-creating one. Never overwrite a conflicting ref.
+commit and pack digest. A match in the push history returns the original
+server-generated 128-bit receipt after checking current access. A conflict
+fails. The unique request id and digest are nullable for native pushes. They
+expire with the push.
 
-The publication handler reports `Vibe-External-Ref-Update` on refusals
-(chosen by the agent). It starts at `not-sent` and changes to `may-remain`
-when the installation hands the receive-pack POST to its HTTP client.
-Discovery and readback never change that observation. It survives a failed
-readback, a final Contributor refusal and a transaction rollback. The tool
-keeps the original refusal and warns about an uncertain external write
-even if a proxy drops this header. HTTP status alone cannot distinguish
-the two Contributor checks.
-
-After a lost reply, check `vibe pushes <name>`, hosted `refs/heads/main`
-or external `refs/heads/vibe/<commit>`, and `vibe versions <name>` before
-asking for approval again. A fresh invocation can record another push for
-the same tip and a deploy can create another Version. A matching external
-ref needs no second update. Only a hosted Version omitting both
+After a lost reply, check `vibe pushes <name>`, built-in
+`refs/heads/main`, and `vibe versions <name>` before asking for approval
+again. A fresh invocation can record another push for the same tip and a
+deploy can create another Version. Only a hosted Version omitting both
 `application_id` and `hosted_receipt` can be unverified. Null, partial or
 mismatched claims are refused. This preserves legacy SHA-only submissions.
 

@@ -6070,6 +6070,14 @@ Choices made by the agent for this ticket:
 
 ## Git hosting: an Application's source lives on the platform
 
+Built-in Git is the only source destination the platform manages (product
+decision on #201). The installation has no external Git binding, destination,
+credential or configuration: `VIBE_GIT_BINDINGS` and equivalent settings are
+not read, no external publication route or outbound destination exists, and
+`vibe pushes` has no destination member. Employees may keep their own Git
+remotes independently; the tool and platform never configure, authenticate
+to, push to, synchronize with or back up those remotes.
+
 ### Hosted source, chosen by the agent
 
 #### Source v2 (chosen by the agent, ADR 0007)
@@ -6087,7 +6095,7 @@ Choices made by the agent for this ticket:
   the absolute HTTPS URL on the installation's API host.
 - `vibe source-target [--project <directory>] [--application <name>]
   [--json]` previews the target without building, refreshing Resources,
-  creating an Application, publishing or contacting an external Git host.
+  creating an Application or publishing source.
   With `--application` accept a plain Git repository at its working-tree
   root (see "A dedicated repository rooted at the project" below).
   Otherwise use the project's Application. JSON includes `application`,
@@ -6124,9 +6132,9 @@ Choices made by the agent for this ticket:
   `--confirm-source <confirmation>` in the CLI and MCP. Return exit 3
   `source-upload-confirmation-required` and `error.confirmation` for
   missing or stale approval. Explain who can read the history, the
-  installation, User, Application, commit and exact destination. Bind
-  these facts into the confirmation, including the id for an existing
-  Application and the generation for external Git. For an absent Application
+  installation, User, Application, commit and the built-in Git destination.
+  Bind these facts into the confirmation, including the id for an existing
+  Application. For an absent Application
   `deploy` offers a distinct `create-` confirmation explicitly for creation
   only. Only a valid matching successful create response (the requested
   name, `contributor: true` and a positive `application_id`) supplies the
@@ -6143,46 +6151,34 @@ Choices made by the agent for this ticket:
   independent.
 - POST `source` requires `application_id`, `expected` (null for empty),
   `git_commit`, `pack` and a tool-generated `request_id` (32 lowercase hex
-  digits) for retry. Only external publication carries the additional
-  external `confirmation`. Reject caller-supplied `receipt`. On success
+  digits) for retry. A `confirmation` member or any other unknown member is
+  refused as `400 malformed`. Reject caller-supplied `receipt`. On success
   return `application`, `application_id`, `git_commit` and the server's
   fresh opaque `receipt`. A retry of the same publication by the same
   Contributor returns the original receipt without another audit row or
-  ref update, even after restart or a lost response. Recheck standing,
-  identity and current binding before returning a prior result. Reject
-  conflicting reuse. A retry of an uncertain external write must still
-  reconcile the remote. The identity check precedes repository creation
-  and is repeated under the lock for publication.
+  ref update, even after restart or a lost response. Recheck standing and
+  identity before returning a prior result. Reject conflicting reuse. The
+  identity check precedes repository creation and is repeated under the
+  lock for publication.
 - A CLI publication sends one request and does not persist its request
   id. If the installation's success response is lost, check the ref,
   `vibe pushes` and `vibe versions` before asking for approval again.
   Each new `vibe push` invocation, including a deliberate push of the
   same commit, uses a fresh request id and receives its own receipt
-  and audit entry on success. It creates no Version. A matching external
-  ref needs no second remote update. Only an identical API retry with
-  the original request id recovers the original receipt.
+  and audit entry on success. It creates no Version. Only an identical API
+  retry with the original request id recovers the original receipt.
 - If `push` or `deploy` loses the publication or Version response, include
   `vibe pushes <name>` and `vibe versions <name>` in the diagnostic and
-  explain that another invocation may add a push audit entry. For hosted
-  Git never claim an external push or set `external_push_may_remain`.
-  For external Git also identify the external ref to check. A local
+  explain that another invocation may add a push audit entry. A local
   failure before sending needs no publication warning. A `4xx` refusal
-  that establishes that no hosted write was made clears hosted recovery
-  guidance. A `5xx` answer to a hosted source publication or Version
+  that establishes that no source write was made clears publication
+  recovery guidance. A `5xx` answer to source publication or Version
   submission does not prove that the write was not recorded: keep the
-  hosted recovery guidance, and if only a Version was attempted after a
-  recorded source push, say the push was recorded and the Version may or
-  may not have gone live. A missing answer or an unparseable success
-  answer keeps the same guidance. For external Git, any non-success
-  source-publication answer explicitly marked
-  `vibe-external-ref-update: not-sent` proves that publication sent
-  nothing (including a `503`) and clears that publication's recovery
-  warning. A lost answer, a missing header or `may-remain` keeps the
-  warning. If an external source publication was already recorded and a
-  later Version returns a `503` or another loss, keep that external push
-  warning: it remains an external write to check. Only a not-sent answer
-  to the external source publication itself clears that publication's
-  uncertainty.
+  recovery guidance, and if only a Version was attempted after a recorded
+  source push, say the push was recorded and the Version may or may not
+  have gone live. A missing answer or an unparseable success answer keeps
+  the same guidance. There is no external write warning,
+  `external_push_may_remain` member or external ref to check.
 - A verified Version submission includes both `application_id` and
   `hosted_receipt`. Require the id, receipt, User, commit and destination
   to agree before load, before migrations and under the recording lock.
@@ -6246,13 +6242,13 @@ Choices made by the agent for this ticket:
 - Key hosted source by the Application's persistent identity. Deletion
   prevents access during retention; restoration returns the same repository.
   A new Application reusing the name cannot inherit it. Lifecycle cleanup
-  applies only to hosted source and never changes an external repository.
+  removes only the platform's hosted data inside its Git store; employees'
+  independent Git remotes are outside the platform and never contacted.
 - A legacy Version sent with a SHA alone has unverified source. Only
   platform verification of the exact pushed commit for that Application
   can attach a verified source location to a new deployment. A request's
   assertion is insufficient. This says nothing about how the bundle was
-  built. An external destination requires explicit per-Application binding
-  to an administrator-approved target and separate Git authentication.
+  built.
 
 #### Source v2 static files and Version lookup (chosen by the agent)
 
@@ -6442,8 +6438,8 @@ interrupted before its first committed push, remain retryable.
   history. Restore within retention reopens the same repository and audit.
   At expiry reclaim the hosted directory and push records by immutable
   Application id, retry after interruption, and never follow links outside
-  the installation or remove external Git data. A replacement Application
-  with the same name starts with an empty repository and audit.
+  the installation's Git store. A replacement Application with the same
+  name starts with an empty repository and audit.
 - Persist an installation-specific identity on the hosted storage root
   and in Postgres. A missing, substituted or unrecognized root (including
   after changing `XDG_DATA_HOME`) cannot be treated as completed cleanup.
@@ -6458,109 +6454,21 @@ interrupted before its first committed push, remain retryable.
   push records, Versions and static records are gone and the name is free.
   Back up and restore the root identity with the store.
 
-### External Git (development default for #201, details chosen by the agent)
+### No external Git destination (product decision #201)
 
-- At startup the installer may set `VIBE_GIT_BINDINGS` to the absolute
-  path of a private JSON file containing
-  `{"revision":1,"bindings":[{"application":"board","application_id":42,
-  "repository":"https://git.example.org/team/board.git",
-  "credential_file":"/run/secrets/board-git"}]}`. Use the immutable id
-  of an existing Application. The separate file holds a single external
-  Bearer token. Reject malformed, duplicate or ambiguous bindings, URL
-  userinfo, query, fragment, HTTP and invalid credentials without printing
-  secrets. Never follow redirects. Loopback HTTPS is reserved for explicit
-  isolated stand-in tests. The installer controls the complete target.
-- Persist the binding by immutable id. Reconfiguration requires a restart.
-  If a configured destination disappears, refuse publication for that id;
-  never fall back to hosted source. A stale entry for a retired id cannot
-  bind a new Application. Leave previously hosted history readable under
-  the usual gate. Reject hosted writes while externally bound.
-- For a bound Application, `vibe deploy` and `vibe push` first give exit 3
-  `source-upload-confirmation-required` with `error.confirmation` and
-  a message naming the repository, Application, selected commit, complete
-  reachable history including deleted files and other projects, and the
-  external host's control of readership. Ask the Builder. Only after that
-  approval retry with `--allow-source-upload --confirm-source <confirmation>`.
-  Require the exact destination, Application id and commit again at the
-  server. An old external confirmation must never approve a hosted upload.
-  Keep data-loss consent independent in CLI and MCP.
-- Send only the selected history over authenticated Smart HTTPS, creating
-  `refs/heads/vibe/<40 lowercase hex commit>` without overwriting another
-  ref. Re-read the advertised ref before accepting a push, including after
-  a lost reply. A retry can reuse that exact remote ref. A mismatch,
-  refusal or unverifiable outcome stops deployment without a new Version.
-  A platform 4xx can follow an external ref update, including when the
-  remote reply or readback fails or the final Contributor check refuses.
-  For both `push` and `deploy`, preserve the refusal and report
-  `external_push_may_remain: true` when an external write may have
-  occurred. Include the external ref, `vibe pushes <name>`, `vibe versions
-  <name>` and the possibility of another audit entry on a new invocation.
-  Do not infer that nothing was sent from HTTP status alone. Never issue
-  this warning for hosted Git or a known failure before sending.
-  Explain that the remote may have changed when a reply is lost and that
-  a successful external push cannot be rolled back by a later deployment
-  failure. Never pass the platform credential or expose the external token
-  in arguments, Git configuration, errors, logs, Version data or tool output.
-- Record the signed-in pusher. Verify the push receipt for the current
-  binding, User, Application and commit before deployment. The Version API's
-  `source` has `status: "external"`, `repository` and `ref` identifying
-  the verified commit. Preserve the historical destination on reconfiguration.
-  Deletion, restoration and expiry never contact or modify the remote.
-
-### External Git configuration revisions (chosen by the agent)
-
-- `revision` is an installer-supplied positive signed 64-bit integer for
-  the whole installation. A file is a complete snapshot. Reject a missing
-  or invalid revision, a revision below the highest accepted one, or the
-  same revision with different contents at startup. Leave the accepted
-  snapshot and its revision intact on failure. Serialize comparison and
-  publication in one database transaction, including simultaneous starts
-  and a delayed start holding an older snapshot.
-- Compare entries by immutable Application id, name, canonical repository,
-  credential file path and effective Bearer value. JSON formatting, entry
-  order and the optional final newline of a token have no effect. Restarting
-  with the same snapshot preserves confirmations and receipts. Advancing the
-  revision alone preserves them for every unchanged binding.
-- Changing the target or rotating its credential, even at the same URL and
-  path, requires a higher revision. Replace the affected binding's random
-  generation. Once committed, a stale instance cannot start a publication
-  for that binding, and an old confirmation or receipt cannot authorize a
-  new write. Recheck before migrations and under the Version write lock.
-  Keep historical Version sources readable with their original repository,
-  ref and receipt. Two current Contributors cannot exchange confirmations.
-- Remove entries only with a higher revision, including an explicit
-  `{"revision":2,"bindings":[]}` to remove all. Keep the revision even
-  after the last removal. Re-enabling requires a higher revision and a new
-  generation, including at the original URL with the original credential.
-  With `VIBE_GIT_BINDINGS` unset, leave durable state untouched. That
-  instance must refuse source publication and new Version writes for
-  previously bound Applications, while continuing to serve authorized
-  history reads. An unreadable configured file fails startup without
-  changing any binding. Never disable another instance's current binding
-  by starting with missing configuration. Never-bound Applications keep
-  their hosted behavior.
-- Use the Vault's internal interfaces and established library primitives.
-  Never persist plaintext Bearer values or a publicly testable credential
-  digest. Keep private comparison material out of responses, confirmations,
-  errors and logs. Restarts, unrelated Secret rotations and resealing the
-  same comparison material preserve binding identity. If the Vault cannot
-  open required material, fail closed without resetting the revision or
-  silently accepting replacement material.
-- For direct `vibe push`, once an external publication request may have
-  reached the installation, a lost response, interruption or timeout must
-  warn that the remote may have changed and advise checking the ref before
-  retrying with approval. Include `error.external_push_may_remain: true`
-  in JSON. Do not give that warning on a local preflight refusal. A retry
-  reuses a matching ref without a second remote update.
-- On an empty external repository the complete set of transferred Git
-  objects must equal the objects reachable from the approved commit,
-  including all merge parents, trees and deleted files. Check stored
-  objects independently of advertised refs, including unreachable objects.
-- Verify the Version's recorded external repository and ref with a fresh
-  Git client authorized by the external host. A Smart HTTPS fetch into
-  an empty repository must recover the exact commit, tree and history
-  without changing remote refs. This check uses the external host's
-  credentials and requires no platform credential.
+- The installation does not read `VIBE_GIT_BINDINGS` or any other external
+  Git configuration. It stores no external Git bindings or credentials,
+  contacts no external Git host, and has no external publication path.
+  Setting such an environment variable has no effect on startup, source
+  publication, Versions or cleanup.
+- `POST source` accepts no external `confirmation` and `GET pushes` includes
+  no `destination`. No response carries an external ref header and no error
+  carries `external_push_may_remain`. The database step for hosted Git has no
+  external binding table or external destination columns.
+- Employees' independent Git remotes are outside the platform. The tool
+  ignores project remotes and publishes only a self-contained history to the
+  Application's built-in repository; deletion, restoration, expiry and
+  backup instructions never cover or modify an employee's own remote.
 
 ### Installing hosted Git (chosen by the agent)
 
@@ -6584,8 +6492,7 @@ interrupted before its first committed push, remain retryable.
   permissions, refs including historical tips, packs, indexes, hard links
   and `pending`. Restore both stores together before starting the program.
   Exercise recovery of a committed pending pack and retrieval of earlier
-  tips after restoring a disposable backup. External repositories remain
-  under the external administrator's backup policy.
+  tips after restoring a disposable backup.
 
 ### Git compatibility and deployment limits (chosen by the agent)
 
@@ -6625,8 +6532,8 @@ address from service immediately (ADR 0016) leaves the name reserved.
   ends, that restoration is unavailable through MCP, and that after 30
   days cleanup permanently removes the own database, Versions, static files
   and staged pieces, and the local hosted Git repository and its push
-  records, including platform records of external Git pushes. External Git
-  repositories themselves are untouched. Backups may still contain copies
+  records, before releasing the name. Employees' own Git remotes are
+  outside the platform and untouched. Backups may still contain copies
   made before removal.
 - `POST /v1/applications/<name>/delete` takes `{"confirm":"<name>"}`.
   Check Contributor standing, including current Group membership, before
@@ -6703,7 +6610,7 @@ address from service immediately (ADR 0016) leaves the name reserved.
   an authenticated call can reach that host. Private Storage list cursors
   from either scope cannot continue a listing on the replacement, even
   for the same User and prefix.
-  Shared Resources and external repositories are outside the cleanup.
+  Shared Resources are outside the cleanup.
 - The MCP tool `vibe_delete` requires the same explicit confirmation on
   each call. Missing or different names are refused. A successful call
   cannot confirm a later one, and repeating it while deleted cannot

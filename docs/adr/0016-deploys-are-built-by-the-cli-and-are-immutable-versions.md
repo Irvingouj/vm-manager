@@ -39,8 +39,7 @@ database for that id and removes Versions in batches. The worker retries
 after failure or restart. It quarantines remaining name-based records
 under `:<id>:<name>`, outside the Application name grammar, before making
 the original name available. These records and private files can continue
-to consume space. Neither a shared Resource nor an external repository is
-a cleanup target.
+to consume space. Shared Resources are not a cleanup target.
 
 ### Final Change history shipment
 
