@@ -238,11 +238,6 @@ impl Registry {
                     &[&expired.id],
                 )
                 .await?;
-                tx.execute(
-                    "DELETE FROM external_git_bindings WHERE application_id=$1",
-                    &[&expired.id],
-                )
-                .await?;
                 let retired = quarantined(expired.id, &expired.name);
                 if expired.move_linked_rows(&tx, &retired).await? == Batch::Full {
                     return tx.commit().await.map_err(DbError::from);
@@ -284,30 +279,46 @@ impl Expired {
         cleanup: &mut Cleanup,
     ) -> Result<Batch, DbError> {
         // A bound directory may have no pushes (discovery or a failed
-        // publication). External-only and never-hosted ids need no mount.
-        if let Some(row) = tx.query_opt(
-            "SELECT drained FROM hosted_git_store WHERE scope=$1", &[&self.id],
-        ).await? {
-            let namespace = super::git_namespace(tx).await?
+        // publication). Never-hosted ids need no mount.
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT drained FROM hosted_git_store WHERE scope=$1",
+                &[&self.id],
+            )
+            .await?
+        {
+            let namespace = super::git_namespace(tx)
+                .await?
                 .ok_or_else(|| DbError::unexpected("missing hosted Git store"))?;
             let phase = if column::<bool>(&row, "drained")? {
                 Removal::Drained
             } else {
                 Removal::Draining
             };
-            match cleanup.remove(&namespace, self.id, phase).await
-                .map_err(|_| DbError::unexpected("could not retire hosted Git repository"))? {
+            match cleanup
+                .remove(&namespace, self.id, phase)
+                .await
+                .map_err(|_| DbError::unexpected("could not retire hosted Git repository"))?
+            {
                 Removal::Draining => return Ok(Batch::Full),
                 Removal::Drained => {
-                    tx.execute("UPDATE hosted_git_store SET drained=true WHERE scope=$1", &[&self.id]).await?;
+                    tx.execute(
+                        "UPDATE hosted_git_store SET drained=true WHERE scope=$1",
+                        &[&self.id],
+                    )
+                    .await?;
                     return Ok(Batch::Full);
                 }
                 Removal::Gone => (),
             }
-        } else if tx.query_opt(
-            "SELECT 1 FROM hosted_git_pushes WHERE application_id=$1 AND external_repository IS NULL LIMIT 1",
-            &[&self.id],
-        ).await?.is_some() {
+        } else if tx
+            .query_opt(
+                "SELECT 1 FROM hosted_git_pushes WHERE application_id=$1 LIMIT 1",
+                &[&self.id],
+            )
+            .await?
+            .is_some()
+        {
             return Err(DbError::unexpected("missing hosted Git ownership"));
         }
         let removed = tx

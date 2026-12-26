@@ -193,21 +193,6 @@ impl<'a> LoadedSite<'a> {
         if stand_in && stored.is_some() {
             return Err(StartError::StandInWithOidc);
         }
-        use crate::hosted_git::external::Network;
-        let network = if stand_in {
-            Network::StandIn
-        } else {
-            Network::Installation
-        };
-        tokio::time::timeout(
-            DATABASE_START_TIMEOUT,
-            loaded
-                .registry
-                .configure_git(network, loaded.vault.as_deref()),
-        )
-        .await
-        .map_err(|_| StartError::DatabaseLate)?
-        .map_err(|_| StartError::GitBindings)?;
         let credentials = Arc::new(ToolCredentials::new(
             Arc::clone(&loaded.database),
             site.tool_credential_lifetime,

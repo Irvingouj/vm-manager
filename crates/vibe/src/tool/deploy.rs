@@ -1811,7 +1811,7 @@ async fn send(
             // Cancellation during this check also leaves the current identity unknown.
             progress.creation.set(Creation::CreatedOffName);
             let target = source::expected(kept, &ready.name, Some(id)).await?;
-            if target.id != Some(id) || target.destination.is_some() {
+            if target.id != Some(id) {
                 return Err(source::unavailable());
             }
             progress.creation.set(Creation::Created);
@@ -1864,9 +1864,7 @@ async fn send(
         SEND_TIMEOUT,
         || {
             progress.version.set(VersionPhase::Attempted);
-            if ready.target.destination.is_none() {
-                *recovery = source::Recovery::HostedVersion;
-            }
+            *recovery = source::Recovery::HostedVersion;
         },
     )
     .await
@@ -1930,28 +1928,11 @@ async fn send(
         .and_then(|body| body.to_object::<SentVersion>().ok())
         .filter(|sent| {
             sent.git_commit == ready.git_commit
-                && match (&sent.source, &ready.target.destination) {
-                    (
-                        crate::api::wire::VersionSource::Hosted {
-                            application_id,
-                            receipt,
-                        },
-                        None,
-                    ) => *application_id == id && receipt == &published.receipt,
-                    (
-                        crate::api::wire::VersionSource::External {
-                            application_id,
-                            receipt,
-                            repository,
-                            r#ref,
-                        },
-                        Some(destination),
-                    ) => {
-                        *application_id == id
-                            && receipt == &published.receipt
-                            && repository == &destination.repository
-                            && *r#ref == crate::hosted_git::external::reference(&ready.git_commit)
-                    }
+                && match &sent.source {
+                    crate::api::wire::VersionSource::Hosted {
+                        application_id,
+                        receipt,
+                    } => *application_id == id && receipt == &published.receipt,
                     _ => false,
                 }
         })

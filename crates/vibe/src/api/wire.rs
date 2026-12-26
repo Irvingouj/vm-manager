@@ -458,12 +458,6 @@ pub(crate) enum VersionSource<'a> {
         application_id: i64,
         receipt: Cow<'a, str>,
     },
-    External {
-        application_id: i64,
-        receipt: Cow<'a, str>,
-        repository: Cow<'a, str>,
-        r#ref: String,
-    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -475,18 +469,12 @@ pub(crate) struct VersionWithSource<'a> {
 
 impl<'a> VersionWithSource<'a> {
     pub(super) fn of(version: &'a VersionRecord) -> Self {
-        let source = match (&version.hosted_receipt, &version.external_repository) {
-            (Some(receipt), Some(repository)) => VersionSource::External {
-                application_id: version.application_id,
-                receipt: Cow::Borrowed(receipt),
-                repository: Cow::Borrowed(repository),
-                r#ref: crate::hosted_git::external::reference(&version.git_commit),
-            },
-            (Some(receipt), None) => VersionSource::Hosted {
+        let source = match &version.hosted_receipt {
+            Some(receipt) => VersionSource::Hosted {
                 application_id: version.application_id,
                 receipt: Cow::Borrowed(receipt),
             },
-            (None, _) => VersionSource::Unverified,
+            None => VersionSource::Unverified,
         };
         Self {
             version: VersionView::of(version),
@@ -511,12 +499,6 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Upload {
     pub application_id: i64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub confirmation: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub expected: Option<String>,
     pub git_commit: String,
@@ -558,8 +540,6 @@ pub(crate) fn git_url(domain: &str, application: &ApplicationName, id: i64) -> S
 pub(crate) struct Pushes {
     pub application_id: i64,
     pub git_url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub destination: Option<crate::hosted_git::external::Publication>,
     pub application: ApplicationName,
     pub pushes: Vec<crate::registry::Push>,
 }
@@ -696,7 +676,6 @@ pub(crate) const RELEASE: &str = "vibe-version";
 pub(crate) const SOURCE: &str = "vibe-source";
 pub(crate) const SOURCE_PROTOCOL: &str = "2";
 pub(crate) const SOURCE_INSTALLATION: &str = "vibe-source-installation";
-pub(crate) const EXTERNAL_REF_UPDATE: &str = "vibe-external-ref-update";
 pub(crate) const FILE_LIMIT: &str = "vibe-file-bytes";
 pub(crate) const REQUEST_LIMIT: &str = "vibe-request-body-bytes";
 pub(crate) const PRIVATE_STORAGE: &str = "vibe-private-storage";

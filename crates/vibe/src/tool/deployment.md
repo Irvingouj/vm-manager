@@ -25,10 +25,9 @@ history beyond the project's current commit.
 Run `vibe source-target --json` to preview the destination without a build,
 Resource refresh or upload. For a plain Git repository, use
 `vibe source-target --application <name> --json`. Show the Builder the
-installation, User, Application, commit and exact destination. Contributors
-can read hosted source. The external host controls who can read an external
-repository. A `create-` confirmation only authorizes creation. If someone
-else creates the Application first, stop and ask again.
+installation, User, Application, commit and the built-in Git destination.
+Contributors can read hosted source. A `create-` confirmation only authorizes
+creation. If someone else creates the Application first, stop and ask again.
 
 Only after approval run `vibe deploy --allow-source-upload --confirm-source <confirmation>`.
 Use the preview’s `confirmation` or `error.confirmation` from a refused
@@ -64,12 +63,10 @@ are null and the bundle position (`bundle_line`/`bundle_column`) is given
 when one is known. Local `vibe check`, deploy preparation and local runs keep
 their own timeout behavior.
 
-A lost reply, timeout or interruption may leave the remote updated.
-Check `vibe pushes <name>`, `vibe versions <name>` and the hosted
-`refs/heads/main` or external `refs/heads/vibe/<commit>` before retrying,
-especially when `error.external_push_may_remain` is true. Each invocation
-uses a new request id and can add another push record or Version. A matching
-external ref is reused. A later deployment failure cannot undo a push.
+A lost reply, timeout or interruption may leave the push recorded.
+Check `vibe pushes <name>` and `vibe versions <name>` before retrying. Each
+invocation uses a new request id and can add another push record or Version.
+A later deployment failure cannot undo a push.
 
 `vibe deploy` sends the project as it is in its last commit, so a deploy needs everything committed: it refuses uncommitted changes and names the files; commit them (or add what is not part of the Application to `.gitignore`) and deploy again. It pulls every declared Resource again: when a shared structure changed, it updates `resources/<name>/` and builds against it (commit those files after), and it fails only if the code no longer type-checks against it. It then makes the checks of `vibe check`, and stops on any problem as the check does.
 

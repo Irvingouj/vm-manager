@@ -207,21 +207,4 @@ impl Registry {
             .await?;
         Ok(row)
     }
-
-    /// Discovery may take seconds. Confirm that the transaction is still
-    /// alive and the User still contributes before sending source bytes.
-    pub(super) async fn still_contributes(
-        &self,
-        editor: &Contributor<'_, '_>,
-    ) -> Result<bool, DbError> {
-        let row = self
-            .current_standing(
-                editor.transaction(),
-                editor.id(),
-                editor.user,
-                Purpose::Edit,
-            )
-            .await?;
-        Ok(Standing::from_row(&row)?.edit_refusal().is_none())
-    }
 }

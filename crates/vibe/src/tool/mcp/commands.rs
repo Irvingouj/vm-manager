@@ -137,7 +137,7 @@ words! {
     }
 }
 
-const SOURCE_APPROVAL: &str = "Use vibe_source_target to show the installation, User, Application, commit and destination. Ask the Builder before each upload of the whole reachable history, including deleted files and other projects. Contributors can read hosted source; the external Git host controls external access. Only after approval pass both --allow-source-upload and --confirm-source with the returned confirmation. A create- confirmation is for creation only.";
+const SOURCE_APPROVAL: &str = "Use vibe_source_target to show the installation, User, Application, commit and hosted Git repository. Ask the Builder before each upload of the whole reachable history, including deleted files and other projects. Contributors can read hosted source; built-in Git is the only destination, and employees' own Git remotes are outside the platform. Only after approval pass both --allow-source-upload and --confirm-source with the returned confirmation. A create- confirmation is for creation only.";
 
 fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>) {
     if command.is_hide_set() || command.get_name() == "help" {

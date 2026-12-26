@@ -305,7 +305,7 @@ pub enum ToolCommand {
     Deploy(DeployArgs),
     /// Check out an Application's hosted Git history in a new directory.
     Clone(source::CloneArgs),
-    /// Preview the Git destination and confirmation. Ask the Builder before each upload.
+    /// Preview the hosted Git destination and confirmation. Ask the Builder before each upload.
     SourceTarget(source::TargetArgs),
     /// Publish committed HEAD for Contributors without deploying.
     Push(source::PushArgs),
@@ -329,9 +329,9 @@ pub enum ToolCommand {
     /// <application> before the 30-day retention period ends; restoration is
     /// unavailable through MCP. After 30 days, cleanup permanently removes
     /// the own database, Versions, static files and staged pieces, and the
-    /// local hosted Git repository and its push records, including platform
-    /// records of external Git pushes. External Git repositories themselves
-    /// are untouched. Backups may still contain copies made before removal.
+    /// local hosted Git repository and its push records, before releasing the
+    /// name. Employees' own Git remotes are outside the platform and
+    /// untouched. Backups may still contain copies made before removal.
     Delete(admin::DeleteArgs),
     /// Serve an earlier Version again, at once: the one before the serving
     /// Version, or --to <number>. Migrations are not undone.

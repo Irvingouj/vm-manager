@@ -376,7 +376,7 @@ Options:
 ### `vibe source-target`
 
 ```text
-Preview the Git destination and confirmation. Ask the Builder before each upload
+Preview the hosted Git destination and confirmation. Ask the Builder before each upload
 
 Usage: vibe source-target [OPTIONS]
 
@@ -401,7 +401,7 @@ Options:
       --project <PROJECT>
 
       --allow-source-upload
-          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the named destination
+          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the hosted Git repository
       --confirm-source <CONFIRM_SOURCE>
           Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval
       --json
@@ -428,7 +428,7 @@ Options:
 
 ## Deploying
 
-Before each `vibe deploy` or `vibe push`, run `vibe source-target --json` (add `--application <name>` for a plain Git repository). Show the Builder the installation, User, Application, commit and exact destination. Ask for approval to upload the entire reachable Git history of the project's own repository (the project must be its working-tree root; a project inside a larger repository is refused), including deleted files and history beyond the project's current commit. All Contributors can read hosted source. The external Git host controls access to an external repository. Only after approval pass both `--allow-source-upload --confirm-source <confirmation>` for this invocation. A `create-` confirmation authorizes creation only. Ask separately for `--allow-data-loss`. A push can survive a failed deployment. After a lost reply, check `vibe pushes <name>`, the Git ref and `vibe versions <name>` before asking again. A new command may record another push.
+Before each `vibe deploy` or `vibe push`, run `vibe source-target --json` (add `--application <name>` for a plain Git repository). Show the Builder the installation, User, Application, commit and the built-in Git destination. Ask for approval to upload the entire reachable Git history of the project repository (the project must be its working-tree root; a project inside a larger repository is refused), including deleted files and history beyond the project commit. All Contributors can read hosted source; built-in Git is the only destination and Git remotes that employees use independently are outside the platform. Only after approval pass both `--allow-source-upload --confirm-source <confirmation>` for this invocation. A `create-` confirmation authorizes creation only. Ask separately for `--allow-data-loss`. A push can survive a failed deployment. After a lost reply, check `vibe pushes <name>`, the hosted Git ref and `vibe versions <name>` before asking again. A new command may record another push.
 
 ### `vibe deploy`
 
@@ -439,7 +439,7 @@ Usage: vibe deploy [OPTIONS]
 
 Options:
       --allow-source-upload
-          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the named destination
+          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the hosted Git repository
       --confirm-source <CONFIRM_SOURCE>
           Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval
       --project <PROJECT>
@@ -538,7 +538,7 @@ Delete an Application. Ask the Builder first.
 
 For every invocation, ask the Builder first and get explicit agreement for that deletion before repeating the exact name with --confirm. Serving stops immediately and the Application disappears from lists.
 
-Only a Platform administrator can restore it with vibe admin restore <application> before the 30-day retention period ends; restoration is unavailable through MCP. After 30 days, cleanup permanently removes the own database, Versions, static files and staged pieces, and the local hosted Git repository and its push records, including platform records of external Git pushes. External Git repositories themselves are untouched. Backups may still contain copies made before removal.
+Only a Platform administrator can restore it with vibe admin restore <application> before the 30-day retention period ends; restoration is unavailable through MCP. After 30 days, cleanup permanently removes the own database, Versions, static files and staged pieces, and the local hosted Git repository and its push records, before releasing the name. Employees' own Git remotes are outside the platform and untouched. Backups may still contain copies made before removal.
 
 Usage: vibe delete [OPTIONS] <APPLICATION>
 
@@ -1681,7 +1681,7 @@ Commands:
   docs           Browse or search the offline Builder reference bundled with this tool
   deploy         Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
   clone          Check out an Application's hosted Git history in a new directory
-  source-target  Preview the Git destination and confirmation. Ask the Builder before each upload
+  source-target  Preview the hosted Git destination and confirmation. Ask the Builder before each upload
   push           Publish committed HEAD for Contributors without deploying
   pushes         List the latest 50 signed-in pushes, newest first
   versions       The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves

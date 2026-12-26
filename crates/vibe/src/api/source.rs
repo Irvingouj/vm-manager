@@ -14,13 +14,12 @@ use super::inputs::{ApiQuery, AppName, GitId, Named};
 use super::wire::{Checkout, Published, Pushes, Upload};
 use crate::answer::Answer;
 use crate::api_path::shape::SourceQuery;
-use crate::hosted_git::external::RefUpdate;
 use crate::hosted_git::{self, Outcome, Problem, Request, Service};
 use crate::registry::{Attempt, Decision, Editor};
 use hyper::{HeaderMap, header};
 
 impl Sends for Upload {
-    const FORM: &'static str = r#"{ "application_id": "positive integer", "expected": "previous commit or null", "git_commit": "commit", "pack": "base64 Git pack", "request_id": "32 lowercase hex digits", "confirmation": "external Git only; omit for hosted" }"#;
+    const FORM: &'static str = r#"{ "application_id": "positive integer", "expected": "previous commit or null", "git_commit": "commit", "pack": "base64 Git pack", "request_id": "32 lowercase hex digits" }"#;
 }
 
 fn allowed<T>(decision: Decision<T>) -> Result<T, ApiError> {
@@ -49,9 +48,6 @@ async fn perform(
 
 fn outcome(result: Result<Outcome, Problem>) -> Result<Outcome, ApiError> {
     result.map_err(|why| match why {
-        Problem::External | Problem::Lost => ApiError::BadQuery(
-            "External Git publication could not be verified. Check the binding and retry with fresh approval.".to_owned(),
-        ),
         Problem::Invalid => invalid(),
         Problem::Missing => ApiError::NoSource,
         Problem::Stale => {
@@ -67,19 +63,9 @@ pub(super) async fn publish<H: ApiHost>(
     Named(AppName(name)): Named<AppName>,
     body: ApiJson<Upload>,
 ) -> Response {
-    // Keep the observation outside the transaction: even the last Contributor
-    // check can refuse after Git has already accepted the update.
-    let mut update = RefUpdate::NotSent;
-    match publication(&*host, signed, name, body, &mut update).await {
+    match publication(&*host, signed, name, body).await {
         Ok(answer) => answer.into_response(),
-        Err(error) => {
-            let mut response = error.into_response();
-            response.headers_mut().insert(
-                super::wire::EXTERNAL_REF_UPDATE,
-                header::HeaderValue::from_static(update.word()),
-            );
-            response
-        }
+        Err(error) => error.into_response(),
     }
 }
 
@@ -88,7 +74,6 @@ async fn publication(
     signed: Signed,
     name: crate::application_name::ApplicationName,
     body: ApiJson<Upload>,
-    update: &mut RefUpdate,
 ) -> Result<Answer, ApiError> {
     let editor = host
         .api()
@@ -97,7 +82,6 @@ async fn publication(
     let Upload {
         application_id,
         expected,
-        confirmation,
         git_commit,
         pack,
         request_id,
@@ -110,7 +94,6 @@ async fn publication(
         || expected
             .as_deref()
             .is_some_and(|tip| !hosted_git::commit(tip))
-        || confirmation.as_ref().is_some_and(|c| c.len() != 64)
         || pack.len() > hosted_git::PACK_BYTES.div_ceil(3) * 4
     {
         return Err(invalid());
@@ -121,9 +104,8 @@ async fn publication(
     }
     let digest = crate::hex::sha256(
         format!(
-            "{}\0{git_commit}\0{}\0{}",
+            "{}\0{git_commit}\0{}",
             expected.as_deref().unwrap_or_default(),
-            confirmation.as_deref().unwrap_or_default(),
             crate::hex::sha256(&pack)
         )
         .as_bytes(),
@@ -134,32 +116,16 @@ async fn publication(
         receipt: crate::random::hex::<16>().map_err(|_| ApiError::NoRandomness)?,
     };
     // The worker owns the tip; retain its 40 digits for a recovered reply.
-    let result = match confirmation {
-        Some(value) => outcome(allowed(
-            editor
-                .external(
-                    git_commit.clone(),
-                    pack,
-                    &attempt,
-                    value,
-                    &host.api().domain,
-                    update,
-                )
-                .await?,
-        )?)?,
-        None => {
-            perform(
-                editor,
-                Request::Publish {
-                    expected,
-                    tip: git_commit.clone(),
-                    pack,
-                },
-                Some(&attempt),
-            )
-            .await?
-        }
-    };
+    let result = perform(
+        editor,
+        Request::Publish {
+            expected,
+            tip: git_commit.clone(),
+            pack,
+        },
+        Some(&attempt),
+    )
+    .await?;
     let receipt = match result {
         Outcome::Published { tip, .. } if tip.git_commit == git_commit => attempt.receipt,
         Outcome::Recovered(receipt) => receipt,
@@ -339,15 +305,14 @@ pub(super) async fn pushes<H: ApiHost>(
         .editor(&name, &signed.user, Contributing::Source)
         .await?;
     let application_id = editor.id();
-    let history = allowed(editor.pushes().await?)?;
+    let pushes = allowed(editor.pushes().await?)?;
     Ok(Answer::json(
         StatusCode::OK,
         &Pushes {
             application_id,
             git_url: crate::api::wire::git_url(&host.api().domain, &name, application_id),
             application: name,
-            pushes: history.pushes,
-            destination: history.destination,
+            pushes,
         },
     ))
 }

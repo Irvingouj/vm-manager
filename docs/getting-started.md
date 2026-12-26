@@ -264,16 +264,17 @@ git commit -m "The first version"
 vibe source-target --json
 ```
 
-Show the Builder the installation, User, Application, commit and destination.
-Ask for approval to upload all Git history reachable from that commit in
-the project's own repository, including deleted files and history beyond
-the project's current commit. All
-Contributors can read hosted Git. For [external Git](adr/0007-applications-belong-to-the-company.md#external-git-publication-2026-12-24-details-chosen-by-the-agent),
-the external host controls access. After approval, substitute the preview’s
-`confirmation` in `vibe deploy --allow-source-upload --confirm-source <confirmation>`.
+Show the Builder the installation, User, Application, commit and the built-in
+Git destination. Ask for approval to upload all Git history reachable from
+that commit in the project's own repository, including deleted files and
+history beyond the project's current commit. All Contributors can read hosted
+Git; built-in Git is the only destination the platform manages, and
+employees' own Git remotes are outside the platform. After approval,
+substitute the preview’s `confirmation` in
+`vibe deploy --allow-source-upload --confirm-source <confirmation>`.
 A `create-` confirmation applies only to creation. Preview again for the
 next upload. A push can remain even if deployment fails. After a lost reply,
-check `vibe pushes hello`, the Git ref and `vibe versions hello` before
+check `vibe pushes hello`, the hosted Git ref and `vibe versions hello` before
 trying again. Another invocation can record another push.
 Ask separately before using `--allow-data-loss`: explain which data the
 migration would destroy. Neither approval covers the other.

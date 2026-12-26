@@ -98,6 +98,30 @@ impl FromRow for Switched {
 }
 
 impl Registry {
+    /// Whether a Version submission's Source identity is verified. A receipt
+    /// must name a hosted push of this Application, commit and User; omitting
+    /// both fields is the legacy unverified form.
+    async fn verified_source(
+        &self,
+        db: &impl crate::platform_db::Prepared,
+        id: i64,
+        tip: &str,
+        actor: &str,
+        receipt: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let Some(receipt) = receipt else {
+            return Ok(true);
+        };
+        Ok(db
+            .query_opt(
+                "SELECT seq FROM hosted_git_pushes WHERE application_id = $1 AND git_commit = $2
+                 AND pushed_by = $3 AND receipt = $4",
+                &[&id, &tip, &actor, &receipt],
+            )
+            .await?
+            .is_some())
+    }
+
     /// Sends a Version of `name` as `sender`, who must be a Contributor. Its
     /// migrations must continue the previous Version's; the own database is
     /// made ready and the pending ones applied; then it gets the next number
@@ -349,7 +373,6 @@ impl Registry {
                             SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
                                      AS application, $1 AS application_id,
                                    number, declared_access, git_commit, hosted_receipt, bundle_sha256, migrations,
-                                   (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=sent.hosted_receipt) AS external_repository,
                                    created_by, created_at, structures, not_found,
                                    0::bigint AS static_files, 0::bigint AS static_bytes,
                              (SELECT serving_generation FROM serving) AS serving_generation FROM sent",
@@ -545,7 +568,6 @@ impl Registry {
                 client
                     .query(
                         "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
-                                    (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=v.hosted_receipt) AS external_repository,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -614,7 +636,6 @@ impl Registry {
                 client
                     .query_opt(
                         "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
-                                    (SELECT h.external_repository FROM hosted_git_pushes h WHERE h.receipt=v.hosted_receipt) AS external_repository,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f

@@ -61,7 +61,6 @@ macro_rules! variables {
 
 variables! {
     CaFile = "VIBE_CA_FILE",
-    GitBindings = "VIBE_GIT_BINDINGS",
     SecretKey = "VIBE_SECRET_KEY",
     TlsCertFile = "VIBE_TLS_CERT_FILE",
     TlsKeyFile = "VIBE_TLS_KEY_FILE",
@@ -216,8 +215,6 @@ pub struct Settings {
     /// `VIBE_CA_FILE`: empty counts as not set. The file itself is read and
     /// judged by `crate::trust`, which says the words.
     pub ca_file: Option<PathBuf>,
-    /// Installer-owned external Git destinations; an empty path is invalid.
-    pub git_bindings: Option<PathBuf>,
     /// `VIBE_TLS_CERT_FILE` and `VIBE_TLS_KEY_FILE`: both or neither, empty
     /// counting as not set.
     pub tls: Result<Option<TlsFiles>, ConfigError>,
@@ -380,7 +377,6 @@ impl Settings {
             .unwrap_or_default();
         Self {
             ca_file: given(read, Variable::CaFile).map(PathBuf::from),
-            git_bindings: read(Variable::GitBindings).map(PathBuf::from),
             tls,
             log: LogSetting::read(read(Variable::Log).as_deref()),
             local_postgres_bin: given(read, Variable::LocalPostgresBin).map(PathBuf::from),
@@ -530,25 +526,6 @@ mod tests {
         assert!(s.browser.is_empty() && !s.display);
         assert_eq!(s.config_folder(), None);
         assert!(matches!(key_of(&[]), Ok(None)));
-    }
-
-    #[test]
-    fn git_bindings_are_read_from_the_installation_environment() {
-        for pairs in [
-            &[][..],
-            &[("VIBE_GIT_BINDINGS", "/private/git-bindings.json")][..],
-        ] {
-            let values = table(pairs);
-            let observed = std::cell::Cell::new(None);
-            let _settings = Settings::read_with(&|variable| {
-                let value = values.get(variable.name());
-                if variable.name() == "VIBE_GIT_BINDINGS" {
-                    assert!(observed.replace(Some(value)).is_none());
-                }
-                value.cloned()
-            });
-            assert_eq!(observed.get(), Some(values.get("VIBE_GIT_BINDINGS")));
-        }
     }
 
     #[test]

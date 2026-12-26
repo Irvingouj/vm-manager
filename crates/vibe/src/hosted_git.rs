@@ -12,7 +12,6 @@ use crate::child::{self, Kept};
 use bytes::Bytes;
 
 mod cleanup;
-pub(crate) mod external;
 mod repository;
 mod store;
 pub(crate) use cleanup::{Cleanup, Removal};
@@ -65,10 +64,6 @@ const EXPANDED: u64 = 64 * 1024 * 1024;
 pub(crate) enum Problem {
     #[error("Git rejected the history or it exceeds the hosted source limits")]
     Invalid,
-    #[error("external Git publication failed")]
-    External,
-    #[error("external Git reply lost")]
-    Lost,
     #[error("the expected Git tip is stale")]
     Stale,
     #[error("this commit has not been pushed")]
@@ -209,10 +204,6 @@ pub(crate) enum Work {
         snapshot: Snapshot,
         request: Request,
     },
-    Verify {
-        tip: String,
-        pack: Bytes,
-    },
 }
 impl Repositories {
     /// HTTP admission has stopped and all request receivers have gone.
@@ -256,7 +247,6 @@ async fn check(
             repository: Repository::recover(snapshot).await?,
             request,
         },
-        Work::Verify { tip, pack } => WorkReady::Verify { tip, pack },
     };
     let suffix = crate::random::hex::<16>().map_err(|_| Problem::Busy)?;
     let dir = crate::config::settings()
@@ -277,10 +267,6 @@ enum WorkReady {
         repository: Repository,
         request: Request,
     },
-    Verify {
-        tip: String,
-        pack: Bytes,
-    },
 }
 impl WorkReady {
     async fn run(self, dir: &Path) -> Result<Outcome, Problem> {
@@ -289,15 +275,6 @@ impl WorkReady {
                 repository,
                 request,
             } => repository.serve(dir, request).await,
-            Self::Verify { tip, pack } => {
-                import(dir, &tip, pack).await?;
-                // Regenerate from the selected tip: never forward arbitrary input bytes.
-                let pack = repository::checkout_pack(command(dir), &tip).await?;
-                Ok(Outcome::Checkout {
-                    git_commit: tip,
-                    pack: Bytes::from(pack),
-                })
-            }
         }
     }
 }

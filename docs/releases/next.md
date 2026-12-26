@@ -17,9 +17,9 @@ the previous disabled state and does not replay cancelled Jobs.
 The development default is 30 days from deletion. After expiry the
 platform removes the own database, Versions, static files and staged
 pieces, and the local hosted Git repository and the platform push records
-for that Application, including records of external Git pushes, before
-releasing the name. External Git repositories themselves are untouched.
-Backups may still contain copies from before removal. The Operation log keeps its own
+for that Application, before releasing the name. Employees' own Git remotes
+are outside the platform and untouched. Backups may still contain copies
+from before removal. The Operation log keeps its own
 retention policy. Isolated records and private files still take space in
 the installation and backups.
 

@@ -3,21 +3,17 @@
 //! operation so recovery and the expected-tip comparison see one state.
 use std::collections::HashSet;
 
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
 
 use super::{Decision, Editor};
 use crate::calendar::Timestamp;
-use crate::hosted_git::{
-    Access, Locked, Outcome, Problem, Request, Service, Snapshot, Tip, Work,
-    external::{Publication, RefUpdate},
-};
+use crate::hosted_git::{Access, Locked, Outcome, Problem, Request, Snapshot, Tip, Work};
 use crate::platform_db::{Client, DbError, FromRow, column};
-use crate::registry::{contributor::Contributor, ensure_git_namespace, git_bindings::Target};
+use crate::registry::{contributor::Contributor, ensure_git_namespace};
 
-/// The digest covers the exact decoded publication, including expected tip
-/// and external approval. User and Application are checked separately.
+/// The digest covers the exact decoded publication, including expected tip.
+/// User and Application are checked separately.
 pub(crate) struct Attempt {
     pub request_id: String,
     pub digest: String,
@@ -31,7 +27,7 @@ impl Attempt {
     ) -> Result<Option<Result<Outcome, Problem>>, DbError> {
         let tx = editor.transaction();
         // Different Applications can present the same request id concurrently.
-        // Serialize them before any external effect. A hash collision only waits;
+        // Serialize them before any Git write. A hash collision only waits;
         // the lookup compares the full id and the full publication digest.
         tx.query_one(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 52))",
@@ -55,11 +51,6 @@ impl Attempt {
         let prior: Option<String> = column(&row, "prior")?;
         Ok(Some(prior.map(Outcome::Recovered).ok_or(Problem::Invalid)))
     }
-}
-
-pub(crate) struct History {
-    pub pushes: Vec<Push>,
-    pub destination: Option<Publication>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,73 +124,6 @@ impl Editor<'_> {
             .await
     }
 
-    pub(crate) async fn external(
-        &self,
-        tip: String,
-        pack: Bytes,
-        attempt: &Attempt,
-        confirmation: String,
-        domain: &str,
-        update: &mut RefUpdate,
-    ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
-        // Finish offline validation before acquiring the publication lock and
-        // taking the current Group membership. A disconnect ends the worker.
-        let verified = self.registry.git.perform(Work::Verify { tip, pack }).await;
-        self.source(async move |editor| {
-            let (git_commit, pack) = match verified {
-                Ok(Outcome::Checkout { git_commit, pack }) => (git_commit, pack),
-                Err(problem) => return Ok(Err(problem)),
-                _ => return Ok(Err(Problem::Invalid)),
-            };
-            let tx = editor.transaction();
-            let Target::External(active) = self.registry.target(tx, editor.id()).await? else {
-                return Ok(Err(Problem::External));
-            };
-            let destination = active.destination(editor.id(), editor.actor());
-            if destination.confirmation(&self.registry.source_installation, domain, self.name, &git_commit) != confirmation {
-                return Ok(Err(Problem::External));
-            }
-            if let Some(prior) = attempt.prior(editor).await? {
-                return Ok(prior);
-            }
-            let remote = active.remote();
-            match remote.advertised(&git_commit).await {
-                Err(problem) => return Ok(Err(problem)),
-                Ok(true) => (),
-                Ok(false) => {
-                    if !self.registry.still_contributes(editor).await? {
-                        return Ok(Err(Problem::External));
-                    }
-                    if let Err(problem) = remote.create(&git_commit, pack, update).await {
-                        return Ok(Err(problem));
-                    }
-                }
-            }
-            tx.execute(
-                "INSERT INTO hosted_git_pushes (application_id, git_commit, pushed_by, receipt,
-                                               external_repository, external_generation, request_id, request_digest)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                &[
-                    &editor.id(),
-                    &git_commit,
-                    &editor.actor(),
-                    &attempt.receipt,
-                    &destination.repository,
-                    &destination.generation, &attempt.request_id, &attempt.digest,
-                ],
-            )
-            .await?;
-            Ok(Ok(Outcome::Published {
-                tip: Tip {
-                    git_commit,
-                    new_pack: None,
-                },
-                reply: Bytes::new(),
-            }))
-        })
-        .await
-    }
-
     pub(crate) async fn git(
         self,
         request: Request,
@@ -215,7 +139,7 @@ impl Editor<'_> {
             .await?;
         // Commit ownership before Git can write even its first HEAD. The
         // actual operation takes fresh locks and checks standing again.
-        match self.bind_repository(&namespace, &request).await? {
+        match self.bind_repository(&namespace).await? {
             Decision::Allowed(Ok(())) => (),
             Decision::Allowed(Err(problem)) => return Ok(Decision::Allowed(Err(problem))),
             Decision::Refused(why) => return Ok(Decision::Refused(why)),
@@ -232,19 +156,11 @@ impl Editor<'_> {
     async fn bind_repository(
         &self,
         namespace: &str,
-        request: &Request,
     ) -> Result<Decision<Result<(), Problem>>, DbError> {
         self.source(async |editor| {
             let tx = editor.transaction();
             if registered(editor, namespace).await? {
                 return Ok(Ok(()));
-            }
-            if matches!(
-                request,
-                Request::Publish { .. } | Request::Receive(_) | Request::Discover(Service::Receive)
-            ) && !matches!(self.registry.target(tx, editor.id()).await?, Target::Hosted)
-            {
-                return Ok(Err(Problem::External));
             }
             let root = tx
                 .query_one(
@@ -288,11 +204,6 @@ impl Editor<'_> {
     ) -> Result<Decision<Result<Outcome, Problem>>, DbError> {
         let repositories = &self.registry.git;
         self.source(async move |editor| {
-            if matches!(request, Request::Publish { .. } | Request::Receive(_) | Request::Discover(Service::Receive))
-                && !matches!(self.registry.target(editor.transaction(), editor.id()).await?, Target::Hosted)
-            {
-                return Ok(Err(Problem::External));
-            }
             if let Some(attempt) = attempt && let Some(prior) = attempt.prior(editor).await? {
                 return Ok(prior);
             }
@@ -332,19 +243,8 @@ impl Editor<'_> {
         .await
     }
 
-    pub(crate) async fn pushes(self) -> Result<Decision<History>, DbError> {
+    pub(crate) async fn pushes(self) -> Result<Decision<Vec<Push>>, DbError> {
         self.source(async |editor| {
-            let destination = match self
-                .registry
-                .target(editor.transaction(), editor.id())
-                .await?
-            {
-                Target::External(active) => Some(Publication::External(
-                    active.destination(editor.id(), editor.actor()),
-                )),
-                Target::Disabled => Some(Publication::Disabled),
-                Target::Hosted => None,
-            };
             let pushes = editor
                 .transaction()
                 .query(
@@ -356,10 +256,7 @@ impl Editor<'_> {
                 .iter()
                 .map(Push::from_row)
                 .collect::<Result<_, _>>()?;
-            Ok(History {
-                pushes,
-                destination,
-            })
+            Ok(pushes)
         })
         .await
     }
@@ -386,7 +283,7 @@ async fn snapshot(
         let page = tx
             .query(
                 "SELECT seq, git_commit, new_pack FROM hosted_git_pushes h
-             WHERE h.application_id = $1 AND h.external_repository IS NULL AND h.seq <= $2 ORDER BY h.seq DESC LIMIT 128",
+             WHERE h.application_id = $1 AND h.seq <= $2 ORDER BY h.seq DESC LIMIT 128",
                 &[&editor.id(), &ceiling],
             )
             .await?;
@@ -437,7 +334,7 @@ async fn check_ref_batch(
         .transaction()
         .query(
             "SELECT DISTINCT h.git_commit AS git_commit FROM hosted_git_pushes h
-              WHERE h.application_id = $1 AND h.external_repository IS NULL
+              WHERE h.application_id = $1
                 AND h.git_commit = ANY ($2)",
             &[&editor.id(), &commits],
         )

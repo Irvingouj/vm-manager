@@ -1,5 +1,5 @@
 //! A checkout is a local Git repository with no remote. The signed-in
-//! HTTP client alone handles the credential and the destination.
+//! HTTP client alone handles the credential and the hosted Git repository.
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,7 +62,7 @@ pub struct PushArgs {
 #[derive(clap::Args)]
 pub(super) struct Consent {
     /// Only after asking the Builder to approve this upload of the whole
-    /// repository history, including deleted files, to the named destination.
+    /// repository history, including deleted files, to the hosted Git repository.
     #[arg(long)]
     allow_source_upload: bool,
     /// Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval.
@@ -112,21 +112,12 @@ impl Target {
         let hosted = |destination: &str| {
             crate::hex::sha256(format!("hosted-v2\0{installation}\0{domain}\0{application}\0{actor}\0{git_commit}\0{destination}").as_bytes())
         };
-        let (confirmation, scope) = match (&self.destination, self.id) {
-            (Some(destination), _) => (
-                destination.confirmation(installation, domain, application, git_commit),
-                format!(
-                    "Application id {}, external Git {} (generation {}). The external Git host controls who can read it.",
-                    destination.application_id,
-                    Theirs::from(destination.repository.as_str()),
-                    Theirs::from(destination.generation.as_str()),
-                ),
-            ),
-            (None, Some(id)) => {
+        let (confirmation, scope) = match self.id {
+            Some(id) => {
                 let url = crate::api::wire::git_url(domain, application, id);
                 (hosted(&url), format!("Application id {id}, hosted Git {url}. All Contributors can read it."))
             }
-            (None, None) => (
+            None => (
                 format!("{CREATE_ONLY}{}", hosted(CREATE_ONLY)),
                 "creation only: create this Application and upload to its new hosted Git repository. All Contributors can read it.".to_owned(),
             ),
@@ -407,10 +398,6 @@ impl Repository {
             .await
             .map_err(failed)?;
         Ok(Packed {
-            confirmation: target
-                .destination
-                .as_ref()
-                .and(consent.confirm_source.clone()),
             git_commit: self.tip,
             pack: STANDARD.encode(pack),
             request_id: crate::random::hex::<16>().map_err(|_| failed(Problem::Busy))?,
@@ -433,7 +420,6 @@ fn nested_project() -> Ending {
 pub(super) struct Packed {
     git_commit: String,
     pack: String,
-    confirmation: Option<String>,
     request_id: String,
 }
 
@@ -442,7 +428,6 @@ impl Packed {
         Upload {
             application_id,
             expected: target.expected.clone(),
-            confirmation: self.confirmation,
             git_commit: self.git_commit,
             pack: self.pack,
             request_id: self.request_id,
@@ -451,20 +436,18 @@ impl Packed {
 }
 
 /// Kept outside the cancellable operation so interruption and timeout get
-/// the same guidance as a dropped connection. An external ref can remain
+/// the same guidance as a dropped connection. A hosted push can remain
 /// even after the installation answers or a later deployment step fails.
 pub(super) enum Recovery {
     None,
     HostedSource,
     HostedVersion,
-    External(String),
 }
 
 impl Recovery {
     pub(super) fn warning(self, ending: Ending, application: &ApplicationName) -> Ending {
         let missing = match self {
             Self::None => return ending,
-            Self::External(commit) => return external_warning(ending, application, &commit),
             Self::HostedSource => "The hosted Git push may have been recorded.",
             Self::HostedVersion => "The hosted Git push was recorded.",
         };
@@ -490,29 +473,13 @@ pub(super) async fn publish(
         Some(Bytes::from(bytes)),
         client::ANSWER_TIMEOUT,
         || {
-            *recovery = match upload.confirmation {
-                Some(_) => Recovery::External(upload.git_commit.clone()),
-                None => Recovery::HostedSource,
-            };
+            *recovery = Recovery::HostedSource;
         },
     )
     .await
     .map_err(|error| super::failed(kept.at(), error))?;
-    // A 403 can come from either Contributor check. Only the installation
-    // knows whether receive-pack was sent between them. If the response
-    // lost this header, keep the warning for an uncertain external write.
-    let update = response
-        .headers
-        .get(crate::api::wire::EXTERNAL_REF_UPDATE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(git::external::RefUpdate::of);
-    let refused = match recovery {
-        Recovery::External(_) => {
-            !response.reply.status.is_success() && update == Some(git::external::RefUpdate::NotSent)
-        }
-        Recovery::HostedSource => response.reply.status.is_client_error(),
-        _ => false,
-    };
+    let refused =
+        matches!(recovery, Recovery::HostedSource) && response.reply.status.is_client_error();
     if refused {
         *recovery = Recovery::None;
     }
@@ -537,7 +504,6 @@ pub(super) async fn publish(
 pub(super) struct Target {
     pub id: Option<i64>,
     expected: Option<String>,
-    pub destination: Option<crate::hosted_git::external::Destination>,
 }
 
 pub(super) async fn expected(
@@ -557,28 +523,8 @@ pub(super) async fn expected(
     {
         return Err(failed(Problem::Invalid));
     }
-    use crate::hosted_git::external::Publication;
-    let destination =
-        match history.destination {
-            None => None,
-            Some(Publication::External(destination)) => {
-                if destination.application_id != history.application_id
-                    || destination.actor != kept.user.for_json()
-                {
-                    return Err(failed(Problem::Invalid));
-                }
-                Some(destination)
-            }
-            Some(Publication::Disabled) => return Err(Ending::new(
-                Exit::Refused,
-                "source-unavailable",
-                "External Git publication is disabled. Ask the installer to restore the binding."
-                    .to_owned(),
-            )),
-        };
     Ok(Target {
         id: Some(history.application_id),
-        destination,
         expected: history.pushes.into_iter().next().map(|row| row.git_commit),
     })
 }
@@ -610,15 +556,6 @@ pub(super) async fn push(args: &PushArgs) -> Result<Done, Ending> {
     })
     .await
     .map_err(|ending| recovery.warning(ending, application))
-}
-
-fn external_warning(ending: Ending, application: &ApplicationName, commit: &str) -> Ending {
-    let reference = git::external::reference(commit);
-    ending.amended(
-        &format!("The external Git remote may have changed. A failed deploy cannot undo the push. Check {reference}, vibe pushes {application} and vibe versions {application} before retrying with the Builder's approval. A new invocation may record another push."),
-        "external_push_may_remain",
-        &true,
-    )
 }
 
 async fn bounded(

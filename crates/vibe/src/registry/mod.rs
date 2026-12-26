@@ -126,7 +126,6 @@ mod applications;
 mod commands;
 mod contributor;
 pub(crate) mod drift;
-mod git_bindings;
 mod memory;
 mod retention;
 mod rows;
@@ -197,7 +196,6 @@ pub(crate) struct LogProgress {
 
 pub struct Registry {
     pub(crate) source_installation: String,
-    bindings: std::sync::OnceLock<std::collections::BTreeMap<i64, git_bindings::Active>>,
     git: crate::hosted_git::Repositories,
     issuer: crate::serving::Issuer,
     database: Arc<PlatformDatabase>,
@@ -419,7 +417,6 @@ impl Registry {
             groups,
             loader: std::sync::OnceLock::new(),
             git: crate::hosted_git::Repositories::default(),
-            bindings: std::sync::OnceLock::new(),
         })
     }
 

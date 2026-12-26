@@ -264,9 +264,7 @@ no shell or network transport helper. Debian notices are under
 `/usr/share/doc/<package>/copyright` and `/usr/share/common-licenses/`.
 
 Preserve the signed-in Resource list’s `Vibe-Source: 2` and
-`Vibe-Source-Installation` headers through the reverse proxy. Also preserve
-`Vibe-External-Ref-Update` on publication errors so the tool can tell when
-the installation never sent a Git write. Ensure that
+`Vibe-Source-Installation` headers through the reverse proxy. Ensure that
 all servers use the same platform database and Git volume. The installation
 identifier is stable across restarts. Contributors get the current HTTPS
 remote from `vibe pushes <name> --json` (`git_url`). Its last segment is
@@ -276,68 +274,6 @@ Use `vibe source-target` before each upload. Get one explicit Builder
 approval for the target and the complete history upload, then pass both
 `--allow-source-upload` and the preview's `--confirm-source <confirmation>`
 value. Data-loss approval is separate.
-
-### Optional external Git (development setting)
-
-The installer can bind an existing Application to one HTTPS repository.
-For an isolated test installation, get the immutable id from the platform
-database, for example `SELECT id FROM applications WHERE name = 'board'
-AND expires_at IS NULL`. A replacement Application must get its own
-binding. Put the following in `git-bindings/bindings.json`, substituting
-the actual id and approved URL:
-
-```json
-{"revision":1,"bindings":[{"application":"board","application_id":42,
-  "repository":"https://git.example.org/team/board.git",
-  "credential_file":"/etc/vibe/git-bindings/board-token"}]}
-```
-
-Put the repository's separate Bearer token alone on one line in
-`git-bindings/board-token`. Never supply a platform credential. Give both
-files to uid 65532 with mode `0400` and the directory with mode `0700`.
-Keep this directory out of source control. Mount it with an additional
-private Compose override:
-
-```yaml
-services:
-  vibe:
-    environment:
-      VIBE_GIT_BINDINGS: /etc/vibe/git-bindings/bindings.json
-    volumes:
-      - ./git-bindings:/etc/vibe/git-bindings:ro
-```
-
-Stop writers and restart every server with the same configuration.
-Keep the installation's `VIBE_SECRET_KEY` with your secure backups. If the
-Vault cannot open the saved snapshot, restore the original key and matching
-database. A higher revision cannot bypass this check.
-
-Use a complete file and a positive integer revision up to 9223372036854775807.
-Increase it for every change, including rotating a token in place, moving
-its file, removing an entry or restoring earlier settings. Older revisions
-and changes at the same revision fail startup. Unchanged entries retain
-their confirmations and receipts. To remove all entries after revision 1,
-deploy `{"revision":2,"bindings":[]}`. Keep the latest revision even when
-empty. To re-enable publication, increase it again and obtain fresh approval.
-Check the accepted revision with
-`SELECT external_revision FROM hosted_git_store WHERE scope = 0`.
-
-Removing a binding disables publication and new Versions for that
-Application. Unsetting `VIBE_GIT_BINDINGS` makes previously bound
-Applications read-only for source and Version submissions on that server
-alone. Authorized history reads still work in both cases. Protect
-`refs/heads/vibe/*` against rewrites and deletion at the Git host.
-The host controls readership and backups; verify its access policy before
-asking a Builder to approve the complete history. A remote push can
-survive a lost response or a failed deployment. Before retrying with approval, check
-`vibe pushes <name>`, `refs/heads/vibe/<commit>` and `vibe versions <name>`.
-A new invocation can record another push while reusing the matching ref.
-Application expiry removes the local hosted repository and this
-Application's platform push records, including records of external Git
-pushes, before releasing the name. External Git repositories and their
-contents are never cleaned up by Application retention. A backup of `git-data` can
-still contain an expired local repository. See ADR 0007 for the transport
-limits and recovery rules.
 
 ## Storage
 
@@ -476,9 +412,9 @@ disables login and clears passwords for its own database roles. An open
 database connection can delay removal. The worker retries after failures
 and releases the name only after removing the own database, Versions,
 static files and staged static pieces, and the local hosted Git repository
-and this Application's platform push records, including records of
-external Git pushes, and isolating linked records. External Git repositories
-and their contents are untouched. If the name stays reserved, check the platform
+and this Application's platform push records, and isolating linked records.
+Employees' own Git remotes are outside the platform and untouched. If the
+name stays reserved, check the platform
 logs and ask the DBA to investigate open sessions, database ownership and
 role permissions. Leave the reserved names and roles intact.
 
@@ -495,8 +431,8 @@ the DBA. Do not re-enable the old logins or discard the outbox.
 Budget for retained databases and Versions, plus ongoing space for
 isolated records and private files after expiry. This includes historical
 rows and sealed Secrets in the platform database. The Operation log follows
-its own policy. Shared Resources and external Git repositories are unchanged.
-Keep isolated files in backups, including hidden Storage directories and
+its own policy. Shared Resources are unchanged; employees' own Git remotes
+are outside the platform. Keep isolated files in backups, including hidden Storage directories and
 their extended attributes. Backup copies can still contain data removed
 from the running installation, including an expired local hosted Git
 repository in a `git-data` archive. Protect and expire those copies under
@@ -507,7 +443,7 @@ your backup policy.
 Keep one stopped installation as a set:
 
 - The entire Postgres 18 cluster: roles, the platform database (Applications, Versions, static files, Grants, sessions and sealed credentials) and every Application's own database.
-- The whole `git-data` volume at the same point as Postgres. Keep hidden root, namespace and repository identity files, all refs including historical tips, objects, packs, indexes, hard links and the `pending` journal. A committed push may still depend on files in `pending`. Preserve numeric ownership and permissions. A clone misses recovery data. External repositories remain under the external Git administrator's backup policy.
+- The whole `git-data` volume at the same point as Postgres. Keep hidden root, namespace and repository identity files, all refs including historical tips, objects, packs, indexes, hard links and the `pending` journal. A committed push may still depend on files in `pending`. Preserve numeric ownership and permissions. A clone misses recovery data. Employees' own Git remotes are outside the platform and are not part of this backup.
 - The installation directory, including `compose.yaml`, overrides, `.env` (the original `VIBE_SECRET_KEY` opens the sealed values), `certs/`, `ca/` and `storage/`. Back up independently managed database Resources separately.
 
 Review [Application retention](#application-retention) before starting a

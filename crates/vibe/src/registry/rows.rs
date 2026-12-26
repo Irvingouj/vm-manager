@@ -219,7 +219,6 @@ impl FromRow for VersionRecord {
             number: number_of(column(row, "number")?)?,
             declared_access: column::<Json<Open>>(row, "declared_access")?.0,
             git_commit: column(row, "git_commit")?,
-            external_repository: column(row, "external_repository")?,
             hosted_receipt: column(row, "hosted_receipt")?,
             bundle_sha256: column(row, "bundle_sha256")?,
             created_by: column(row, "created_by")?,
