@@ -12,18 +12,22 @@ use blackbox::history::{
 use blackbox::history_earlier::{
     CURRENT_FORM, FORM_NINE, assert_form, duplicate_ids, with_programs,
 };
+use blackbox::lost_answer::HeldPostgres;
 use blackbox::out_of_reach::capture_triggers;
 use blackbox::outbound_surface::DbProxy;
-use blackbox::own_database::{Own, OwnDatabase, assert_ok, ident, literal, own_execute, own_query};
+use blackbox::own_database::{
+    Own, OwnDatabase, assert_ok, comment_of, ident, literal, own_execute, own_query,
+};
 use blackbox::people::{administrator, alice};
 use blackbox::postgres::{Platform, shared};
 use blackbox::scenario::Scenario;
 use blackbox::shared_database::token;
+use blackbox::sql::Sql;
 use blackbox::transactions::{
     Target, Txs, begin, commit, execute_in, insert_marker, query_in, sleep, step,
 };
 use blackbox::vm::VmOptions;
-use blackbox::{Request, Response, Vm, assert_api_error};
+use blackbox::{Request, Response, User, Vm, assert_api_error};
 use serde_json::{Value, json};
 
 struct Keys {
@@ -32,8 +36,8 @@ struct Keys {
     k2: String,
 }
 
-fn read_keys(db: &OwnDatabase) -> Keys {
-    let rows = db.rows(
+fn read_keys_via(sql: &Sql) -> Keys {
+    let rows = sql.batch(
         "SELECT generation::text, encode(k1, 'hex'), encode(k2, 'hex'),
                 octet_length(k1)::text, octet_length(k2)::text
            FROM vm.keys",
@@ -51,6 +55,10 @@ fn read_keys(db: &OwnDatabase) -> Keys {
         k1: text(1),
         k2: text(2),
     }
+}
+
+fn read_keys(db: &OwnDatabase) -> Keys {
+    read_keys_via(&db.superuser())
 }
 
 fn assert_no_key_material(text: &str, keys: &Keys, context: &str) {
@@ -92,6 +100,62 @@ fn rotate_as_admin_within(vm: &Vm, application: &str, timeout: Duration) -> Resp
         .send()
 }
 
+fn send_own_call(
+    own: &Own,
+    user: &User,
+    application: &str,
+    call: &Value,
+    timeout: Duration,
+) -> Result<Response, String> {
+    own.vm
+        .request(application, "/")
+        .as_user(user)
+        .method("POST")
+        .json(&json!({ "calls": [call] }))
+        .timeout(timeout)
+        .try_send()
+}
+
+fn response_is_unavailable(response: &Response) -> bool {
+    if response.status == 503 {
+        return true;
+    }
+    if response.status != 200 {
+        return false;
+    }
+    let body = response.json();
+    body["answers"][0].get("ok").is_none()
+        && body["answers"][0]["error"]["kind"].as_str() == Some("unavailable")
+}
+
+fn assert_own_call_unavailable(response: &Response, context: &str) {
+    if response.status == 503 {
+        let text = response.text().to_ascii_lowercase();
+        assert!(
+            text.contains("unavailable"),
+            "{context}: expected `503` `unavailable`\n{}",
+            response.describe()
+        );
+        return;
+    }
+    assert_eq!(
+        response.status,
+        200,
+        "{context}: expected the operation to be unavailable, got\n{}",
+        response.describe()
+    );
+    let body = response.json();
+    assert!(
+        body["answers"][0].get("ok").is_none(),
+        "{context}: expected the old key not to be used, got {body}"
+    );
+    assert_eq!(
+        body["answers"][0]["error"]["kind"].as_str(),
+        Some("unavailable"),
+        "{context}: expected `unavailable`, got {body}"
+    );
+}
+
 fn current_ctx(own: &Own, actor: &str) -> String {
     let (_, answer) = own.one(
         &alice(),
@@ -106,28 +170,47 @@ fn current_ctx(own: &Own, actor: &str) -> String {
         .to_owned()
 }
 
-fn assert_old_ctx_refused(db: &OwnDatabase, ctx: &str) {
-    let sql = session_as(db, Some(&db.runtime));
+fn session_on(url: &str, role: Option<&str>) -> Sql {
+    let sql = Sql::connect(url)
+        .unwrap_or_else(|error| panic!("cannot reach the own database for the test: {error}"));
+    if let Some(role) = role {
+        sql.batch(&format!("SET ROLE {}", ident(role)));
+        let who = sql.value("SELECT current_user::text");
+        assert_eq!(
+            who.as_deref(),
+            Some(role),
+            "the harness's own check: the session must be {role}"
+        );
+    }
+    sql
+}
+
+fn assert_old_ctx_refused_on(sql: &Sql, ctx: &str) {
     sql.batch("BEGIN");
     let set = attempt(
-        &sql,
+        sql,
         &format!("SELECT set_config('vm.ctx', {}, true)", literal(ctx)),
     );
     assert!(
         set.is_ok(),
         "expected setting old vm.ctx to succeed, got {set:?}"
     );
-    let identity = identity_now(&sql);
+    let identity = identity_now(sql);
     assert!(
         matches!(&identity, Err(error) if error.code == NO_IDENTITY),
         "expected old vm.ctx in a new transaction to fail with {NO_IDENTITY}, got {identity:?}"
     );
-    let write = attempt(&sql, "INSERT INTO things (title) VALUES ('old ctx replay')");
+    let write = attempt(sql, "INSERT INTO things (title) VALUES ('old ctx replay')");
     assert!(
         matches!(&write, Err(error) if error.code == NO_IDENTITY),
         "expected a write with old vm.ctx to fail with {NO_IDENTITY}, got {write:?}"
     );
     sql.batch("ROLLBACK");
+}
+
+fn assert_old_ctx_refused(db: &OwnDatabase, ctx: &str) {
+    let sql = session_as(db, Some(&db.runtime));
+    assert_old_ctx_refused_on(&sql, ctx);
 }
 
 fn read_key_pair_without_generation(db: &OwnDatabase) -> (String, String) {
@@ -166,21 +249,20 @@ fn forged_old_key_ctx_sql(keys: &Keys) -> String {
     )
 }
 
-fn assert_old_key_refused_in_new_write_transaction(db: &OwnDatabase, keys: &Keys) {
-    let sql = session_as(db, Some(&db.runtime));
+fn assert_old_key_refused_in_new_write_transaction_on(sql: &Sql, keys: &Keys) {
     sql.batch("BEGIN");
-    let set = attempt(&sql, &forged_old_key_ctx_sql(keys));
+    let set = attempt(sql, &forged_old_key_ctx_sql(keys));
     assert!(
         set.is_ok(),
         "expected setting a forged vm.ctx under the retired key to succeed, got {set:?}"
     );
-    let identity = identity_now(&sql);
+    let identity = identity_now(sql);
     assert!(
         matches!(&identity, Err(error) if error.code == NO_IDENTITY),
         "expected the retired key in a new read-write transaction to fail with {NO_IDENTITY}, got {identity:?}"
     );
     let write = attempt(
-        &sql,
+        sql,
         "INSERT INTO things (title) VALUES ('forged with the retired key')",
     );
     assert!(
@@ -190,8 +272,39 @@ fn assert_old_key_refused_in_new_write_transaction(db: &OwnDatabase, keys: &Keys
     sql.batch("ROLLBACK");
 }
 
-fn retired_history(db: &OwnDatabase) -> Vec<(String, String)> {
-    db.rows(
+fn assert_old_key_refused_in_new_write_transaction(db: &OwnDatabase, keys: &Keys) {
+    let sql = session_as(db, Some(&db.runtime));
+    assert_old_key_refused_in_new_write_transaction_on(&sql, keys);
+}
+
+fn assert_old_key_refused_in_new_read_only_transaction_on(sql: &Sql, keys: &Keys) {
+    sql.batch("BEGIN TRANSACTION READ ONLY");
+    let read_only = sql.value("SELECT current_setting('transaction_read_only')");
+    assert_eq!(
+        read_only.as_deref(),
+        Some("on"),
+        "the harness's own check: expected a read-only transaction"
+    );
+    let set = attempt(sql, &forged_old_key_ctx_sql(keys));
+    assert!(
+        set.is_ok(),
+        "expected setting a forged vm.ctx under the retired key to succeed, got {set:?}"
+    );
+    let identity = identity_now(sql);
+    assert!(
+        matches!(&identity, Err(error) if error.code == NO_IDENTITY),
+        "expected the retired key in a new read-only transaction to fail with {NO_IDENTITY}, got {identity:?}"
+    );
+    sql.batch("ROLLBACK");
+}
+
+fn assert_old_key_refused_in_new_read_only_transaction(db: &OwnDatabase, keys: &Keys) {
+    let sql = session_as(db, Some(&db.runtime));
+    assert_old_key_refused_in_new_read_only_transaction_on(&sql, keys);
+}
+
+fn retired_history_via(sql: &Sql) -> Vec<(String, String)> {
+    sql.batch(
         "SELECT retired_before_xid::text, retired_at::text
            FROM vm.key_history ORDER BY retired_before_xid",
     )
@@ -201,6 +314,10 @@ fn retired_history(db: &OwnDatabase) -> Vec<(String, String)> {
         (text(0), text(1))
     })
     .collect()
+}
+
+fn retired_history(db: &OwnDatabase) -> Vec<(String, String)> {
+    retired_history_via(&db.superuser())
 }
 
 fn in_open_write_transaction(
@@ -417,21 +534,58 @@ fn in_open_read_transaction(
     })
 }
 
-fn assert_read_transaction_verified_alice(response: &Response, answers: &[Value]) {
+fn assert_read_transaction_verified_alice_after(
+    response: &Response,
+    answers: &[Value],
+    slept_ms: u64,
+) {
     assert_eq!(response.status, 200, "{}", response.describe());
     assert_eq!(answers.len(), 4, "{answers:?}");
     assert!(
         answers.iter().all(|answer| answer.get("error").is_none()),
         "no step of the read-only transaction may fail: {answers:?}"
     );
-    assert_eq!(answers[1]["slept"], json!(6000), "{}", answers[1]);
+    assert_eq!(answers[1]["slept"], json!(slept_ms), "{}", answers[1]);
     assert_eq!(
         answers[2]["ok"]["rows"],
         json!([["alice"]]),
-        "expected the read-only transaction to verify its old identity after eight rotations: {}",
+        "expected the old read-only transaction to verify its identity: {}",
         answers[2]
     );
     assert_eq!(answers[3]["ok"], json!({}), "{}", answers[3]);
+}
+
+fn assert_read_transaction_verified_alice(response: &Response, answers: &[Value]) {
+    assert_read_transaction_verified_alice_after(response, answers, 6000);
+}
+
+fn refuse_own_database_connections(db: &OwnDatabase) {
+    let instance = db.instance();
+    instance.batch(&format!(
+        "ALTER DATABASE {} WITH ALLOW_CONNECTIONS false",
+        ident(&db.name)
+    ));
+    blackbox::wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        || -> i64 {
+            instance
+                .value(&format!(
+                    "SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_activity WHERE datname = {} AND pid <> pg_backend_pid()",
+                    literal(&db.name)
+                ))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0)
+        },
+        |left| *left == 0,
+    );
+}
+
+fn restore_own_database_connections(db: &OwnDatabase) {
+    db.instance().batch(&format!(
+        "ALTER DATABASE {} WITH ALLOW_CONNECTIONS true",
+        ident(&db.name)
+    ));
 }
 
 #[test]
@@ -1737,4 +1891,475 @@ fn form_nine_database_upgrades_to_current_form_preserving_keys_rows_and_history(
         assert_old_ctx_refused(&db, &old_ctx);
         assert_old_key_refused_in_new_write_transaction(&db, &initial);
     });
+}
+
+#[test]
+fn a_new_read_only_transaction_cannot_use_a_retired_key_but_one_begun_before_keeps_working() {
+    let t = Txs::start();
+    let alice = alice();
+    let initial = read_keys(&t.own);
+    assert_eq!(initial.generation, 1, "generation starts at 1");
+    let (response, answers, _) = in_open_read_transaction(&t, 1500, |t| {
+        let rotated = rotate_as_admin(t.vm(), APP, None);
+        rotated.expect_status(200);
+        assert_eq!(rotated.json(), json!({"application": APP, "generation": 2}));
+        let after = read_keys(&t.own);
+        assert_eq!(after.generation, 2);
+        assert_ne!(after.k1, initial.k1);
+        assert_ne!(after.k2, initial.k2);
+        assert!(
+            !retired_history(&t.own).is_empty(),
+            "expected the retired key pair retained while the earlier read-only transaction is open"
+        );
+        assert_old_key_refused_in_new_read_only_transaction(&t.own, &initial);
+        Vec::new()
+    });
+    assert_read_transaction_verified_alice_after(&response, &answers, 1500);
+    assert_old_key_refused_in_new_read_only_transaction(&t.own, &initial);
+    let (reply, step_answers) = t.run(
+        &alice,
+        APP,
+        &[
+            begin(Target::Own("user"), "read", "r"),
+            query_in("r", "SELECT user_id FROM vm.identity()"),
+            commit("r"),
+        ],
+    );
+    assert_eq!(reply.status, 200, "{}", reply.describe());
+    assert_eq!(
+        step_answers[1]["ok"]["rows"],
+        json!([["alice"]]),
+        "expected a new read-only transaction to verify with the current key: {}",
+        step_answers[1]
+    );
+    assert_eq!(step_answers[2]["ok"], json!({}), "{}", step_answers[2]);
+}
+
+#[test]
+fn runtime_use_after_an_unavailable_rotation_reconciles_without_another_rotation() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    let initial = read_keys(&db);
+    let (_, seeded) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (9101, 'before unavailable rotation', 1)",
+        ),
+    );
+    assert_ok(&seeded, "seeding a row before an unavailable rotation");
+    let history_before = history(&db);
+    refuse_own_database_connections(&db);
+    let unavailable = rotate_as_admin(&own.vm, APP, None);
+    restore_own_database_connections(&db);
+    assert_api_error(&unavailable, 503, "unavailable");
+    let after_refusal = read_keys(&db);
+    assert_eq!(after_refusal.generation, initial.generation);
+    assert_eq!(after_refusal.k1, initial.k1);
+    assert_eq!(after_refusal.k2, initial.k2);
+    assert!(
+        rotated_records(&own.vm).is_empty(),
+        "expected no audit record for an unavailable rotation"
+    );
+    assert_eq!(
+        db.column("SELECT count(*)::text FROM vm.key_rotations"),
+        vec!["0".to_owned()]
+    );
+    assert!(retired_history(&db).is_empty());
+
+    let (_, resumed) = own.one(
+        &alice,
+        APP,
+        &own_execute("user", "UPDATE things SET size = 2 WHERE id = 9101"),
+    );
+    assert_ok(
+        &resumed,
+        "a runtime write after the own database came back must reconcile the stale state",
+    );
+    let after_resume = read_keys(&db);
+    assert_eq!(after_resume.generation, initial.generation);
+    assert_eq!(after_resume.k1, initial.k1);
+    assert_eq!(after_resume.k2, initial.k2);
+    let history_after = history(&db);
+    assert_eq!(history_after.len(), history_before.len() + 1);
+    assert_eq!(&history_after[..history_before.len()], &history_before[..]);
+    assert!(rotated_records(&own.vm).is_empty());
+    assert_eq!(
+        db.column("SELECT count(*)::text FROM vm.key_rotations"),
+        vec!["0".to_owned()]
+    );
+    assert!(retired_history(&db).is_empty());
+
+    let next = rotate_as_admin(&own.vm, APP, None);
+    next.expect_status(200);
+    assert_eq!(next.json(), json!({"application": APP, "generation": 2}));
+    let after_rotation = read_keys(&db);
+    assert_eq!(after_rotation.generation, 2);
+    assert_ne!(after_rotation.k1, initial.k1);
+    assert_ne!(after_rotation.k2, initial.k2);
+    let records = rotated_records(&own.vm);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["application"], APP);
+    assert_eq!(records[0]["by"], admin.id);
+    assert_eq!(records[0]["generation"], 2);
+}
+
+#[test]
+fn runtime_use_reconciles_a_rotation_pending_at_startup_while_the_own_database_was_unreachable() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    let initial = read_keys(&db);
+    let (_, seeded) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (9201, 'before pending rotation', 1)",
+        ),
+    );
+    assert_ok(&seeded, "seeding a row before a pending rotation");
+    let old_ctx = current_ctx(&own, "user");
+    let history_before = history(&db);
+    let rotated_rows = db.rows(&format!(
+        "SELECT generation::text, encode(k1, 'hex'), encode(k2, 'hex')
+           FROM vm.rotate_keys({})",
+        literal(&admin.id)
+    ));
+    assert_eq!(rotated_rows.len(), 1, "{rotated_rows:?}");
+    let generation = rotated_rows[0][0]
+        .as_deref()
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or_else(|| panic!("expected a generation, got {rotated_rows:?}"));
+    let rotated_keys = Keys {
+        generation,
+        k1: rotated_rows[0][1].clone().unwrap_or_default(),
+        k2: rotated_rows[0][2].clone().unwrap_or_default(),
+    };
+    assert_eq!(rotated_keys.generation, 2);
+    assert_eq!(
+        from_hex(&rotated_keys.k1).map(|bytes| bytes.len()),
+        Some(32)
+    );
+    assert_eq!(
+        from_hex(&rotated_keys.k2).map(|bytes| bytes.len()),
+        Some(32)
+    );
+    assert_ne!(rotated_keys.k1, initial.k1);
+    assert_ne!(rotated_keys.k2, initial.k2);
+    assert_eq!(
+        db.superuser()
+            .value("SELECT emitted::text FROM vm.key_rotations WHERE generation = 2")
+            .as_deref(),
+        Some("false"),
+        "expected a pending durable audit row"
+    );
+    assert!(rotated_records(&own.vm).is_empty());
+
+    let stopped = stop(own);
+    refuse_own_database_connections(&db);
+    let restarted = stopped.start();
+    restore_own_database_connections(&db);
+    let (_, written) = restarted.one(
+        &alice,
+        APP,
+        &own_execute("user", "UPDATE things SET size = 2 WHERE id = 9201"),
+    );
+    assert_ok(
+        &written,
+        "a runtime write must reconcile the pending rotation once the own database is reachable",
+    );
+    let after = read_keys(&db);
+    assert_eq!(after.generation, 2);
+    assert_eq!(after.k1, rotated_keys.k1);
+    assert_eq!(after.k2, rotated_keys.k2);
+    let history_after = history(&db);
+    assert_eq!(history_after.len(), history_before.len() + 1);
+    assert_eq!(&history_after[..history_before.len()], &history_before[..]);
+    let (emitted, records) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            (
+                db.superuser()
+                    .value("SELECT emitted::text FROM vm.key_rotations WHERE generation = 2"),
+                rotated_records(&restarted.vm),
+            )
+        },
+        |(emitted, records)| emitted.as_deref() == Some("true") && !records.is_empty(),
+    );
+    assert_eq!(
+        emitted.as_deref(),
+        Some("true"),
+        "runtime reconciliation must mark the audit row emitted"
+    );
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["application"], APP);
+    assert_eq!(records[0]["by"], admin.id);
+    assert_eq!(records[0]["generation"], 2);
+    assert_old_ctx_refused(&db, &old_ctx);
+    assert_old_key_refused_in_new_write_transaction(&db, &initial);
+
+    let stopped_again = stop(restarted);
+    let restarted_again = stopped_again.start();
+    assert!(
+        rotated_records(&restarted_again.vm).is_empty(),
+        "an already emitted rotation must not be logged again after restart"
+    );
+    assert_eq!(
+        db.superuser()
+            .value("SELECT count(*)::text FROM vm.key_rotations"),
+        Some("1".to_owned())
+    );
+}
+
+#[test]
+fn a_rotation_abandoned_while_its_commit_is_paused_stays_stale_and_reconciles_without_restart() {
+    let postgres = HeldPostgres::start();
+    let admin_pg = postgres.superuser();
+    admin_pg.batch("ALTER ROLE CURRENT_USER SET synchronous_commit = off");
+    admin_pg.batch("SET synchronous_commit = off");
+    let name = format!("vm_platform_history_key_pause_{}", token());
+    let platform = Platform::on(postgres.postgres(), &name);
+    let own = Own::start_with(&VmOptions::new().platform(&platform));
+    let alice = alice();
+    let admin = administrator();
+    own.create(APP);
+    own.send_ok(APP, &history_standard());
+    let state = Sql::connect(platform.url()).expect("the harness's platform connection");
+    state.batch("SET synchronous_commit = off");
+    let db_name = state
+        .value(&format!(
+            "SELECT datname FROM pg_database WHERE shobj_description(oid, 'pg_database') = {}",
+            literal(&comment_of(APP))
+        ))
+        .expect("the Application's own database");
+    let runtime_role = format!("{db_name}_runtime");
+    let platform_role = format!("{db_name}_platform");
+    admin_pg.batch(&format!(
+        "ALTER DATABASE {} SET synchronous_commit = on",
+        ident(&db_name)
+    ));
+    admin_pg.batch(&format!(
+        "ALTER ROLE {} SET synchronous_commit = on",
+        ident(&platform_role)
+    ));
+    let own_url = postgres.postgres().url(&db_name);
+    let own_admin = Sql::connect(&own_url).expect("the harness's own database connection");
+    own_admin.batch("SET synchronous_commit = off");
+    let own = stop(own).start();
+
+    let (_, seeded) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (9301, 'before abandoned rotation', 1)",
+        ),
+    );
+    assert_ok(&seeded, "seeding a row before the abandoned rotation");
+    let left = blackbox::wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            own_admin
+                .value("SELECT count(*)::text FROM vm.outbox")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(-1)
+        },
+        |left| *left == 0,
+    );
+    assert_eq!(left, 0, "expected the initial history shipped");
+    let history_before = state
+        .value(&format!(
+            "SELECT count(*)::text FROM change_history WHERE application = {}",
+            literal(APP)
+        ))
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("expected a history count in {APP:?}"));
+    let old_ctx = current_ctx(&own, "user");
+    let initial = read_keys_via(&own_admin);
+    assert_eq!(initial.generation, 1);
+
+    postgres.hold();
+    let rotation = rotate_request_without_body(&own.vm, APP).timeout(Duration::from_secs(2));
+    let (waiting_seen, result) = std::thread::scope(|scope| {
+        let sender = scope.spawn(move || rotation.try_send());
+        let waiting_seen = blackbox::wait::poll_until(
+            Duration::from_secs(8),
+            Duration::from_millis(20),
+            || postgres.waiting(),
+            |waiting| *waiting >= 1,
+        );
+        let result = sender.join().expect("the rotation sender thread");
+        (waiting_seen, result)
+    });
+    assert!(
+        waiting_seen >= 1,
+        "expected the rotation COMMIT to wait at SyncRep while paused, saw {waiting_seen} waiting"
+    );
+    assert!(
+        result.is_err(),
+        "expected the client to close before an answer while its rotation COMMIT was paused, got {:?}",
+        result.map(|response| response.status)
+    );
+    assert!(
+        postgres.waiting() >= 1,
+        "the abandoned rotation's COMMIT must still be paused after the client closed"
+    );
+
+    let stale_title = "write while abandoned commit paused";
+    let stale_call = own_execute(
+        "user",
+        &format!("INSERT INTO things (title) VALUES ('{stale_title}')"),
+    );
+    let stale = send_own_call(&own, &alice, APP, &stale_call, Duration::from_secs(20))
+        .unwrap_or_else(|error| {
+            panic!(
+                "expected an unavailable answer for a runtime write while the abandoned commit is paused, got none: {error}"
+            )
+        });
+    assert_own_call_unavailable(
+        &stale,
+        "a runtime write while an abandoned rotation commit is paused",
+    );
+    assert_eq!(
+        own_admin
+            .value(&format!(
+                "SELECT count(*)::text FROM things WHERE title = {}",
+                literal(stale_title)
+            ))
+            .as_deref(),
+        Some("0"),
+        "the old key must not write a row while the abandoned commit is paused"
+    );
+    let history_while_paused = state
+        .value(&format!(
+            "SELECT count(*)::text FROM change_history WHERE application = {}",
+            literal(APP)
+        ))
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("expected a history count in {APP:?}"));
+    assert_eq!(
+        history_while_paused, history_before,
+        "expected no history row while the abandoned commit is paused"
+    );
+    assert!(
+        postgres.waiting() >= 1,
+        "the rotation COMMIT must still be paused after refusing runtime work"
+    );
+
+    postgres.let_through();
+    postgres.wait_until_none_waiting("after releasing the abandoned rotation's COMMIT");
+    let rotated = blackbox::wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || read_keys_via(&own_admin),
+        |keys| keys.generation == 2,
+    );
+    assert_eq!(
+        rotated.generation, 2,
+        "expected the abandoned COMMIT to land after the hold was released"
+    );
+    assert_ne!(rotated.k1, initial.k1);
+    assert_ne!(rotated.k2, initial.k2);
+
+    let title = "after abandoned commit";
+    let call = own_execute(
+        "user",
+        &format!("INSERT INTO things (title) VALUES ('{title}')"),
+    );
+    let written = blackbox::wait::poll_until(
+        Duration::from_secs(20),
+        Duration::from_millis(200),
+        || send_own_call(&own, &alice, APP, &call, Duration::from_secs(15)),
+        |result| match result {
+            Ok(response) => !response_is_unavailable(response),
+            Err(_) => true,
+        },
+    );
+    let written = written.unwrap_or_else(|error| {
+        panic!("a runtime write after the abandoned commit got no answer: {error}")
+    });
+    assert_eq!(written.status, 200, "{}", written.describe());
+    let body = written.json();
+    assert!(
+        body["answers"][0]["ok"].is_object(),
+        "expected the runtime write after reconcile to run, got {body}"
+    );
+    assert_eq!(
+        own_admin
+            .value(&format!(
+                "SELECT count(*)::text FROM things WHERE title = {}",
+                literal(title)
+            ))
+            .as_deref(),
+        Some("1"),
+        "expected the reconciled write's row"
+    );
+    let left = blackbox::wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            own_admin
+                .value("SELECT count(*)::text FROM vm.outbox")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(-1)
+        },
+        |left| *left == 0,
+    );
+    assert_eq!(left, 0, "expected the reconciled write's history shipped");
+    let history_after = state
+        .value(&format!(
+            "SELECT count(*)::text FROM change_history WHERE application = {}",
+            literal(APP)
+        ))
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("expected a history count in {APP:?}"));
+    assert_eq!(
+        history_after,
+        history_before + 1,
+        "expected exactly one new history row after the abandoned commit"
+    );
+    let newest_title = state.value(&format!(
+        "SELECT new->>'title' FROM change_history
+          WHERE application = {} ORDER BY id DESC LIMIT 1",
+        literal(APP)
+    ));
+    assert_eq!(newest_title.as_deref(), Some(title));
+
+    let (emitted, records) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            (
+                own_admin.value("SELECT emitted::text FROM vm.key_rotations WHERE generation = 2"),
+                rotated_records(&own.vm),
+            )
+        },
+        |(emitted, records)| emitted.as_deref() == Some("true") && !records.is_empty(),
+    );
+    assert_eq!(
+        emitted.as_deref(),
+        Some("true"),
+        "reconciliation must mark the abandoned rotation's audit row emitted"
+    );
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["application"], APP);
+    assert_eq!(records[0]["by"], admin.id);
+    assert_eq!(records[0]["generation"], 2);
+    assert_eq!(
+        own_admin
+            .value("SELECT count(*)::text FROM vm.key_rotations")
+            .as_deref(),
+        Some("1")
+    );
+
+    let runtime_sql = session_on(&own_url, Some(runtime_role.as_str()));
+    assert_old_ctx_refused_on(&runtime_sql, &old_ctx);
+    assert_old_key_refused_in_new_write_transaction_on(&runtime_sql, &initial);
 }
