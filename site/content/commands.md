@@ -251,6 +251,18 @@ Options:
   -h, --help  Print help
 ```
 
+### `vibe retention`
+
+```text
+The retention period for future deletions: 30 days by default, and who set the period now
+
+Usage: vibe retention [OPTIONS]
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
 
 ## Running it on your computer
 
@@ -538,7 +550,7 @@ Delete an Application. Ask the Builder first.
 
 For every invocation, ask the Builder first and get explicit agreement for that deletion before repeating the exact name with --confirm. Serving stops immediately and the Application disappears from lists.
 
-Only a Platform administrator can restore it with vibe admin restore <application> before the 30-day retention period ends; restoration is unavailable through MCP. After 30 days, cleanup permanently removes the own database, Versions, static files and staged pieces, and the local hosted Git repository and its push records, including platform records of external Git pushes. External Git repositories themselves are untouched. Backups may still contain copies made before removal.
+Only a Platform administrator can restore it with vibe admin restore <application> within the 30-day retention period; the period is 30 days by default, and a Platform administrator can set another period for future deletions. Restoration is unavailable through MCP. When the retention period ends, cleanup permanently removes the own database, Versions, static files and staged pieces, and the local hosted Git repository and its push records, including platform records of external Git pushes. External Git repositories themselves are untouched. Backups may still contain copies made before removal.
 
 Usage: vibe delete [OPTIONS] <APPLICATION>
 
@@ -924,11 +936,12 @@ Commands:
   drift             Report shared database drift for all serving Versions, including disabled Applications
   disable           Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
   enable            Enable a disabled Application: it is served again by the Version that serves now
-  restore           Restore a deleted Application before its 30-day retention period ends
+  restore           Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions
   operation-log     Read the Operation log, newest page first, filtered
   outbound          Allow Applications to call a host, or stop allowing it: add, remove
   secret            Set or remove an Application Secret for one HTTPS destination
   limits            Set a limit of every request, or put it back to its default: set, reset
+  retention         Set the retention period for future deletions, or put it back to its default: set, reset
   resources         Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
   resource          Register a Resource, replace its logins, or change its description, owner and contact
   grant             Give a person, a Group or everyone signed in access to a Resource, or change its level
@@ -1128,7 +1141,7 @@ Options:
 ### `vibe admin restore`
 
 ```text
-Restore a deleted Application before its 30-day retention period ends
+Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions
 
 Usage: vibe admin restore [OPTIONS] <APPLICATION>
 
@@ -1298,6 +1311,49 @@ Usage: vibe admin limits reset [OPTIONS] <NAME>
 
 Arguments:
   <NAME>  The limit's name, as `vibe limits` lists them
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin retention`
+
+```text
+Set the retention period for future deletions, or put it back to its default: set, reset
+
+Usage: vibe admin retention <COMMAND>
+
+Commands:
+  set    Set the retention period, in whole days from 1 to 365, for future deletions
+  reset  Put the retention period back to its default, 30 days, for future deletions
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe admin retention set`
+
+```text
+Set the retention period, in whole days from 1 to 365, for future deletions
+
+Usage: vibe admin retention set [OPTIONS] <DAYS>
+
+Arguments:
+  <DAYS>  The whole number of days, from 1 to 365
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin retention reset`
+
+```text
+Put the retention period back to its default, 30 days, for future deletions
+
+Usage: vibe admin retention reset [OPTIONS]
 
 Options:
       --json  Print exactly one JSON object on standard output
@@ -1668,6 +1724,7 @@ Commands:
   secrets        List an Application's Secret names, destinations and schemes
   jobs           Run, schedule and manage your own Jobs
   limits         The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
+  retention      The retention period for future deletions: 30 days by default, and who set the period now
   applications   The Applications you contribute to and those shared with you: name, description, address, and which is which
   show           An Application: its address, serving Version, Contributors and whom it is shared with
   share          Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)

@@ -175,9 +175,10 @@ pub fn delete_with_days(api: &Api<'_>, name: &str, days: u64) -> Value {
     answer
 }
 
-/// The platform database's clock, in whole Unix seconds.
+/// The platform database's clock, in whole Unix seconds truncated down as
+/// `parse_rfc3339` truncates a time's fractional seconds.
 pub fn database_now_seconds(sql: &Sql) -> i64 {
-    sql.value("SELECT extract(epoch FROM now())::bigint::text")
+    sql.value("SELECT floor(extract(epoch FROM now()))::bigint::text")
         .unwrap_or_else(|| panic!("the platform database gave no time"))
         .parse()
         .unwrap_or_else(|_| panic!("the platform database's time is not whole seconds"))
@@ -193,11 +194,11 @@ pub fn application_expiry(sql: &Sql, name: &str) -> String {
     .unwrap_or_else(|| panic!("the platform database has no Application {name:?}"))
 }
 
-/// The expiration of `name` in whole Unix seconds; fails when it is null or
-/// there is no row.
+/// The expiration of `name` in whole Unix seconds truncated down as
+/// `parse_rfc3339` does; fails when it is null or there is no row.
 pub fn expiration_seconds(sql: &Sql, name: &str) -> i64 {
     sql.value(&format!(
-        "SELECT extract(epoch FROM expires_at)::bigint::text FROM applications WHERE name={} AND expires_at IS NOT NULL",
+        "SELECT floor(extract(epoch FROM expires_at))::bigint::text FROM applications WHERE name={} AND expires_at IS NOT NULL",
         literal(name)
     ))
     .unwrap_or_else(|| panic!("the platform database has no expiration for {name:?}"))

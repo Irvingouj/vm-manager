@@ -928,6 +928,7 @@ impl Installed {
             Records::NotKept
         };
         let limits = self.api().limits_shown();
+        let retention = self.api().retention_shown();
         admin_pages::installation(
             viewer,
             status,
@@ -941,6 +942,7 @@ impl Installed {
                 notice,
                 form,
                 limits: &limits,
+                retention: &retention,
             },
         )
     }

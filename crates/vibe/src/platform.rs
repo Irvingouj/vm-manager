@@ -66,6 +66,7 @@ struct Loaded<F> {
     storage: Arc<Storage>,
     administrators: Arc<Administrators>,
     limits: Arc<crate::limits::Installation>,
+    retention: Arc<crate::retention::Installation>,
 }
 
 struct Inputs<'a> {
@@ -131,6 +132,11 @@ impl Workers {
             let limits = crate::limits::Installation::load(Arc::clone(&database))
                 .await
                 .map_err(unreadable("the limits"))?;
+            let retention = Arc::new(
+                crate::retention::Installation::load(Arc::clone(&database))
+                    .await
+                    .map_err(unreadable("the retention period"))?,
+            );
             let current = Arc::clone(limits.current());
             let own = Arc::new(
                 OwnDatabases::load(
@@ -160,6 +166,7 @@ impl Workers {
                 Arc::clone(&own),
                 Arc::clone(&read_backs),
                 Arc::clone(&groups),
+                Arc::clone(&retention),
             )
             .await
             .map_err(unreadable("the Applications"))?;
@@ -197,6 +204,7 @@ impl Workers {
                 }),
                 administrators,
                 limits: Arc::new(limits),
+                retention,
             })
         })
         .await

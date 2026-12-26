@@ -469,8 +469,14 @@ A replacement that reuses a name starts with no old static files, an empty
 hosted Git repository at its own application-id URL, and cannot access old
 private files.
 
-The development default is 30 days. **Downtime and restoring a backup
-do not reset the deadline.** On startup, cleanup can resume immediately.
+The retention period is 30 days by default, and a Platform administrator
+can set another period for future deletions with
+`vibe admin retention set <days>` (`vibe admin retention reset` puts it
+back to the default); platform database step 31 adds the `retention` table
+for that setting, and a change never moves a deadline already stored. A
+deletion reads the period then in force when it begins. **Downtime and
+restoring a backup do not reset the deadline.** On startup, cleanup can
+resume immediately.
 At expiry restoration closes. When cleanup claims the Application it
 disables login and clears passwords for its own database roles. An open
 database connection can delay removal. The worker retries after failures

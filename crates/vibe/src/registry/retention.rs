@@ -7,15 +7,13 @@ use std::time::Duration;
 use super::memory::{DeleteOutcome, Deletion};
 use super::{ApplicationName, Decision, Registry};
 use crate::administrators::Approval;
-use crate::calendar::{Interval, Timestamp};
+use crate::calendar::Timestamp;
 use crate::hosted_git::{Cleanup, Removal};
 use crate::job_id::State;
 use crate::log;
 use crate::platform_db::{Client, DbError, FromRow, PendingWrite, Transaction, column};
 use crate::task::OwnedTask;
 use crate::user::User;
-
-const RETENTION: Interval = Interval(Duration::from_secs(30 * 24 * 60 * 60));
 
 impl Registry {
     pub(super) async fn delete(
@@ -24,6 +22,9 @@ impl Registry {
         user: &User,
         expected: i64,
     ) -> Result<Decision<Timestamp>, DbError> {
+        // The period this deletion reads, before its transaction: a change
+        // answered 200 orders later deletions, never one already under way.
+        let retention = self.retention.days().interval();
         let mut pending = PendingWrite::new(Arc::new(Deletion { id: expected }), |deletion| {
             self.deleted(name, deletion, DeleteOutcome::Unconfirmed);
         });
@@ -66,7 +67,7 @@ impl Registry {
                     .query_one(
                         "UPDATE applications SET expires_at=clock_timestamp() + $2::interval
                           WHERE id=$1 RETURNING expires_at",
-                        &[&writer.id(), &RETENTION],
+                        &[&writer.id(), &retention],
                     )
                     .await?;
                 let expires_at = column(&row, "expires_at")?;

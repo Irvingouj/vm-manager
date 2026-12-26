@@ -112,7 +112,9 @@ pub enum AdminCommand {
     /// Enable a disabled Application: it is served again by the Version
     /// that serves now.
     Enable(SwitchArgs),
-    /// Restore a deleted Application before its 30-day retention period ends.
+    /// Restore a deleted Application within its retention period: 30 days by
+    /// default, and a Platform administrator can set another period for
+    /// future deletions.
     Restore(SwitchArgs),
     /// Read the Operation log, newest page first, filtered.
     OperationLog(OperationLogArgs),
@@ -124,6 +126,9 @@ pub enum AdminCommand {
     /// Set a limit of every request, or put it back to its default: set,
     /// reset.
     Limits(super::limits::LimitsAdminArgs),
+    /// Set the retention period for future deletions, or put it back to its
+    /// default: set, reset.
+    Retention(super::retention::RetentionAdminArgs),
     /// Every Resource of the installation, a page at a time, or one by
     /// name: its logins (never their values), whether it is served, its
     /// Grants and its place.
@@ -726,6 +731,7 @@ impl AdminArgs {
             AdminCommand::Outbound(args) => args.dispatch(),
             AdminCommand::Secret(args) => args.dispatch(),
             AdminCommand::Limits(args) => args.dispatch(),
+            AdminCommand::Retention(args) => args.dispatch(),
             AdminCommand::Resources(args) => args.output.run(resources(&args)),
             AdminCommand::Resource(args) => args.dispatch(),
             AdminCommand::Grant(args) => args.output.run(grant(&args)),

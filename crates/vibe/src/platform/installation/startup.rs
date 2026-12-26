@@ -402,6 +402,7 @@ impl Ready<'_> {
             loaded.outbound,
             execution.secrets,
             loaded.limits,
+            loaded.retention,
             loaded.storage,
             execution.log,
             Arc::clone(&execution.applications.logs),

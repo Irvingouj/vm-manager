@@ -24,7 +24,7 @@ cmd() {
   for c in new docs check generate; do cmd "$c"; done
   cmd sdk; cmd sdk update
   sec "Resources"
-  for c in capabilities resources pull outbound secrets limits; do cmd "$c"; done
+  for c in capabilities resources pull outbound secrets limits retention; do cmd "$c"; done
   sec "Running it on your computer"
   cmd dev; cmd request; cmd local
   for c in operation-log change-history reset; do cmd local "$c"; done
@@ -46,6 +46,7 @@ cmd() {
   cmd admin outbound; cmd admin outbound add; cmd admin outbound remove
   cmd admin secret; cmd admin secret set; cmd admin secret remove
   cmd admin limits; cmd admin limits set; cmd admin limits reset
+  cmd admin retention; cmd admin retention set; cmd admin retention reset
   cmd admin resources; cmd admin resource
   for c in register logins edit location remove; do cmd admin resource "$c"; done
   for c in grant revoke grants; do cmd admin "$c"; done

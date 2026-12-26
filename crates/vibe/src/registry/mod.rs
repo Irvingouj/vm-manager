@@ -222,6 +222,8 @@ pub struct Registry {
     /// Who is in each Group of the platform (crate::administrators follows
     /// it): what an opening is decided with, taken at each request.
     groups: Arc<crate::platform_groups::GroupsMemory>,
+    /// The installation's retention period for future deletions, from memory.
+    retention: Arc<crate::retention::Installation>,
     /// What loads a bundle sent to be a Version (the runner, given once it is
     /// started by `platform`). Until then a Version cannot be loaded, and
     /// is not made ("A Version is never made unchecked").
@@ -317,6 +319,7 @@ impl Registry {
         own: Arc<OwnDatabases>,
         reading_back: Arc<Semaphore>,
         groups: Arc<crate::platform_groups::GroupsMemory>,
+        retention: Arc<crate::retention::Installation>,
     ) -> Result<Self, DbError> {
         let namespace = database
             .pool()
@@ -417,6 +420,7 @@ impl Registry {
             requests: Mutex::new(HashMap::new()),
             log_counts: Mutex::default(),
             groups,
+            retention,
             loader: std::sync::OnceLock::new(),
             git: crate::hosted_git::Repositories::default(),
             bindings: std::sync::OnceLock::new(),

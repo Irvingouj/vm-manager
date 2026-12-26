@@ -14,7 +14,12 @@ the deadline returned by the command.
 Before that deadline a Platform administrator can run
 `vibe admin restore <application>` outside MCP. Restoration preserves
 the previous disabled state and does not replay cancelled Jobs.
-The development default is 30 days from deletion. After expiry the
+The retention period is 30 days by default, and a Platform administrator
+can set another period for future deletions with
+`vibe admin retention set <days>` (`vibe admin retention reset` puts it
+back to the default); platform database step 31 adds the `retention` table
+for that setting, and a change never moves a deadline already stored. Each
+deletion stores the period in force when it begins. After expiry the
 platform removes the own database, Versions, static files and staged
 pieces, and the local hosted Git repository and the platform push records
 for that Application, including records of external Git pushes, before
@@ -24,8 +29,8 @@ retention policy. Isolated records and private files still take space in
 the installation and backups.
 
 Read the [upgrade and backup guidance](../../deploy/README.md#application-retention)
-before upgrading. The retention period and long-term handling of associated
-data are pending decisions in #199 and #198.
+before upgrading. Long-term handling of associated data remains a pending
+decision in #198.
 
 ## Deployment recovery and time limits
 

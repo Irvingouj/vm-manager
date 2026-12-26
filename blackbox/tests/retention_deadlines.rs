@@ -39,6 +39,11 @@ fn a_deletion_with_no_stored_setting_uses_the_30_day_default_from_platform_datab
         after + thirty,
         expires
     );
+    assert_eq!(
+        retention::expiration_seconds(&sql, "board"),
+        expires,
+        "the API and the platform database name the same deadline"
+    );
     retention::assert_default(&retention::read(&vm, &alice()));
 }
 
