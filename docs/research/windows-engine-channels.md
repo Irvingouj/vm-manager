@@ -1,6 +1,6 @@
 # Windows engine channels: parent server plus prelaunch client handle
 
-2026-12-26 · [The tool on Linux, macOS and Windows, installed as an npm package](https://github.com/Irvingouj/vm-manager/issues/40) · assessment of the engine IPC design for [ADR 0024](../adr/0024-each-applications-code-runs-in-a-process-of-its-own.md). Read against local commit `3f410d97`. No code, build, download or dependency change was made for this assessment.
+2026-12-26 · [The tool on Linux, macOS and Windows, installed as an npm package](https://github.com/Irvingouj/vm-manager/issues/40) · assessment of the engine IPC design for [ADR 0024](../adr/0024-each-applications-code-runs-in-a-process-of-its-own.md). Read against local commit `3f410d97`; the later scratch compile check is recorded below. No code, build, download or dependency change was made for the original assessment.
 
 **Read from source:** the [parent](../../crates/vibe/src/engine_processes/spawn.rs)
 and [engine](../../crates/engine/src/child.rs) currently use Unix socket pairs.
@@ -29,6 +29,60 @@ The intention is that another client winning the prelaunch race makes the parent
 - **Safe client open.** In the installed Rust 1.99.1 standard library, `OpenOptionsExt::custom_flags` and `security_qos_flags` are safe; `security_qos_flags` ORs `SECURITY_SQOS_PRESENT` automatically. `security_qos_flags` with `SECURITY_IDENTIFICATION` (or `SECURITY_ANONYMOUS`) limits how the server may impersonate the client; it does not authenticate the server or tighten its DACL. `File -> OwnedHandle` and `OwnedHandle -> Stdio` are safe conversions; standard-library process spawning duplicates the stdio handle as inheritable under its process-creation lock and closes its temporary copy after `CreateProcessW`. **Read from source/docs** ([`OpenOptionsExt`](https://doc.rust-lang.org/std/os/windows/fs/trait.OpenOptionsExt.html), [`Stdio`](https://doc.rust-lang.org/std/process/struct.Stdio.html), [`OwnedHandle`](https://doc.rust-lang.org/std/os/windows/io/struct.OwnedHandle.html), [std process Windows source](https://doc.rust-lang.org/src/std/sys/process/windows.rs.html)).
 - **IOCP ownership.** A Tokio `NamedPipeServer` is associated with the parent's IOCP when created. The child endpoint opened by `std::fs::OpenOptions` with `FILE_FLAG_OVERLAPPED` is overlapped but has no IOCP association yet; only the child's adoption through `interprocess` registers it with the child's Tokio IOCP. This is the right side of the boundary: Microsoft says an IOCP is associated with the creating process and is not shareable between processes, a handle remains associated with one IOCP until closed, and sharing an IOCP-associated handle by inheritance or `DuplicateHandle` is discouraged because duplicates generate completion notifications; a child cannot re-associate an already associated handle. **Read from docs/source** ([Microsoft `CreateIoCompletionPort`](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-createiocompletionport), [Tokio named pipes source](https://docs.rs/tokio/1.54.1/x86_64-pc-windows-msvc/src/tokio/net/windows/named_pipe.rs.html)).
 - **Child adoption and H2 transport.** `interprocess` 2.4.11 provides safe `TryFrom<OwnedHandle>` for its Tokio `PipeStream` and `DuplexPipeStream<Bytes>`, which implements async full-duplex `AsyncRead + AsyncWrite`; its conversion calls Tokio's named-pipe adoption internally, keeping unsafe out of our crate. Its handles require overlapped mode, which the prelaunch `FILE_FLAG_OVERLAPPED` open supplies. The existing bounded H2 builders/windows can remain unchanged. **Read from docs/source** ([`interprocess::os::windows::named_pipe::tokio::PipeStream`](https://docs.rs/interprocess/2.4.11/x86_64-pc-windows-msvc/interprocess/os/windows/named_pipe/tokio/struct.PipeStream.html), [Tokio adoption source](https://docs.rs/interprocess/latest/x86_64-pc-windows-msvc/src/interprocess/os/windows/named_pipe/tokio/stream/impl/handle.rs.html)). This still adds a dependency not in the lockfile (`interprocess`, with `widestring` and `recvmsg`; MSRV 1.75, 0BSD OR Apache-2.0).
+
+## Windows handle conversion and H2 type checks (2026-12-26)
+
+**Verified by cross-compilation on Linux at `4dbef426`:** a standalone
+library with `#![forbid(unsafe_code)]` passed
+`cargo check --offline --locked --target x86_64-pc-windows-msvc` with Rust
+1.99.1. No repository dependency or lockfile changed. We fetched public
+crates from crates.io into an isolated `CARGO_HOME`, then verified the
+downloaded `interprocess-2.4.11.crate` SHA-256
+`3224ab05fe77e9d2dc7bb73963d0f6fdcac2df6cbc2f40d4fae55920193a7e3b` against
+the sparse-index entry (<https://index.crates.io/in/te/interprocess>) and all
+34 cached `.crate` checksums against the standalone library's `Cargo.lock`.
+
+The library used workspace versions `bytes 1.12.1`, `h2 0.4.21`, `tokio
+1.54.1` and `windows-sys 0.61.2`, plus `interprocess 2.4.11` with its
+`tokio` feature. The standalone lock resolved Mio 1.2.6; the workspace
+uses Mio 1.2.4. The compiler checked these interfaces:
+
+- safe `OpenOptionsExt` open with `FILE_FLAG_OVERLAPPED` and
+  `SECURITY_IDENTIFICATION` → `File → OwnedHandle → Stdio::from`;
+- Tokio `ServerOptions::new().first_pipe_instance(true).max_instances(1)
+  .reject_remote_clients(true).create(..)`, the `NamedPipeServer::connect`
+  future, and child `Stdin`/`Stdout` `AsHandle::try_clone_to_owned`;
+- actual `interprocess` safe `TryFrom<OwnedHandle>` for
+  `DuplexPipeStream<pipe_mode::Bytes>` (`PipeStream<Bytes, Bytes>`) with
+  error type `FromHandleError`;
+- `AsyncRead + AsyncWrite + Send + Unpin` and boxing behind the product's
+  `Channel` trait shape (`engine_processes/spawn.rs`);
+- public `flush().await`, `poll_flush`, `assume_flushed`, `evade_limbo`,
+  `split`/`reunite`; source confirms `TryFrom<OwnedHandle>` starts
+  `NeedsFlushVal::Once` and adopted-stream `Drop` routes a dirty stream to
+  `linger_pool::linger_boxed`;
+- `h2 0.4.21` `handshake::<Adopted, Bytes>` on both client and server builders
+  using the exact bounded chain/constants from `crates/protocol/src/wire.rs`
+  at `4dbef426` (`STREAM_WINDOW`, `CONNECTION_WINDOW`, `DATA_FRAME_BUDGET`,
+  `REQUEST_STREAMS`, `PENDING_ACCEPT_RESETS`);
+- the child runtime builder shape `new_current_thread().enable_io()
+  .enable_time()` (the product currently enables time only).
+
+**Read from source — ownership on error remains unresolved.** The
+[conversion](https://docs.rs/interprocess/2.4.11/x86_64-pc-windows-msvc/src/interprocess/os/windows/named_pipe/tokio/stream/impl/handle.rs.html)
+returns an `OwnedHandle` in the error even if Tokio registration fails.
+[Tokio's constructor](https://docs.rs/tokio/1.54.1/x86_64-pc-windows-msvc/src/tokio/net/windows/named_pipe.rs.html)
+transfers ownership to Mio before registering the pipe. The error type
+alone cannot establish that the returned handle is still valid. Confirm
+single ownership on this failure path before adopting the dependency.
+
+**Not verified.** The check did not link or execute a Windows
+binary, open a pipe, perform H2 or child-spawn integration, or test native
+EOF/linger cleanup, IOCP registration, DACLs or standard-user behavior. The
+H2 check compiles the same builder chain in the scratch rather than the full
+`vibe-protocol` crate. `interprocess` contains internal `unsafe` (including
+Tokio's raw-handle adoption); only the scratch crate is `forbid(unsafe_code)`.
+All native Windows and process-integration limitations listed below remain.
 
 ## Residual limitations and blockers
 
