@@ -20,7 +20,7 @@ use blackbox::outbound_surface::DbProxy;
 use blackbox::own_database::{
     Own, OwnDatabase, assert_ok, comment_of, ident, literal, own_execute, own_query,
 };
-use blackbox::people::{administrator, alice};
+use blackbox::people::{administrator, alice, installer};
 use blackbox::postgres::{Platform, shared};
 use blackbox::scenario::Scenario;
 use blackbox::shared_database::token;
@@ -3057,5 +3057,403 @@ fn a_rotation_waiter_bound_refuses_excess_concurrent_rotations_immediately() {
         emitted_audits.as_deref(),
         Some("65"),
         "all 65 accepted rotations' audit rows must be marked emitted"
+    );
+}
+
+#[test]
+fn expiry_reports_a_pending_rotation_audit_backlog_before_releasing_the_name() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let admin = administrator();
+    direct_rotate_pending_audits(&db, &admin.id, 70);
+    let initial_rows = audit_rows_of(&db);
+    assert_eq!(initial_rows.len(), 70, "{initial_rows:?}");
+    assert!(
+        initial_rows.iter().all(|(_, _, emitted)| !*emitted),
+        "{initial_rows:?}"
+    );
+    assert!(
+        rotated_records(&own.vm).is_empty(),
+        "the program must not know of direct database rotations yet"
+    );
+
+    let restarted = stop(own).start();
+    let (startup_records, rows, pending) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            (
+                rotated_records(&restarted.vm),
+                audit_rows_of(&db),
+                pending_audit_generations(&db),
+            )
+        },
+        |(records, rows, pending)| {
+            records.len() >= 64
+                && records.iter().any(|record| record["generation"] == 2)
+                && rows
+                    .iter()
+                    .any(|(generation, _, emitted)| *generation == 2 && *emitted)
+                && pending.len() <= 6
+                && rows.iter().filter(|(_, _, emitted)| *emitted).count() >= 64
+        },
+    );
+    assert_eq!(startup_records.len(), 64, "{startup_records:?}");
+    assert_eq!(
+        record_generations(&startup_records),
+        (2_i64..=65).collect::<Vec<_>>()
+    );
+    for record in &startup_records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_eq!(rows.len(), 70, "{rows:?}");
+    assert_eq!(pending, (66_i64..=71).collect::<Vec<_>>());
+
+    let application_row = format!("SELECT 1 FROM applications WHERE name={}", literal(APP));
+    let old_database = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&db.name)
+    );
+    admin::delete(&restarted.api(), APP);
+    let guard = db.superuser();
+    let vm = admin::restart_after_expiry(restarted.vm, APP);
+    let platform = admin::platform_sql(&vm);
+    let (expiry_records, expiry_rows) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || (rotated_records(&vm), audit_rows_of(&db)),
+        |(records, rows)| {
+            let logged = record_generations(records);
+            (66_i64..=71).all(|generation| logged.contains(&generation))
+                && rows
+                    .iter()
+                    .filter(|(generation, _, emitted)| (66..=71).contains(generation) && *emitted)
+                    .count()
+                    == 6
+        },
+    );
+    assert_eq!(expiry_records.len(), 6, "{expiry_records:?}");
+    assert_eq!(
+        record_generations(&expiry_records),
+        (66_i64..=71).collect::<Vec<_>>()
+    );
+    for record in &expiry_records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_eq!(expiry_rows.len(), 70, "{expiry_rows:?}");
+    assert!(
+        expiry_rows
+            .iter()
+            .all(|(_, by, emitted)| *emitted && by == &admin.id),
+        "{expiry_rows:?}"
+    );
+    assert!(
+        platform.value(&application_row).is_some(),
+        "cleanup released the name while the guard kept the own database"
+    );
+    drop(guard);
+    let (released, records_at_release) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            let released = platform.value(&application_row).is_none()
+                && platform.value(&old_database).is_none();
+            (released, rotated_records(&vm))
+        },
+        |(released, _)| *released,
+    );
+    assert!(released, "the expired Application's name was not released");
+    assert_eq!(records_at_release.len(), 6, "{records_at_release:?}");
+    assert_eq!(
+        record_generations(&records_at_release),
+        (66_i64..=71).collect::<Vec<_>>()
+    );
+    for record in &records_at_release {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    let all: Vec<i64> = record_generations(&startup_records)
+        .into_iter()
+        .chain(record_generations(&records_at_release))
+        .collect();
+    assert_eq!(all, (2_i64..=71).collect::<Vec<_>>());
+
+    drop(platform);
+    let restarted_again = vm.restart();
+    assert!(
+        rotated_records(&restarted_again).is_empty(),
+        "every rotation audit was already emitted before release"
+    );
+}
+
+#[test]
+fn cleanup_audits_a_rotation_committed_after_the_first_drain_before_release() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let admin = administrator();
+    direct_rotate_pending_audits(&db, &admin.id, 1);
+
+    let writer = db.superuser();
+    writer.batch("BEGIN");
+    let late_generation = writer
+        .value(&format!(
+            "SELECT generation::text FROM vm.rotate_keys({})",
+            literal(&admin.id)
+        ))
+        .unwrap_or_else(|| panic!("expected vm.rotate_keys to answer a generation"));
+    assert_eq!(late_generation, "3");
+    let visible = audit_rows_of(&db);
+    assert_eq!(
+        visible,
+        vec![(2, admin.id.clone(), false)],
+        "the late rotation must still be uncommitted: {visible:?}"
+    );
+
+    let application_row = format!("SELECT 1 FROM applications WHERE name={}", literal(APP));
+    let old_database = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&db.name)
+    );
+    admin::delete(&own.api(), APP);
+    let vm = admin::restart_after_expiry(own.vm, APP);
+    let platform = admin::platform_sql(&vm);
+    let (first_drain, drained_rows) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || (rotated_records(&vm), audit_rows_of(&db)),
+        |(records, rows)| {
+            records.iter().any(|record| record["generation"] == 2)
+                && rows
+                    .iter()
+                    .any(|(generation, _, emitted)| *generation == 2 && *emitted)
+        },
+    );
+    assert_eq!(record_generations(&first_drain), vec![2], "{first_drain:?}");
+    assert_eq!(first_drain[0]["application"], APP);
+    assert_eq!(first_drain[0]["by"], admin.id);
+    assert_eq!(
+        drained_rows,
+        vec![(2, admin.id.clone(), true)],
+        "the first cleanup drain must emit and mark generation 2 while generation 3 is uncommitted"
+    );
+    assert!(
+        platform.value(&application_row).is_some(),
+        "cleanup released the name while a late rotation was still open"
+    );
+    assert_api_error(
+        &vm.api_as(&installer()).create_application(APP),
+        409,
+        "name-taken",
+    );
+    assert_api_error(
+        &vm.api_as(&administrator())
+            .post(&admin::restoration(APP), &json!({})),
+        404,
+        "not-found",
+    );
+    assert!(
+        platform.value(&old_database).is_some(),
+        "cleanup dropped the own database while a writer was still open"
+    );
+
+    writer.batch("COMMIT");
+    drop(writer);
+    let (released, records_at_release) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            let released = platform.value(&application_row).is_none()
+                && platform.value(&old_database).is_none();
+            (released, rotated_records(&vm))
+        },
+        |(released, _)| *released,
+    );
+    assert!(released, "the expired Application's name was not released");
+    assert_eq!(
+        record_generations(&records_at_release),
+        vec![2, 3],
+        "{records_at_release:?}"
+    );
+    for record in &records_at_release {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    drop(platform);
+    let restarted_again = vm.restart();
+    assert!(
+        rotated_records(&restarted_again).is_empty(),
+        "audits were already emitted before release"
+    );
+}
+
+#[test]
+fn a_failed_rotation_audit_mark_keeps_the_name_reserved_until_a_retry_succeeds() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let admin = administrator();
+    direct_rotate_pending_audits(&db, &admin.id, 2);
+    let application_row = format!("SELECT 1 FROM applications WHERE name={}", literal(APP));
+    let old_database = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&db.name)
+    );
+    db.superuser().batch(
+        "CREATE SEQUENCE public.fixture_audit_mark_attempts;
+         CREATE FUNCTION public.reject_audit_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF OLD.generation = 2 THEN
+             PERFORM nextval('public.fixture_audit_mark_attempts');
+             RAISE EXCEPTION 'test blocks marking generation 2 emitted';
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER reject_audit_mark BEFORE UPDATE ON vm.key_rotations
+         FOR EACH ROW EXECUTE FUNCTION public.reject_audit_mark();",
+    );
+
+    let guard = db.superuser();
+    admin::delete(&own.api(), APP);
+    let vm = admin::restart_after_expiry(own.vm, APP);
+    let platform = admin::platform_sql(&vm);
+    let observer = db.superuser();
+    let (failed_records, failed_rows, failed_attempt) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            let attempted =
+                observer.value("SELECT is_called::text FROM public.fixture_audit_mark_attempts");
+            (rotated_records(&vm), audit_rows_of(&db), attempted)
+        },
+        |(records, rows, attempted)| {
+            records.iter().any(|record| record["generation"] == 2)
+                && rows
+                    .iter()
+                    .any(|(generation, _, emitted)| *generation == 2 && !*emitted)
+                && attempted.as_deref() == Some("true")
+        },
+    );
+    assert_eq!(
+        failed_attempt.as_deref(),
+        Some("true"),
+        "the fixture must have attempted and rejected marking generation 2"
+    );
+    assert!(!failed_records.is_empty(), "{failed_records:?}");
+    assert!(
+        failed_records
+            .iter()
+            .all(|record| record["generation"] == 2),
+        "a failed mark must stop the turn at generation 2: {failed_records:?}"
+    );
+    for record in &failed_records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_eq!(
+        failed_rows,
+        vec![(2, admin.id.clone(), false), (3, admin.id.clone(), false)],
+        "{failed_rows:?}"
+    );
+    assert!(
+        platform.value(&application_row).is_some(),
+        "a failed audit mark released the name"
+    );
+    assert_api_error(
+        &vm.api_as(&installer()).create_application(APP),
+        409,
+        "name-taken",
+    );
+    assert_api_error(
+        &vm.api_as(&administrator())
+            .post(&admin::restoration(APP), &json!({})),
+        404,
+        "not-found",
+    );
+    assert!(
+        platform.value(&old_database).is_some(),
+        "a failed audit mark dropped the own database"
+    );
+
+    observer.batch(
+        "DROP TRIGGER reject_audit_mark ON vm.key_rotations;
+         DROP FUNCTION public.reject_audit_mark();
+         DROP SEQUENCE public.fixture_audit_mark_attempts;",
+    );
+    drop(observer);
+    let (retry_records, retry_rows) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || (rotated_records(&vm), audit_rows_of(&db)),
+        |(records, rows)| {
+            records
+                .iter()
+                .filter(|record| record["generation"] == 2)
+                .count()
+                >= 2
+                && records.iter().any(|record| record["generation"] == 3)
+                && rows
+                    .iter()
+                    .any(|(generation, _, emitted)| *generation == 2 && *emitted)
+                && rows
+                    .iter()
+                    .any(|(generation, _, emitted)| *generation == 3 && *emitted)
+        },
+    );
+    assert_eq!(
+        retry_rows,
+        vec![(2, admin.id.clone(), true), (3, admin.id.clone(), true)],
+        "{retry_rows:?}"
+    );
+    let retry_generations = record_generations(&retry_records);
+    assert!(
+        retry_generations.len() >= 3,
+        "the retried turn must repeat generation 2 and then report generation 3: {retry_records:?}"
+    );
+    assert_eq!(retry_generations.first().copied(), Some(2));
+    assert_eq!(retry_generations.last().copied(), Some(3));
+    assert!(
+        retry_generations.windows(2).all(|pair| pair[0] <= pair[1]),
+        "cleanup must report pending generations in generation order: {retry_generations:?}"
+    );
+    for record in &retry_records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+
+    drop(guard);
+    let (released, records_at_release) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            let released = platform.value(&application_row).is_none()
+                && platform.value(&old_database).is_none();
+            (released, rotated_records(&vm))
+        },
+        |(released, _)| *released,
+    );
+    assert!(released, "the expired Application's name was not released");
+    let generations = record_generations(&records_at_release);
+    assert!(
+        generations.len() >= 3,
+        "the retried turn must repeat generation 2 and then report generation 3: {records_at_release:?}"
+    );
+    assert_eq!(generations.first().copied(), Some(2));
+    assert_eq!(generations.last().copied(), Some(3));
+    assert!(
+        generations.windows(2).all(|pair| pair[0] <= pair[1]),
+        "cleanup must report pending generations in generation order: {generations:?}"
+    );
+    assert!(generations.contains(&2));
+    assert!(generations.contains(&3));
+    for record in &records_at_release {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    drop(platform);
+    let restarted_again = vm.restart();
+    assert!(
+        rotated_records(&restarted_again).is_empty(),
+        "every committed generation was already emitted before release"
     );
 }
