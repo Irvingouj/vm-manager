@@ -664,39 +664,36 @@ impl PrivateRoot {
         }
     }
 
-    /// Whether one private Storage operation may proceed: when bound,
-    /// the configured root must be usable and carry the matching marker;
-    /// when not bound yet, the root is bound on this first use.
-    pub(crate) async fn ready_for_operation(&self, application: &ApplicationName) -> bool {
-        let Some(root) = self.root.as_ref() else {
-            return false;
-        };
+    /// The opened and verified private base for one private Storage
+    /// operation, or `None` when the configured root cannot be used now;
+    /// the base's descriptors stay pinned for the whole operation. When
+    /// not bound yet, the marker is published and the binding recorded
+    /// first.
+    pub(crate) async fn ready_for_operation(
+        &self,
+        application: &ApplicationName,
+    ) -> Option<Arc<directory::PrivateBase>> {
+        let root = self.root.as_ref()?;
         let bound = self
             .database
             .pool()
             .run(async |client| binding_row(client).await)
-            .await;
-        match bound {
-            Ok(true) => {
-                root.verify_bound(&self.files, &self.marker, Some(application))
-                    .await
-            }
-            Ok(false) => match root
-                .bind_for_use(&self.files, &self.marker, application)
-                .await
-            {
-                directory::PrivateBinding::Bound => self
-                    .database
-                    .pool()
-                    .run(async |client| record_binding(client).await)
-                    .await
-                    .is_ok(),
-                directory::PrivateBinding::Unused
-                | directory::PrivateBinding::Missing
-                | directory::PrivateBinding::Refused => false,
-            },
-            Err(_) => false,
+            .await
+            .ok()?;
+        if bound {
+            return root
+                .open_bound_base(&self.files, &self.marker, Some(application))
+                .await;
         }
+        let base = root
+            .bind_for_use(&self.files, &self.marker, application)
+            .await?;
+        self.database
+            .pool()
+            .run(async |client| record_binding(client).await)
+            .await
+            .ok()?;
+        Some(base)
     }
 
     /// Whether expiry cleanup has removed this Application's private
@@ -720,12 +717,12 @@ impl PrivateRoot {
                 .await);
         }
         match root.bind_for_cleanup(&self.files, &self.marker).await {
-            directory::PrivateBinding::Unused | directory::PrivateBinding::Missing => Ok(true),
-            directory::PrivateBinding::Refused => Ok(false),
-            directory::PrivateBinding::Bound => {
+            directory::CleanupBinding::Unused | directory::CleanupBinding::Missing => Ok(true),
+            directory::CleanupBinding::Refused => Ok(false),
+            directory::CleanupBinding::Bound(base) => {
                 record_binding(transaction).await?;
                 Ok(root
-                    .remove_bound_private(&self.files, &self.marker, application, id)
+                    .remove_private_on(&self.files, base, &self.marker, application, id)
                     .await)
             }
         }

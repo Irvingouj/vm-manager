@@ -394,7 +394,7 @@ impl StorageWork {
                 },
             },
         };
-        if matches!(&self.audit.target, On::Private(_)) {
+        let private_base = if matches!(&self.audit.target, On::Private(_)) {
             let deadline = tokio::time::Instant::from_std(self.until.deadline());
             let ready = tokio::time::timeout_at(
                 deadline,
@@ -403,18 +403,25 @@ impl StorageWork {
                     .ready_for_operation(self.audit.in_flight.facts.application()),
             )
             .await;
-            if !matches!(ready, Ok(true)) {
-                self.audit
-                    .finish(
-                        id,
-                        &failed_ending(FailureKind::Unavailable.word(), elapsed()),
-                    )
-                    .await;
-                return Failed::unavailable().into();
+            match ready {
+                Ok(Some(base)) => Some(base),
+                _ => {
+                    self.audit
+                        .finish(
+                            id,
+                            &failed_ending(FailureKind::Unavailable.word(), elapsed()),
+                        )
+                        .await;
+                    return Failed::unavailable().into();
+                }
             }
-        }
+        } else {
+            None
+        };
         let backend = match &self.audit.target {
-            On::Private(namespace) => FileBackend::private(&self.storage, namespace),
+            On::Private(namespace) => private_base
+                .as_ref()
+                .map(|base| FileBackend::private(&self.storage, base, namespace)),
             On::Resource {
                 resource: Some(resource),
                 ..

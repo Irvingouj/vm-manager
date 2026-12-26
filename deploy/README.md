@@ -350,9 +350,11 @@ mkdir -p storage && sudo chown 65532:65532 storage
 ```
 
 Private Storage needs only the writable root. The platform creates its own
-directories there on demand. `ctx.app().ownStorage()` lets Application code
-decide who can use a file. `ctx.user().ownStorage()` isolates files by both
-Application and User. Neither requires a Resource or a Grant. Keep the entire
+directories there on demand. Application private Storage uses
+`ctx.app().ownStorage()` only and lets Application code decide who can use
+a file; there is no built-in User Storage. It requires no Resource or Grant.
+Files shared across Applications use a Storage Resource with Grants. Old
+User-scoped files remain on disk untouched and unreachable. Keep the entire
 tree, including hidden directories, when moving or backing up Storage.
 The root-level `.vibe-staging/private-v1/` holds persistent private files.
 Do not treat it as temporary upload data or exclude it from backups.
@@ -470,9 +472,11 @@ request and repeat the pull once the database is available.
 Platform database step 29 adds deletion deadlines and binds Jobs and
 sign-in codes to Application ids. Allow time for startup to update existing
 rows and build indexes. Existing Applications keep their private Storage
-directories. New Applications use their own id for Application files and
-that id together with the signed-in User's id for User files. Reusing a
-name gives access to neither set of old files, even for the same User.
+directories, including legacy name-based namespaces from before step 29.
+New Applications use their own id for Application private files. There is
+no built-in User Storage; old User-scoped files remain on disk untouched
+and unreachable. Reusing a name gives a replacement Application access to
+none of the old Application private files.
 
 Ask the Contributor for the exact name and the `expires_at` value from
 `vibe delete --json`. Deleted Applications disappear from all lists.

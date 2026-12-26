@@ -4,7 +4,7 @@
 //! decides anything (an expiry, a validity) may take 0 for such a clock:
 //! it takes the error and refuses.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The system clock reads a time before 1970-01-01 (or one too far after it
 /// to count).
@@ -38,6 +38,20 @@ pub fn unix_seconds_of(time: SystemTime) -> Option<i64> {
             .ok()?
             .checked_neg(),
     }
+}
+
+/// A file's modification time from its `st_mtime` seconds and
+/// `st_mtime_nsec` nanoseconds: `None` for a malformed or overflowing pair
+/// rather than a time near the epoch that would look stale.
+pub(crate) fn unix_time_of(seconds: i64, nanos: u64) -> Option<SystemTime> {
+    let seconds = u64::try_from(seconds).ok()?;
+    let nanos = u32::try_from(nanos).ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let offset =
+        Duration::from_secs(seconds).checked_add(Duration::from_nanos(u64::from(nanos)))?;
+    UNIX_EPOCH.checked_add(offset)
 }
 
 #[cfg(test)]

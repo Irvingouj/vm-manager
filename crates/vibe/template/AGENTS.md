@@ -41,7 +41,7 @@ Keep `manifest.ts` a plain literal. Each shared operation needs both a declarati
 
 Use `ctx.user().id` and `ctx.user().groups` for the signed-in User. Query shared tables with Drizzle through `ctx.user().db(name)`. Use `ctx.user().ownDb()` or `ctx.app().ownDb()` for Application data. Enforce access in handlers.
 
-Private files: `ctx.user().ownStorage()` isolates Users; `ctx.app().ownStorage()` shares across this Application, so check access. Neither needs a Grant. For shared Storage declare `kind: "storage"`, run `vibe pull` and use `ctx.user().storage(name)`. Local shared files go in `.vibe/local/storage/<name>/`.
+Private files: Application private Storage uses `ctx.app().ownStorage()` only; there is no built-in User Storage. It needs no Grant, and because its Users share it, check access in your handlers. Old User-scoped files remain on disk untouched and unreachable. Files shared across Applications use a Storage Resource: declare `kind: "storage"`, run `vibe pull` and use `ctx.user().storage(name)` with Grants. Local shared files go in `.vibe/local/storage/<name>/`.
 
 Separate key segments with `/`; no leading `/` or `..`. `get` and `head` return `null` for a missing file. Download a stream with `new Response(file.body)` and upload with `put(key, request.body)` (5 GiB maximum). Use `text()`, `json()` or `arrayBuffer()` only for small files. Use `files.serve(request, key)` for Range requests and `get(key, { range })` for partial reads.
 

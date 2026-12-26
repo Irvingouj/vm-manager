@@ -127,20 +127,54 @@ const PRIVATE_MARKER_BYTES: usize = 64;
 /// file threads.
 const PRIVATE_ROOT_WAIT: Duration = Duration::from_secs(3);
 
-/// What binding a configured storage root to this installation came to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrivateBinding {
-    /// The root is usable and its portable marker matches (written if it
-    /// was absent on the first use).
-    Bound,
-    /// Cleanup only: the root is usable and has no reserved private
-    /// subtree yet, so it never held private files.
+/// What binding a configured storage root for expiry cleanup came to.
+/// `Bound` carries the verified base opened once for the marker check and
+/// the removal that follows it.
+pub(crate) enum CleanupBinding {
+    Bound(Arc<PrivateBase>),
     Unused,
-    /// Cleanup only: the configured root path is not there.
     Missing,
-    /// The root cannot be used, its marker differs, or a step failed; the
-    /// marker is never overwritten and the root is not adopted.
     Refused,
+}
+
+/// A configured storage root and its reserved private base, opened and
+/// verified together and pinned for one operation or cleanup turn. Every
+/// private directory and marker check is reached through these
+/// descriptors, never by opening the configured path again.
+pub(crate) struct PrivateBase {
+    root: Opened,
+    base: Opened,
+    source: Arc<Root>,
+}
+
+impl PrivateBase {
+    fn namespace(&self, namespace: &Namespace) -> Result<Arc<Opened>, Failure> {
+        if self.root.dev != self.base.dev {
+            return Err(Failure::Unavailable);
+        }
+        private_child(&self.base, namespace.as_str()).map(Arc::new)
+    }
+
+    fn marker_state(&self, marker: &str) -> MarkerState {
+        if self.root.dev != self.base.dev {
+            return MarkerState::Differs;
+        }
+        marker_state(self.base.fd.as_fd(), marker)
+    }
+
+    fn publish_marker(&self, marker: &str) -> bool {
+        write_private_marker(self.base.fd.as_fd(), marker)
+    }
+
+    fn staging(&self) -> Result<OwnedFd, Failure> {
+        // One staging area outside all key spaces. Only the first private
+        // put sweeps crash debris; empty_staging also skips every
+        // concurrent put bearing this process's mark.
+        if !self.source.swept.swap(true, Ordering::Relaxed) {
+            empty_staging(&self.base);
+        }
+        staging(&self.base)
+    }
 }
 
 /// How the stored private root path is opened for one operation.
@@ -152,11 +186,34 @@ enum RootLookup {
     LocalOnUse,
 }
 
+/// Whether opening the reserved private base may make its folders.
+#[derive(Clone, Copy)]
+enum ReservedBaseOpen {
+    Existing,
+    Create,
+}
+
 /// Whether binding is for a private operation or for expiry cleanup.
 #[derive(Clone, Copy)]
 enum BindMode {
     Use,
     Cleanup,
+}
+
+/// What binding a configured root came to, carrying the opened base when
+/// it bound.
+enum BindResult {
+    Bound(Arc<PrivateBase>),
+    Unused,
+    Missing,
+    Refused,
+}
+
+/// What opening the configured root and its reserved private base found.
+enum RelativeBase {
+    Present(PrivateBase),
+    Unused,
+    Missing,
 }
 
 /// What the marker file at the reserved place holds.
@@ -538,15 +595,10 @@ pub(crate) struct FileBackend {
 enum Origin {
     Shared(Arc<Inner>),
     Private {
-        root: Arc<Root>,
+        base: Arc<PrivateBase>,
         namespace: Namespace,
-        opened: OnceLock<Result<PrivateDirs, Failure>>,
+        opened: OnceLock<Result<Arc<Opened>, Failure>>,
     },
-}
-
-struct PrivateDirs {
-    base: Opened,
-    files: Arc<Opened>,
 }
 
 impl Origin {
@@ -554,48 +606,41 @@ impl Origin {
         match self {
             Self::Shared(inner) => inner.opened(),
             Self::Private {
-                root,
+                base,
                 namespace,
                 opened,
-            } => opened
-                .get_or_init(|| root.private(namespace))
-                .as_ref()
-                .map(|dirs| Arc::clone(&dirs.files))
-                .map_err(|failure| *failure),
+            } => match opened.get_or_init(|| base.namespace(namespace)) {
+                Ok(directory) => Ok(Arc::clone(directory)),
+                Err(failure) => Err(*failure),
+            },
         }
     }
 
     fn staging(&self) -> Result<OwnedFd, Failure> {
-        let directory = self.opened()?;
         match self {
-            Self::Shared(_) => staging(&directory),
-            Self::Private { root, opened, .. } => {
-                let dirs = opened
-                    .get()
-                    .and_then(|result| result.as_ref().ok())
-                    .ok_or(Failure::Unavailable)?;
-                // One staging area outside all key spaces. Only the first
-                // private put sweeps crash debris; empty_staging also skips
-                // every concurrent put bearing this process's mark.
-                if !root.swept.swap(true, Ordering::Relaxed) {
-                    empty_staging(&dirs.base);
-                }
-                staging(&dirs.base)
+            Self::Shared(inner) => {
+                let opened = inner.opened()?;
+                staging(&opened)
             }
+            Self::Private { base, .. } => base.staging(),
         }
     }
 }
 
 impl FileBackend {
-    pub(crate) fn private(storage: &super::Storage, namespace: &Namespace) -> Option<Self> {
-        Some(Self {
+    pub(crate) fn private(
+        storage: &super::Storage,
+        base: &Arc<PrivateBase>,
+        namespace: &Namespace,
+    ) -> Self {
+        Self {
             inner: Arc::new(Origin::Private {
-                root: Arc::clone(storage.root.as_ref()?),
+                base: Arc::clone(base),
                 namespace: Namespace(Arc::clone(&namespace.0)),
                 opened: OnceLock::new(),
             }),
             files: Arc::clone(&storage.files),
-        })
+        }
     }
 
     /// Runs `job` on a file thread with the directory opened, within
@@ -2454,8 +2499,10 @@ fn ensure_subdir(parent: BorrowedFd<'_>, dev: Dev, name: &str) -> rustix::io::Re
 }
 
 /// Whether the portable marker in `base` is absent, matches `marker`
-/// exactly, or is anything else.
-fn marker_state(base: &OwnedFd, marker: &str) -> MarkerState {
+/// exactly, or is anything else. Opened without blocking first, so a FIFO
+/// or device at the marker's name is refused without holding a file
+/// thread, and classified by `fstat` before a byte is read.
+fn marker_state(base: BorrowedFd<'_>, marker: &str) -> MarkerState {
     let wanted = marker.as_bytes();
     if wanted.len() != PRIVATE_MARKER_BYTES {
         return MarkerState::Differs;
@@ -2463,7 +2510,7 @@ fn marker_state(base: &OwnedFd, marker: &str) -> MarkerState {
     let fd = match rustix::fs::openat(
         base,
         PRIVATE_MARKER,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -2492,31 +2539,21 @@ fn marker_state(base: &OwnedFd, marker: &str) -> MarkerState {
     }
 }
 
-/// Writes `marker` into `base` when absent; an existing marker is never
-/// overwritten and only a matching one is accepted. A write that failed
-/// removes the partial file it made.
-fn write_private_marker(base: &OwnedFd, marker: &str) -> bool {
-    let fd = match rustix::fs::openat(
-        base,
-        PRIVATE_MARKER,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(FILE_MODE),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::EXIST) => return marker_state(base, marker) == MarkerState::Matches,
-        Err(_) => return false,
-    };
-    let mut file = std::fs::File::from(fd);
-    let written = file
-        .write_all(marker.as_bytes())
-        .and_then(|()| file.sync_all())
-        .is_ok();
-    drop(file);
-    if !written {
-        rustix::fs::unlinkat(base, PRIVATE_MARKER, AtFlags::empty()).ok();
+/// Publishes `marker` into `base` atomically and without replacing any
+/// existing entry. A target that appeared meanwhile is accepted only when
+/// it already holds the same marker. A crashed or failed write leaves only
+/// a stale temporary that the next attempt clears.
+fn write_private_marker(base: BorrowedFd<'_>, marker: &str) -> bool {
+    if marker.len() != PRIVATE_MARKER_BYTES {
         return false;
     }
-    rustix::fs::fsync(base).is_ok()
+    match disk::write_new_atomic_at(base, PRIVATE_MARKER, marker.as_bytes(), Some(FILE_MODE)) {
+        Ok(()) => true,
+        Err(disk::WriteNew::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            marker_state(base, marker) == MarkerState::Matches
+        }
+        Err(_) => false,
+    }
 }
 
 /// Removes one namespace directory beneath the verified private base.
@@ -2526,7 +2563,7 @@ fn remove_namespace_at(
     base: &OwnedFd,
     namespace: &str,
     remaining: &mut usize,
-    deadline: Instant,
+    until: &Until,
 ) -> rustix::io::Result<bool> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let target = match rustix::fs::openat(base, namespace, flags, Mode::empty()) {
@@ -2534,7 +2571,7 @@ fn remove_namespace_at(
         Err(Errno::NOENT) => return Ok(true),
         Err(error) => return Err(error),
     };
-    if !remove_contents(&target, SEGMENTS + 1, remaining, deadline)? {
+    if !remove_contents(&target, SEGMENTS + 1, remaining, until)? {
         return Ok(false);
     }
     drop(target);
@@ -2559,13 +2596,13 @@ fn remove_contents(
     dir: &OwnedFd,
     depth: usize,
     remaining: &mut usize,
-    deadline: Instant,
+    until: &Until,
 ) -> rustix::io::Result<bool> {
     if depth == 0 {
         return Err(Errno::INVAL);
     }
     for entry in Dir::read_from(dir)? {
-        if Instant::now() >= deadline || *remaining == 0 {
+        if until.over() || *remaining == 0 {
             return Ok(false);
         }
         let entry = entry?;
@@ -2586,7 +2623,7 @@ fn remove_contents(
                 Err(Errno::NOENT) => continue,
                 Err(error) => return Err(error),
             };
-            let done = remove_contents(&child, depth - 1, remaining, deadline)?;
+            let done = remove_contents(&child, depth - 1, remaining, until)?;
             drop(child);
             if !done {
                 return Ok(false);
@@ -2641,6 +2678,23 @@ impl Drop for HeldPath {
     fn drop(&mut self) {
         self.root.claims.lock().retain(|claim| claim.id != self.id);
     }
+}
+
+/// Removes both private namespaces of an Application on one opened and
+/// verified base within one removal turn's entry and time bounds.
+fn remove_namespaces_before(base: &PrivateBase, marker: &str, namespaces: &[Namespace; 2]) -> bool {
+    if base.marker_state(marker) != MarkerState::Matches {
+        return false;
+    }
+    let until = Until::new(Instant::now() + PRIVATE_REMOVE_TURN);
+    let mut remaining = PRIVATE_REMOVE_ENTRIES;
+    for namespace in namespaces {
+        match remove_namespace_at(&base.base.fd, namespace.as_str(), &mut remaining, &until) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return false,
+        }
+    }
+    true
 }
 
 impl Root {
@@ -2825,39 +2879,80 @@ impl Root {
         })
     }
 
-    /// Walk even the root itself without following links. Only the final
-    /// local `storage` folder may be created; an installation never makes
-    /// its configured root. STAGING is already forbidden in registrations,
-    /// including before private Storage existed. Use it only at root level.
-    fn private(&self, namespace: &Namespace) -> Result<PrivateDirs, Failure> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut fd = rustix::fs::openat(CWD, "/", flags, Mode::empty()).map_err(failure)?;
-        for (index, segment) in self.segments.iter().enumerate() {
-            if matches!(self.kind, RootKind::Local) && index + 1 == self.segments.len() {
-                make_private(&fd, segment)?;
+    /// Walk the configured root without following links, opening the
+    /// reserved private subtree beneath it. `reserved` creates the final
+    /// local `storage` folder when this is a local run, and the reserved
+    /// staging and private base folders for the first private use. A
+    /// missing root or reserved folder is `Missing` or `Unused`, never an
+    /// error. The root and base descriptors stay open together in the
+    /// returned [`PrivateBase`].
+    fn open_reserved(
+        self: &Arc<Self>,
+        lookup: RootLookup,
+        reserved_open: ReservedBaseOpen,
+    ) -> rustix::io::Result<RelativeBase> {
+        let Some(root) = self.open_root(lookup)? else {
+            return Ok(RelativeBase::Missing);
+        };
+        let staging = if matches!(reserved_open, ReservedBaseOpen::Create) {
+            ensure_subdir(root.fd.as_fd(), root.dev, STAGING)?
+        } else {
+            match open_subdir(root.fd.as_fd(), STAGING, root.dev)? {
+                Some(fd) => fd,
+                None => return Ok(RelativeBase::Unused),
             }
-            fd =
-                rustix::fs::openat(&fd, segment.as_str(), flags, Mode::empty()).map_err(failure)?;
+        };
+        let base_fd = if matches!(reserved_open, ReservedBaseOpen::Create) {
+            ensure_subdir(staging.as_fd(), root.dev, PRIVATE_BASE)?
+        } else {
+            match open_subdir(staging.as_fd(), PRIVATE_BASE, root.dev)? {
+                Some(fd) => fd,
+                None => return Ok(RelativeBase::Unused),
+            }
+        };
+        let base = Opened::of(base_fd)?;
+        Ok(RelativeBase::Present(PrivateBase {
+            root,
+            base,
+            source: Arc::clone(self),
+        }))
+    }
+
+    /// Opens and verifies the bound root and its reserved base once,
+    /// keeping those descriptors for the work that follows. Never creates
+    /// anything.
+    fn open_verified_sync(self: &Arc<Self>, marker: &str) -> Option<Arc<PrivateBase>> {
+        let RelativeBase::Present(base) = self
+            .open_reserved(RootLookup::Existing, ReservedBaseOpen::Existing)
+            .ok()?
+        else {
+            return None;
+        };
+        if base.marker_state(marker) == MarkerState::Matches {
+            Some(Arc::new(base))
+        } else {
+            None
         }
-        let root = Opened::of(fd).map_err(failure)?;
-        let reserved = private_child(&root, STAGING)?;
-        let base = private_child(&reserved, "private-v1")?;
-        let files = Arc::new(private_child(&base, namespace.as_str())?);
-        Ok(PrivateDirs { base, files })
     }
 
     /// Binds the configured storage root on the first private Storage
-    /// operation: its portable marker is written when absent or matched
-    /// when present. A missing, unreadable or mismatched root is refused
-    /// and never overwritten.
+    /// operation: its portable marker is published atomically when absent
+    /// or matched when present, and the opened root and base are returned
+    /// pinned for the operation. A missing, unreadable or mismatched root
+    /// is refused and never overwritten.
     pub(crate) async fn bind_for_use(
         self: &Arc<Self>,
         files: &Files,
         marker: &str,
         application: &ApplicationName,
-    ) -> PrivateBinding {
-        self.bind(files, marker, BindMode::Use, Some(application))
+    ) -> Option<Arc<PrivateBase>> {
+        match self
+            .bind(files, marker, BindMode::Use, Some(application))
             .await
+        {
+            BindResult::Bound(base) => Some(base),
+            BindResult::Unused | BindResult::Missing | BindResult::Refused => None,
+        }
     }
 
     /// Binds the configured storage root for expiry cleanup when the
@@ -2868,8 +2963,13 @@ impl Root {
         self: &Arc<Self>,
         files: &Files,
         marker: &str,
-    ) -> PrivateBinding {
-        self.bind(files, marker, BindMode::Cleanup, None).await
+    ) -> CleanupBinding {
+        match self.bind(files, marker, BindMode::Cleanup, None).await {
+            BindResult::Bound(base) => CleanupBinding::Bound(base),
+            BindResult::Unused => CleanupBinding::Unused,
+            BindResult::Missing => CleanupBinding::Missing,
+            BindResult::Refused => CleanupBinding::Refused,
+        }
     }
 
     async fn bind(
@@ -2878,49 +2978,54 @@ impl Root {
         marker: &str,
         mode: BindMode,
         application: Option<&ApplicationName>,
-    ) -> PrivateBinding {
+    ) -> BindResult {
         let root = Arc::clone(self);
         let marker = marker.to_owned();
         let job = move || root.bind_root_sync(&marker, mode);
         let answer = tokio::time::timeout(PRIVATE_ROOT_WAIT, async {
             let receiver = files.run(job, application).await?;
-            Some(receiver.await.unwrap_or(PrivateBinding::Refused))
+            Some(receiver.await.unwrap_or(BindResult::Refused))
         })
         .await;
         match answer {
             Ok(Some(result)) => result,
-            _ => PrivateBinding::Refused,
+            _ => BindResult::Refused,
         }
     }
 
     /// Whether the configured storage root is usable and its portable
-    /// marker matches the installation's binding. Never creates a root,
+    /// marker matches the installation's binding, returning that same
+    /// opened base for the operation that asked. Never creates a root,
     /// reserved directory or marker.
-    pub(crate) async fn verify_bound(
+    pub(crate) async fn open_bound_base(
         self: &Arc<Self>,
         files: &Files,
         marker: &str,
         application: Option<&ApplicationName>,
-    ) -> bool {
+    ) -> Option<Arc<PrivateBase>> {
         let root = Arc::clone(self);
         let marker = marker.to_owned();
-        let job = move || root.verify_bound_sync(&marker);
+        let job = move || root.open_verified_sync(&marker);
         let answer = tokio::time::timeout(PRIVATE_ROOT_WAIT, async {
             let receiver = files.run(job, application).await?;
-            receiver.await.ok()
+            receiver.await.ok().flatten()
         })
         .await;
-        matches!(answer, Ok(Some(true)))
+        match answer {
+            Ok(Some(base)) => Some(base),
+            _ => None,
+        }
     }
 
     /// Permanently removes both private namespaces of one Application
     /// (the current id-based one and the legacy name-based one), after
     /// checking the usable configured root and its portable marker on the
-    /// file threads. Never follows a link out of a namespace and touches
-    /// no other directory beneath `.vibe-staging/private-v1/`. A missing
-    /// root or a different marker is never success. `false` when a step
-    /// failed or the turn's work bound ran out; the caller keeps the
-    /// Application claimed and retries.
+    /// file threads and using that same opened base for the removal.
+    /// Never follows a link out of a namespace and touches no other
+    /// directory beneath `.vibe-staging/private-v1/`. A missing root or a
+    /// different marker is never success. `false` when a step failed or
+    /// the turn's work bound ran out; the caller keeps the Application
+    /// claimed and retries.
     pub(crate) async fn remove_bound_private(
         self: &Arc<Self>,
         files: &Files,
@@ -2934,11 +3039,36 @@ impl Root {
         ];
         let root = Arc::clone(self);
         let marker = marker.to_owned();
-        let job = move || {
-            let deadline = Instant::now() + PRIVATE_REMOVE_TURN;
-            let mut remaining = PRIVATE_REMOVE_ENTRIES;
-            root.remove_bound_sync(&marker, &namespaces, &mut remaining, deadline)
+        let job = move || -> bool {
+            let Some(base) = root.open_verified_sync(&marker) else {
+                return false;
+            };
+            remove_namespaces_before(&base, &marker, &namespaces)
         };
+        let answer = tokio::time::timeout(PRIVATE_REMOVE_WAIT, async {
+            let receiver = files.run(job, None).await?;
+            receiver.await.ok()
+        })
+        .await;
+        matches!(answer, Ok(Some(true)))
+    }
+
+    /// Removes both namespaces on a base already opened and verified for
+    /// this cleanup turn, checking the marker again on that same base.
+    pub(crate) async fn remove_private_on(
+        self: &Arc<Self>,
+        files: &Files,
+        base: Arc<PrivateBase>,
+        marker: &str,
+        application: &ApplicationName,
+        id: i64,
+    ) -> bool {
+        let namespaces = [
+            Namespace::new(application, Some(id), None),
+            Namespace::new(application, None, None),
+        ];
+        let marker = marker.to_owned();
+        let job = move || remove_namespaces_before(&base, &marker, &namespaces);
         let answer = tokio::time::timeout(PRIVATE_REMOVE_WAIT, async {
             let receiver = files.run(job, None).await?;
             receiver.await.ok()
@@ -2976,90 +3106,28 @@ impl Root {
         Ok(Some(Opened::of(fd)?))
     }
 
-    fn bind_root_sync(&self, marker: &str, mode: BindMode) -> PrivateBinding {
-        let lookup = match mode {
-            BindMode::Use => RootLookup::LocalOnUse,
-            BindMode::Cleanup => RootLookup::Existing,
+    fn bind_root_sync(self: &Arc<Self>, marker: &str, mode: BindMode) -> BindResult {
+        let (lookup, reserved) = match mode {
+            BindMode::Use => (RootLookup::LocalOnUse, ReservedBaseOpen::Create),
+            BindMode::Cleanup => (RootLookup::Existing, ReservedBaseOpen::Existing),
         };
-        let root = match self.open_root(lookup) {
-            Ok(Some(root)) => root,
-            Ok(None) => return PrivateBinding::Missing,
-            Err(_) => return PrivateBinding::Refused,
+        let base = match self.open_reserved(lookup, reserved) {
+            Ok(RelativeBase::Present(base)) => base,
+            Ok(RelativeBase::Unused) => return BindResult::Unused,
+            Ok(RelativeBase::Missing) => return BindResult::Missing,
+            Err(_) => return BindResult::Refused,
         };
-        let reserved = match mode {
-            BindMode::Use => match ensure_subdir(root.fd.as_fd(), root.dev, STAGING) {
-                Ok(fd) => fd,
-                Err(_) => return PrivateBinding::Refused,
-            },
-            BindMode::Cleanup => match open_subdir(root.fd.as_fd(), STAGING, root.dev) {
-                Ok(Some(fd)) => fd,
-                Ok(None) => return PrivateBinding::Unused,
-                Err(_) => return PrivateBinding::Refused,
-            },
-        };
-        let base = match mode {
-            BindMode::Use => match ensure_subdir(reserved.as_fd(), root.dev, PRIVATE_BASE) {
-                Ok(fd) => fd,
-                Err(_) => return PrivateBinding::Refused,
-            },
-            BindMode::Cleanup => match open_subdir(reserved.as_fd(), PRIVATE_BASE, root.dev) {
-                Ok(Some(fd)) => fd,
-                Ok(None) => return PrivateBinding::Unused,
-                Err(_) => return PrivateBinding::Refused,
-            },
-        };
-        match marker_state(&base, marker) {
-            MarkerState::Matches => PrivateBinding::Bound,
+        match base.marker_state(marker) {
+            MarkerState::Matches => BindResult::Bound(Arc::new(base)),
             MarkerState::Absent => {
-                if write_private_marker(&base, marker) {
-                    PrivateBinding::Bound
+                if base.publish_marker(marker) {
+                    BindResult::Bound(Arc::new(base))
                 } else {
-                    PrivateBinding::Refused
+                    BindResult::Refused
                 }
             }
-            MarkerState::Differs => PrivateBinding::Refused,
+            MarkerState::Differs => BindResult::Refused,
         }
-    }
-
-    fn verify_bound_sync(&self, marker: &str) -> bool {
-        let Ok(Some(root)) = self.open_root(RootLookup::Existing) else {
-            return false;
-        };
-        let Ok(Some(reserved)) = open_subdir(root.fd.as_fd(), STAGING, root.dev) else {
-            return false;
-        };
-        let Ok(Some(base)) = open_subdir(reserved.as_fd(), PRIVATE_BASE, root.dev) else {
-            return false;
-        };
-        marker_state(&base, marker) == MarkerState::Matches
-    }
-
-    fn remove_bound_sync(
-        &self,
-        marker: &str,
-        namespaces: &[Namespace; 2],
-        remaining: &mut usize,
-        deadline: Instant,
-    ) -> bool {
-        let Ok(Some(root)) = self.open_root(RootLookup::Existing) else {
-            return false;
-        };
-        let Ok(Some(reserved)) = open_subdir(root.fd.as_fd(), STAGING, root.dev) else {
-            return false;
-        };
-        let Ok(Some(base)) = open_subdir(reserved.as_fd(), PRIVATE_BASE, root.dev) else {
-            return false;
-        };
-        if marker_state(&base, marker) != MarkerState::Matches {
-            return false;
-        }
-        for namespace in namespaces {
-            match remove_namespace_at(&base, namespace.as_str(), remaining, deadline) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => return false,
-            }
-        }
-        true
     }
 
     /// What is wrong with the root now, if anything: `missing` or

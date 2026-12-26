@@ -262,14 +262,71 @@ impl Registry {
                     &[&expired.id],
                 )
                 .await?;
-                let removed = tx
-                    .execute(
-                        "DELETE FROM applications WHERE id=$1 AND name=$2 AND retiring",
+                // Fresh post-delete snapshot: every row associated with the
+                // retiring Application, including one a concurrent update
+                // moved out of a selected batch, must be gone before the
+                // applications row is deleted. The delete is gated on that
+                // same snapshot, so a batch count alone never releases the
+                // name.
+                let row = tx
+                    .query_one(
+                        "WITH remaining AS (
+                             SELECT (
+                                 EXISTS (SELECT 1 FROM versions WHERE application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM version_static_files
+                                            WHERE application_id = $1 OR application_name = $2)
+                                 OR EXISTS (SELECT 1 FROM static_files
+                                            WHERE application_name = $2)
+                                 OR EXISTS (SELECT 1 FROM static_file_pieces
+                                            WHERE application_name = $2)
+                                 OR EXISTS (SELECT 1 FROM hosted_git_store WHERE scope = $1)
+                                 OR EXISTS (SELECT 1 FROM hosted_git_pushes
+                                            WHERE application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM external_git_bindings
+                                            WHERE application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM jobs
+                                            WHERE application = $2 OR application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM change_history
+                                            WHERE application = $2)
+                                 OR EXISTS (SELECT 1 FROM application_usage
+                                            WHERE application = $2)
+                                 OR EXISTS (SELECT 1 FROM application_sessions
+                                            WHERE application = $2)
+                                 OR EXISTS (SELECT 1 FROM session_codes
+                                            WHERE application = $2 OR application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM application_entries
+                                            WHERE application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM application_secrets
+                                            WHERE application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM log_entries
+                                            WHERE application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM own_databases
+                                            WHERE application_id = $1)
+                                 OR EXISTS (SELECT 1 FROM own_database_states
+                                            WHERE application_id = $1)
+                             ) AS remaining
+                         ),
+                         removed AS (
+                             DELETE FROM applications a
+                             WHERE a.id = $1 AND a.name = $2 AND a.retiring
+                               AND NOT (SELECT remaining FROM remaining)
+                             RETURNING a.id
+                         )
+                         SELECT CASE
+                             WHEN (SELECT remaining FROM remaining) THEN 'remaining'
+                             WHEN EXISTS (SELECT 1 FROM removed) THEN 'removed'
+                             ELSE 'missing'
+                         END AS state",
                         &[&expired.id, &expired.name.as_str()],
                     )
                     .await?;
-                if removed != 1 {
-                    return Err(DbError::unexpected("expired Application not deleted"));
+                let final_state: FinalState = column(&row, "state")?;
+                match final_state {
+                    FinalState::Remaining => return tx.commit().await.map_err(DbError::from),
+                    FinalState::Removed => {}
+                    FinalState::Missing => {
+                        return Err(DbError::unexpected("expired Application not deleted"));
+                    }
                 }
                 tx.commit().await.map_err(DbError::from)
             })
@@ -426,6 +483,19 @@ impl Expired {
 pub(super) fn quarantined(id: i64, name: &ApplicationName) -> String {
     format!(":{id}:{name}")
 }
+
+words! {
+    /// What the final name-release statement saw.
+    FinalState {
+        /// An associated row of the retiring Application remained.
+        Remaining => "remaining",
+        /// The applications row was deleted in that same snapshot.
+        Removed => "removed",
+        /// Neither: the applications row was already gone and not deleted.
+        Missing => "missing",
+    }
+}
+sql_words!(FinalState, "a cleanup state the program does not know");
 
 #[derive(Default)]
 struct Cursor {

@@ -35,7 +35,7 @@ A kind of Resource: a named place of files, registered on a directory beneath th
 _Avoid_: File system, bucket, drive, volume (the mount is the installation's, not the Resource)
 
 **Private Storage**:
-Files of one Application, either shared under the control of its code (`ctx.app().ownStorage()`) or isolated by the platform for the current User of that Application (`ctx.user().ownStorage()`). Neither namespace is a registered Resource. See [ADR 0046](docs/adr/0046-private-storage-belongs-to-the-application-or-the-current-user.md).
+Files of one Application, shared under the control of its code (`ctx.app().ownStorage()`). There is no built-in User Storage; files from the former User scope stay on disk untouched and unreachable. Not a registered Resource. See [ADR 0046](docs/adr/0046-private-storage-belongs-to-the-application-or-the-current-user.md).
 
 **Secret**:
 A named credential for one Application and one HTTPS destination. A Version declares it by name. The platform authenticates a call on the User's behalf without giving the credential to Application code.

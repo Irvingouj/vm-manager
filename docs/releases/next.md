@@ -33,6 +33,13 @@ private Storage expires without a storage root. External Git repositories
 themselves are untouched. Backups may still contain copies made before
 removal. The Operation log keeps its own retention policy.
 
+Application private Storage belongs to the Application and uses
+`ctx.app().ownStorage()` only. There is no built-in User Storage; files
+shared across Applications use a Storage Resource with Grants. Old
+User-scoped files remain on disk, untouched and unreachable. Upgrading,
+expiry and reusing an Application name neither erase nor expose them; an
+operator may remove them separately after confirming they are not needed.
+
 Read the [upgrade and backup guidance](../../deploy/README.md#application-retention)
 before upgrading.
 
