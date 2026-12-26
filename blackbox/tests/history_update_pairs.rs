@@ -95,6 +95,160 @@ fn an_update_nested_in_a_trigger_keeps_each_statements_pairs() {
 }
 
 #[test]
+fn an_after_statement_trigger_nested_update_pairs_every_row_once() {
+    let own = Own::start();
+    let db = own.install(
+        APP,
+        &[items(&[
+            "CREATE FUNCTION nested_after_statement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                IF EXISTS (SELECT 1 FROM app_new WHERE id <= 2) THEN
+                    UPDATE items SET v = v + 5 WHERE id = 3;
+                END IF;
+                RETURN NULL;
+            END $$;",
+            "CREATE TRIGGER aaa_nested AFTER UPDATE ON items REFERENCING NEW TABLE AS app_new FOR EACH STATEMENT EXECUTE FUNCTION nested_after_statement();",
+        ])],
+    );
+    let request = write(&own, "UPDATE items SET v = v + 1 WHERE id IN (1,2)");
+    let mut rows = history(&db);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    rows.sort_by_key(|r| r["key"]["id"].as_i64());
+    let user = alice();
+    for (row, (id, old, new)) in rows.iter().zip([(1, 10, 11), (2, 20, 21), (3, 30, 35)]) {
+        assert_change(
+            row,
+            &Change::by(&user.id, "user", &request)
+                .on("public", "items")
+                .update(
+                    json!({"id": id}),
+                    json!({"id": id, "v": old}),
+                    json!({"id": id, "v": new}),
+                    json!(["v"]),
+                ),
+            "nested AFTER STATEMENT update",
+        );
+    }
+    assert_eq!(
+        db.column("SELECT v::text FROM items WHERE id = 4"),
+        vec!["40".to_owned()],
+        "expected untouched rows unchanged"
+    );
+}
+
+#[test]
+fn a_nested_row_trigger_updating_the_same_row_records_both_steps() {
+    let own = Own::start();
+    let db = own.install(
+        APP,
+        &[items(&[
+            "CREATE FUNCTION nested_same_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                UPDATE items SET v = v + 3 WHERE id = 1;
+                RETURN NULL;
+            END $$;",
+            "CREATE TRIGGER aaa_nested_same AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.id = 1 AND NEW.v = 11) EXECUTE FUNCTION nested_same_row();",
+        ])],
+    );
+    let request = write(&own, "UPDATE items SET v = v + 1 WHERE id = 1");
+    let mut rows = history(&db);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    rows.sort_by_key(|r| r["old"]["v"].as_i64());
+    let user = alice();
+    assert_change(
+        &rows[0],
+        &Change::by(&user.id, "user", &request)
+            .on("public", "items")
+            .update(
+                json!({"id": 1}),
+                json!({"id": 1, "v": 10}),
+                json!({"id": 1, "v": 11}),
+                json!(["v"]),
+            ),
+        "outer update",
+    );
+    assert_change(
+        &rows[1],
+        &Change::by(&user.id, "user", &request)
+            .on("public", "items")
+            .update(
+                json!({"id": 1}),
+                json!({"id": 1, "v": 11}),
+                json!({"id": 1, "v": 14}),
+                json!(["v"]),
+            ),
+        "nested update of the same row",
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM items WHERE id = 1"),
+        vec!["14".to_owned()]
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM items WHERE id = 2"),
+        vec!["20".to_owned()],
+        "expected other rows unchanged"
+    );
+}
+
+#[test]
+fn a_nested_trigger_that_moves_a_partitioned_row_reports_vm007_and_rolls_back() {
+    let own = Own::start();
+    let db = own.install(
+        APP,
+        &[items(&[
+            "CREATE TABLE parts (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);",
+            "CREATE TABLE low PARTITION OF parts FOR VALUES FROM (0) TO (10);",
+            "CREATE TABLE mid PARTITION OF parts FOR VALUES FROM (10) TO (20);",
+            "INSERT INTO parts VALUES (1, 7);",
+            "CREATE FUNCTION move_partition_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                UPDATE parts SET id = 12 WHERE id = 1;
+                RETURN NULL;
+            END $$;",
+            "CREATE TRIGGER aaa_move_partition AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.id = 1) EXECUTE FUNCTION move_partition_row();",
+        ])],
+    );
+    let before_database = db.fingerprint();
+    let before_history = history(&db);
+    let (response, answer) = own.one(
+        &alice(),
+        APP,
+        &own_execute("user", "UPDATE items SET v = v + 1 WHERE id = 1"),
+    );
+    assert_eq!(
+        answer["error"]["kind"], "database",
+        "expected a database error, got {answer}"
+    );
+    assert_eq!(
+        answer["error"]["code"], "VM007",
+        "expected VM007 from the nested partition move, got {answer}"
+    );
+    let message = answer["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        message.contains("public.parts"),
+        "expected the message to name public.parts, got {message:?}"
+    );
+    let entry = own.entry_of(&response);
+    assert_eq!(entry["operation"], "execute", "{entry}");
+    assert_eq!(entry["outcome"], "failed", "{entry}");
+    assert_eq!(entry["error"], "VM007", "{entry}");
+    assert_eq!(entry["actor"], "user", "{entry}");
+    assert_eq!(entry["application"], APP, "{entry}");
+    assert_eq!(db.fingerprint(), before_database, "expected nothing kept");
+    assert_eq!(history(&db), before_history, "expected no Change history");
+    assert_eq!(
+        db.column("SELECT v::text FROM items WHERE id = 1"),
+        vec!["10".to_owned()],
+        "expected items row unchanged"
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 1"),
+        vec!["7".to_owned()],
+        "expected parts row unchanged"
+    );
+}
+
+#[test]
 fn changing_several_keys_pairs_every_cascaded_update_with_its_own_row() {
     let own = Own::start();
     let db = own.install(

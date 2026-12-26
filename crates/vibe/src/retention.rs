@@ -1,4 +1,4 @@
-//! The installation's Application retention period (ADR 0049): one whole
+//! The installation's Application retention period (ADR 0051): one whole
 //! number of days, default 30, from 1 to 365, kept in the platform database
 //! (`retention`, step 31) and held in memory as the limits are.
 //!

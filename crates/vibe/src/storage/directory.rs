@@ -119,7 +119,7 @@ const PRIVATE_REMOVE_WAIT: Duration = Duration::from_secs(3);
 const PRIVATE_BASE: &str = "private-v1";
 
 /// The portable marker inside that reserved directory, recording the
-/// installation's durable identity and the binding identifier (ADR 0050).
+/// installation's durable identity and the binding identifier (ADR 0052).
 const PRIVATE_MARKER: &str = ".vibe-installation";
 
 /// The fixed first line of the portable marker layout.

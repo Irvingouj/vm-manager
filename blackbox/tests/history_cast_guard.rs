@@ -258,12 +258,12 @@ fn refused_json_cast_refuses_capture_points_and_recovers() {
         "user",
         "DELETE FROM items WHERE id = 2",
     );
-    let move_request = write(
+    let part_update = write(
         &own,
         APP,
         &alice(),
         "user",
-        "UPDATE parts SET id = 50 WHERE id = 5",
+        "UPDATE parts SET v = 51 WHERE id = 5",
     );
     let after = history(&db);
     assert_eq!(after.len(), history_before.len() + 4);
@@ -271,11 +271,12 @@ fn refused_json_cast_refuses_capture_points_and_recovers() {
     assert_eq!(keyed_by(&after, &insert)["kind"], "insert");
     assert_eq!(changed_columns(keyed_by(&after, &update)), ["n"]);
     assert_eq!(keyed_by(&after, &delete)["kind"], "delete");
-    let moved = keyed_by(&after, &move_request);
-    assert_eq!(moved["kind"], "update");
-    assert_eq!(moved["key"], json!({"id": 5}));
-    assert_eq!(moved["old"], json!({"id": 5, "v": 50}));
-    assert_eq!(moved["new"], json!({"id": 50, "v": 50}));
+    let updated_part = keyed_by(&after, &part_update);
+    assert_eq!(updated_part["kind"], "update");
+    assert_eq!(updated_part["key"], json!({"id": 5}));
+    assert_eq!(updated_part["old"], json!({"id": 5, "v": 50}));
+    assert_eq!(updated_part["new"], json!({"id": 5, "v": 51}));
+    assert_eq!(changed_columns(updated_part), ["v"]);
 
     let migration = "0004_after_drop";
     let response = send_later(
@@ -371,19 +372,24 @@ fn permitted_json_cast_allows_capture_points() {
         "user",
         "DELETE FROM items WHERE id = 2",
     );
-    let move_request = write(
+    let part_update = write(
         &own,
         APP,
         &alice(),
         "user",
-        "UPDATE parts SET id = 50 WHERE id = 5",
+        "UPDATE parts SET v = 51 WHERE id = 5",
     );
     let rows = history(&db);
     assert_eq!(rows.len(), 8);
     assert_eq!(keyed_by(&rows, &insert)["kind"], "insert");
     assert_eq!(changed_columns(keyed_by(&rows, &update)), ["n"]);
     assert_eq!(keyed_by(&rows, &delete)["kind"], "delete");
-    assert_eq!(keyed_by(&rows, &move_request)["key"], json!({"id": 5}));
+    let updated_part = keyed_by(&rows, &part_update);
+    assert_eq!(updated_part["kind"], "update");
+    assert_eq!(updated_part["key"], json!({"id": 5}));
+    assert_eq!(updated_part["old"], json!({"id": 5, "v": 50}));
+    assert_eq!(updated_part["new"], json!({"id": 5, "v": 51}));
+    assert_eq!(changed_columns(updated_part), ["v"]);
 
     let migration = "0001_update";
     let response = send_later(

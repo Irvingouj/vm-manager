@@ -28,7 +28,7 @@ The platform does not build. It runs no Node (ADR 0015), and building means runn
 A Contributor confirms the exact name after asking the Builder. The
 default retention period is 30 days, with each deletion's deadline fixed
 at deletion and set by Platform administrators for future deletions
-(ADR 0049). Restoration keeps the previous serving Version, disabled state,
+(ADR 0051). Restoration keeps the previous serving Version, disabled state,
 and access lists subject to current permissions. Unfinished Jobs are
 cancelled; restoring the Application does not replay them. The Operation
 log follows its own retention policy. Git hosting (#52) owns repository

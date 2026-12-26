@@ -124,21 +124,23 @@ pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 
 /// The form of the platform's part of an own database this program brings
-/// every one to: 7 asks only whether a cast to json exists before checking
-/// its function in `vm.capture_guard()`; 6 preserves monitored structure
-/// across upgrades and handles row trigger name collisions; 5 captures new
-/// partitions (4 added reading a rewrite's rows; 2 kept the history in
-/// `vm.history`). Raise it whenever `own_db_schema.sql` or the roles
-/// change, so that every own database is brought to the new form at the
-/// next start.
-pub const FORM: i32 = 7;
+/// every one to: 9 pairs partitioned table updates from the row trigger
+/// and refuses moves between partitions as `VM007`; 8 added the
+/// partition-touch triggers and strict partition migration audit; 7 asks
+/// only whether a cast to json exists before checking its function in
+/// `vm.capture_guard()`; 6 preserves monitored structure across upgrades
+/// and handles row trigger name collisions; 5 captures new partitions
+/// (4 added reading a rewrite's rows; 2 kept the history in `vm.history`).
+/// Raise it whenever `own_db_schema.sql` or the roles change, so that
+/// every own database is brought to the new form at the next start.
+pub const FORM: i32 = 9;
 
 /// The SHA-256 (hex) of `own_db_schema.sql` followed by [`vm_grants`] of two
 /// fixed names, as it was when [`FORM`] was last raised. A unit test holds
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "1073f7295808f7e209e4c482eee80f0155542a7f7aa6e72c1b3e07eff9367b8e";
+const FORM_FINGERPRINT: &str = "98fafa68a1a15f48398f2c6482db6720c4f582d20767a324d35ffa3e8c89da1f";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -230,13 +232,14 @@ fn vm_grants(owner: &Ident, runtime: &Ident) -> Statement {
              vm.capture_problems(), vm.applied_migrations(),
              vm.structure_state(), vm.record_migration(integer, text, text),
              vm.application_owned(oid), vm.structure_snapshot(),
-             vm.record_structure(jsonb), vm.capture_guard(),
+             vm.record_structure(jsonb), vm.capture_guard(), vm.capture_touch(),
+             vm.partition_touch_ok(oid),
              vm.rewrite_begin(text), vm.rewrites_seen(), vm.rewrite_after(text),
              vm.rewrite_roots(text, text[]),
              vm.rewrite_keep(text, oid, smallint, jsonb[], jsonb[]),
              vm.rewrite_read(text, oid, smallint), vm.rewrite_before(text, text[]),
              vm.rewrite_record_after(text, oid[]), vm.rewrite_record(text, oid),
-             vm.rewrite_done(text, boolean) TO {owner};
+             vm.rewrite_done(text, boolean), vm.partition_has_rows(oid) TO {owner};
          GRANT EXECUTE ON FUNCTION vm.before_commit() TO {runtime};",
         owner = owner,
         runtime = runtime

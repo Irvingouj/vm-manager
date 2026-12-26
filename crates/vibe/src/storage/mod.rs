@@ -627,7 +627,7 @@ fn is_lower_hex(text: &str, digits: usize) -> bool {
 }
 
 /// The installation's durable identity for binding its private Storage
-/// root (ADR 0050): HMAC-SHA256 under the durable storage cursor key, as
+/// root (ADR 0052): HMAC-SHA256 under the durable storage cursor key, as
 /// 64 lower-case hex digits. It names the installation rather than a
 /// path, device or inode, so a restored copy matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -647,7 +647,7 @@ impl PrivateInstallationId {
     }
 }
 
-/// One private Storage root binding's durable identifier (ADR 0050): 32
+/// One private Storage root binding's durable identifier (ADR 0052): 32
 /// lower-case hex digits drawn once at the first binding and kept in the
 /// one-row `private_storage_root` table and the root's marker, never a
 /// path, device or inode.
@@ -669,7 +669,7 @@ impl PrivateBindingId {
 }
 
 /// The configured private Storage root bound to this installation (ADR
-/// 0050). The one row in `private_storage_root` carries a durable
+/// 0052). The one row in `private_storage_root` carries a durable
 /// per-binding identifier, and a portable marker inside the root's
 /// reserved private subtree records both the installation's durable
 /// identity (derived from the storage cursor key) and that binding

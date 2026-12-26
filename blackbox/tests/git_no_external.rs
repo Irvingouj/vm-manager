@@ -167,7 +167,7 @@ fn database_step_30_has_no_external_git_bindings_or_destination_columns() {
     assert_eq!(
         sql.value("SELECT max(number) FROM structure_steps")
             .as_deref(),
-        Some("30")
+        Some("32")
     );
     assert_eq!(
         sql.value(

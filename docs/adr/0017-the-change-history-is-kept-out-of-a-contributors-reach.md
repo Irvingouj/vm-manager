@@ -67,6 +67,10 @@ The private unlogged table `vm.update_pairs` (chosen by the agent) holds pairs u
 
 **Remaining limits.** [Postgres trigger behavior](https://www.postgresql.org/docs/18/trigger-definition.html) excludes a partition move from row-level `AFTER UPDATE`: it fires row-level delete and insert events instead. Neither event supplies the other half. The partition path still uses transition order and lacks the ordinary-table guarantee. Discovering partitions between migration statements also cannot observe all changes inside one `DO` block. See [the measurements and migration probes](../research/history-capture-cost.md).
 
+## Addendum: partitioned updates in form 9
+
+[ADR 0050](0050-partitioned-updates-that-move-rows-are-refused.md) supersedes the partition-pairing limit above. From form 9, an `UPDATE` whose rows stay in their partitions is paired by the row-level `AFTER UPDATE` trigger's `OLD` and `NEW` images, the same guarantee ordinary tables have; transition-table order is no longer used for pairing. An `UPDATE` that moves any row between partitions is refused with SQLSTATE `VM007` and rolls back the statement or Version, naming the table and telling the Builder to keep partition-key columns unchanged or use separate `DELETE` and `INSERT` statements. A migration statement that also creates or attaches and writes a partition is still refused as `partition-capture`.
+
 ## Addendum: preserving the comparison across an upgrade to form 6
 
 Form 4 already kept the structure and capture of each table. Installing a row trigger changes that table's digest. Under the migration lock, the host installs its catalog readers with the search path pinned, then compares the tables before changing their triggers. It uses a pending baseline only when the own database's migration record has the corresponding digest. A new database or an earlier form without a baseline starts with the structure after installation.
@@ -89,7 +93,7 @@ An UPDATE naming the existing parent consumes the child's pairs using the parent
 
 Postgres lists the key columns first in [`pg_index.indkey`](https://www.postgresql.org/docs/18/catalog-pg-index.html). Capture, partition attachment, rewrite pairing and history lookup use the first `indnkeyatts` positions in index order. Included columns remain in row images and appear in `changed` when their values change.
 
-The development default for [How should keyed Change history reads treat ambiguous legacy INCLUDE keys? (#206)](https://github.com/Irvingouj/vm-manager/issues/206) preserves every stored key. An earlier `{id,v}` could represent a composite primary key or a primary key on `id` with `v` included. Today's catalog cannot prove which definition applied when the entry was recorded. Table-wide reads retain both kinds of entry. A lookup by `{id}` continues to use indexed equality and matches only the exact stored key, with the same structure entries, ordering, pagination and limits.
+The product owner chose option A on 2026-12-26 for [How should keyed Change history reads treat ambiguous legacy INCLUDE keys? (#206)](https://github.com/Irvingouj/vm-manager/issues/206): keep exact keyed reads and preserve every stored key. An earlier `{id,v}` could represent a composite primary key or a primary key on `id` with `v` included. Today's catalog cannot prove which definition applied when the entry was recorded, so the platform does not infer it from the current schema and has no possible-match query, flag or API. Table-wide reads retain both kinds of entry unchanged and available; a lookup by `{id}` continues to use indexed equality and matches only the exact stored key, with the same structure entries, ordering, pagination and limits. This is verified by the keyed and form-four legacy INCLUDE tests.
 
 ## Addendum: the transaction key in form 5
 
