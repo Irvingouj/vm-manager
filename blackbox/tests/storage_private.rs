@@ -1,6 +1,8 @@
 //! Private files (#178, #198): one SDK project, installed and run locally.
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::time::Duration;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use blackbox::admin::{self, disable_ok, enable_ok, platform_sql};
 use blackbox::body::{Framing, Raw};
@@ -14,8 +16,8 @@ use blackbox::people::{alice, bob, carol, installer};
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, version_body_of};
 use blackbox::storage::{
     CHUNK_BOUND, FILE_BOUND, FILE_WRITERS, MARKETING, Place, Storage, copy_storage_root, kill,
-    legacy_private_application, legacy_private_user, op, private_marker,
-    private_namespace_with_file, tree, version_body_with_kinds,
+    legacy_private_application, legacy_private_user, mkfifo, op, private_marker,
+    private_namespace_with_file, private_root, terminate, tree, version_body_with_kinds,
 };
 use blackbox::{User, VmOptions, wait};
 use serde_json::{Value, json};
@@ -1204,4 +1206,433 @@ fn pre_marker_private_files_are_bound_on_upgrade_when_the_original_root_is_prese
         },
     );
     assert!(!namespace.exists());
+}
+
+const SHARED_APP: &str = "shared-private-probe";
+
+fn shared_probe(s: &Storage, shared: &str, writer: &blackbox::User) -> Value {
+    let response = request(s, shared, writer, "/")
+        .method("POST")
+        .header("content-type", "application/json")
+        .json(&json!({"calls": [op(
+            "storage.head",
+            &json!({"resource": MARKETING, "key": "shared.txt"}),
+        )]}))
+        .timeout(Duration::from_secs(8))
+        .try_send()
+        .unwrap_or_else(|problem| panic!("shared Storage did not answer: {problem}"));
+    let body = response.expect_status(200).json();
+    assert_eq!(
+        body["answers"][0]["ok"]["key"], "shared.txt",
+        "shared Storage probe while private Storage is unusable: {body}"
+    );
+    body
+}
+
+fn prepare_shared(s: &Storage) -> (String, blackbox::User) {
+    s.register(MARKETING);
+    s.grant(MARKETING, FILE_WRITERS, "write");
+    s.install(
+        SHARED_APP,
+        "operations.js",
+        &[(MARKETING, "storage", "write")],
+    );
+    let writer = alice().in_groups(&[FILE_WRITERS]);
+    let (_, put) = s.one(
+        &writer,
+        SHARED_APP,
+        &op(
+            "storage.put",
+            &json!({"resource": MARKETING, "key": "shared.txt", "body": "shared-data"}),
+        ),
+    );
+    assert_eq!(put["ok"]["key"], "shared.txt", "{put}");
+    (SHARED_APP.to_owned(), writer)
+}
+
+#[test]
+fn a_fifo_marker_refuses_private_operations_without_blocking_storage_or_shutdown() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    upload(
+        request(&s, APP, &alice(), "/application/put"),
+        b"private-data",
+    );
+    let (shared, writer) = prepare_shared(&s);
+    let root = s.root();
+    let marker = private_marker(&root);
+    assert!(marker.is_file(), "binding did not write the marker");
+    let saved = s.place.base.join("saved-valid-fifo-marker");
+    std::fs::rename(&marker, &saved).unwrap();
+    mkfifo(&marker);
+    assert!(std::fs::metadata(&marker).unwrap().file_type().is_fifo());
+
+    let began = Instant::now();
+    let response = request(&s, APP, &alice(), "/application/head")
+        .timeout(Duration::from_secs(8))
+        .try_send()
+        .unwrap_or_else(|problem| panic!("private operation hung on FIFO marker: {problem}"));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "private operation waited {:?} on FIFO marker",
+        began.elapsed()
+    );
+    let answer = response.expect_status(200).json();
+    assert_eq!(answer["code"], "unavailable", "{answer}");
+    assert_eq!(answer["refused"], false, "{answer}");
+
+    const ATTEMPTS: usize = 12;
+    let barrier = Barrier::new(ATTEMPTS + 1);
+    let storage = &s;
+    let mut answers: Vec<(usize, Duration, Result<Response, String>)> =
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for index in 0..ATTEMPTS {
+                let barrier = &barrier;
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let began = Instant::now();
+                    let result = request(storage, APP, &alice(), "/application/head")
+                        .timeout(Duration::from_secs(8))
+                        .try_send();
+                    (index, began.elapsed(), result)
+                }));
+            }
+            barrier.wait();
+            wait::rounds(1, Duration::from_millis(150), |_| {});
+            let shared_began = Instant::now();
+            shared_probe(&s, &shared, &writer);
+            assert!(
+                shared_began.elapsed() < Duration::from_secs(5),
+                "shared Storage waited {:?} on the private marker FIFO",
+                shared_began.elapsed()
+            );
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect()
+        });
+    answers.sort_by_key(|(index, _, _)| *index);
+    for (index, took, result) in answers {
+        let response = result.unwrap_or_else(|problem| {
+            panic!("private attempt {index} hung on FIFO marker: {problem}")
+        });
+        assert!(
+            took < Duration::from_secs(5),
+            "private attempt {index} waited {took:?} on FIFO marker"
+        );
+        let answer = response.expect_status(200).json();
+        assert_eq!(answer["code"], "unavailable", "attempt {index}: {answer}");
+        assert_eq!(answer["refused"], false, "attempt {index}: {answer}");
+    }
+    assert!(
+        std::fs::metadata(&marker).unwrap().file_type().is_fifo(),
+        "the FIFO marker was replaced"
+    );
+
+    let Storage { vm, place } = s;
+    let began = Instant::now();
+    let stopped = terminate(vm);
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "shutdown with a FIFO marker took {:?}",
+        began.elapsed()
+    );
+    let s = Storage {
+        vm: stopped.start(),
+        place,
+    };
+    let response = request(&s, APP, &alice(), "/application/head")
+        .timeout(Duration::from_secs(8))
+        .try_send()
+        .unwrap_or_else(|problem| panic!("private operation hung after restart: {problem}"));
+    assert_eq!(response.expect_status(200).json()["code"], "unavailable");
+    shared_probe(&s, &shared, &writer);
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::rename(&saved, &marker).unwrap();
+    check_bytes(
+        request(&s, APP, &alice(), "/application/serve"),
+        b"private-data",
+    );
+}
+
+#[test]
+fn cleanup_with_a_fifo_marker_keeps_the_application_claimed_and_other_storage_runs() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    upload(
+        request(&s, APP, &alice(), "/application/put"),
+        b"private-data",
+    );
+    let (shared, writer) = prepare_shared(&s);
+    let root = s.root();
+    let marker = private_marker(&root);
+    let namespace = private_namespace_with_file(&root, "private-data");
+    let saved = s.place.base.join("saved-valid-cleanup-marker");
+    std::fs::rename(&marker, &saved).unwrap();
+    mkfifo(&marker);
+    let sql = platform_sql(&s.vm);
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    admin::expire(&sql, APP);
+    wait::until(
+        "the expired Application claimed with a FIFO marker",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some()
+                .then_some(())
+        },
+    );
+    let carol_api = s.vm.api_as(&carol());
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some(),
+            "cleanup released the Application with a FIFO marker"
+        );
+        assert_eq!(carol_api.create_application(APP).status, 409);
+        assert!(
+            std::fs::metadata(&marker).unwrap().file_type().is_fifo(),
+            "cleanup replaced the FIFO marker"
+        );
+        assert!(
+            namespace.join("docs/file").exists(),
+            "cleanup removed private files with a FIFO marker"
+        );
+        shared_probe(&s, &shared, &writer);
+    });
+    let Storage { vm, place } = s;
+    let began = Instant::now();
+    let stopped = terminate(vm);
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "shutdown while cleanup has a FIFO marker took {:?}",
+        began.elapsed()
+    );
+    let _s = Storage {
+        vm: stopped.start(),
+        place,
+    };
+    wait::rounds(3, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some(),
+            "restart with a FIFO marker released the retired Application"
+        );
+    });
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::rename(&saved, &marker).unwrap();
+    wait::until(
+        "name released after the valid marker returns",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !namespace.exists())
+            .then_some(())
+        },
+    );
+    assert!(!namespace.exists());
+}
+
+#[test]
+fn marker_publication_clears_stale_temporaries_and_publishes_a_whole_marker() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let root = s.root();
+    let folder = private_root(&root);
+    std::fs::create_dir_all(&folder).unwrap();
+    let stale = folder.join("..vibe-installation.0123456789abcdef.partial");
+    let young = folder.join("..vibe-installation.fedcba9876543210.partial");
+    std::fs::write(&stale, b"half of an earlier marker").unwrap();
+    std::fs::write(&young, b"half of a live write").unwrap();
+    let old = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale)
+        .unwrap();
+    old.set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    let legacy_file = legacy_private_application(&root, "pre-marker").join("docs/file");
+    std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_file, b"pre-marker-bytes").unwrap();
+    let put = upload(request(&s, APP, &bob(), "/application/put"), b"bound-data");
+    assert_eq!(put.json()["size"], "bound-data".len());
+    let marker = private_marker(&root);
+    assert!(marker.is_file(), "missing marker was not published");
+    let bytes = std::fs::read(&marker).unwrap();
+    assert_eq!(
+        bytes.len(),
+        64,
+        "marker was not published whole: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(!stale.exists(), "stale marker temporary was not removed");
+    assert!(
+        young.exists(),
+        "a young marker temporary from a live write was removed"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_file).unwrap(),
+        b"pre-marker-bytes",
+        "a pre-marker private file was changed"
+    );
+}
+
+#[test]
+fn a_partial_or_mismatched_marker_is_refused_without_overwriting_or_binding() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let root = s.root();
+    let folder = private_root(&root);
+    std::fs::create_dir_all(&folder).unwrap();
+    let marker = private_marker(&root);
+    std::fs::write(&marker, b"partial-marker").unwrap();
+    let before = std::fs::read(&marker).unwrap();
+    let sql = platform_sql(&s.vm);
+    let response = request(&s, APP, &bob(), "/application/put?key=blocked.txt")
+        .method("POST")
+        .header("content-type", "application/octet-stream")
+        .body(b"x")
+        .timeout(Duration::from_secs(8))
+        .try_send()
+        .unwrap_or_else(|problem| panic!("private operation hung on a partial marker: {problem}"));
+    let answer = response.expect_status(200).json();
+    assert_eq!(answer["code"], "unavailable", "{answer}");
+    assert_eq!(answer["refused"], false, "{answer}");
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        before,
+        "the mismatched marker was overwritten"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("0"),
+        "a mismatched marker bound the root to the installation"
+    );
+    std::fs::remove_file(&marker).unwrap();
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put?key=allowed.txt"),
+        b"allowed",
+    );
+    assert_eq!(put.json()["size"], "allowed".len());
+    assert!(private_marker(&root).is_file());
+    assert_eq!(std::fs::read(private_marker(&root)).unwrap().len(), 64);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
+fn private_operations_use_the_verified_base_while_the_root_path_is_substituted() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let bind = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(bind.json()["size"], "private-data".len());
+    let root = s.root();
+    let marker = private_marker(&root);
+    let saved = s.place.base.join("saved-marker-for-missing");
+    std::fs::rename(&marker, &saved).unwrap();
+    let response = request(&s, APP, &bob(), "/application/put?key=no-marker.txt")
+        .method("POST")
+        .header("content-type", "application/octet-stream")
+        .body(b"x")
+        .timeout(Duration::from_secs(8))
+        .try_send()
+        .unwrap_or_else(|problem| {
+            panic!("private operation hung with the marker removed: {problem}")
+        });
+    let answer = response.expect_status(200).json();
+    assert_eq!(answer["code"], "unavailable", "{answer}");
+    assert_eq!(answer["refused"], false, "{answer}");
+    assert!(!root.join("no-marker.txt").exists());
+    std::fs::rename(&saved, &marker).unwrap();
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let namespace = private_namespace_with_file(&root, "private-data");
+    let base = s.place.base.clone();
+    let hold = base.join("valid-root-hold");
+    let wrong = base.join("unverified-root");
+    std::fs::create_dir(&wrong).unwrap();
+    let done = AtomicBool::new(false);
+    let barrier = Barrier::new(7);
+    let storage = &s;
+    std::thread::scope(|scope| {
+        let swapper_barrier = &barrier;
+        let swapper_done = &done;
+        let root_ref = &root;
+        let hold_ref = &hold;
+        let wrong_ref = &wrong;
+        let swapper = scope.spawn(move || {
+            swapper_barrier.wait();
+            for _ in 0..400 {
+                if swapper_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::fs::rename(root_ref, hold_ref).unwrap();
+                std::fs::rename(wrong_ref, root_ref).unwrap();
+                wait::rounds(1, Duration::from_millis(2), |_| {});
+                std::fs::rename(root_ref, wrong_ref).unwrap();
+                std::fs::rename(hold_ref, root_ref).unwrap();
+            }
+        });
+        let mut workers = Vec::new();
+        for worker in 0..5 {
+            let worker_barrier = &barrier;
+            workers.push(scope.spawn(move || {
+                worker_barrier.wait();
+                for round in 0..20 {
+                    let key = format!("race/{worker}/{round}");
+                    let response =
+                        request(storage, APP, &bob(), &format!("/application/put?key={key}"))
+                            .method("POST")
+                            .header("content-type", "application/octet-stream")
+                            .body(b"x")
+                            .timeout(Duration::from_secs(6))
+                            .try_send()
+                            .unwrap_or_else(|problem| {
+                                panic!(
+                                    "private operation {key} did not end while the root was substituted: {problem}"
+                                )
+                            });
+                    let answer = response.expect_status(200).json();
+                    if answer["code"] == "unavailable" {
+                        assert_eq!(answer["refused"], false, "unavailable put: {answer}");
+                    } else {
+                        assert_eq!(answer["key"], key.as_str(), "put answer: {answer}");
+                    }
+                }
+            }));
+        }
+        barrier.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+    });
+    assert!(root.is_dir(), "the valid root path was not restored");
+    assert!(marker.is_file());
+    assert!(
+        namespace.join("docs/file").exists(),
+        "the verified namespace disappeared"
+    );
+    assert_eq!(
+        tree(&wrong),
+        Vec::<String>::new(),
+        "a private operation wrote into the unverified root"
+    );
 }

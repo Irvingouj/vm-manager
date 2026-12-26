@@ -1773,3 +1773,187 @@ fn recurring_work_stops_and_cannot_replay_on_restore_or_follow_the_name() {
         json!([])
     );
 }
+
+#[test]
+fn a_job_row_changed_by_a_concurrent_update_keeps_release_claimed_until_retried() {
+    let vm = admin::start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    admin::delete(&owner, APP);
+    let sql = platform_sql(&vm);
+    sql.batch(
+        "INSERT INTO jobs (id, application, user_id, name, state, reason, next_at, retry, revision,
+                           stand_in_groups, application_id)
+         VALUES ('fixture-held-job', 'board', 'alice', 'digest', 'blocked', 'fixture',
+                 now() + interval '1 day', false, 0, ARRAY['staff'], NULL);
+         CREATE SEQUENCE fixture_job_delete_attempts;
+         CREATE FUNCTION fixture_pause_job_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM nextval('fixture_job_delete_attempts');
+           RAISE EXCEPTION 'fixture: job delete retry paused';
+         END $$;
+         CREATE TRIGGER fixture_pause_job_delete BEFORE DELETE ON jobs
+           FOR EACH ROW WHEN (OLD.id = 'fixture-held-job')
+           EXECUTE FUNCTION fixture_pause_job_delete();
+         CREATE TABLE fixture_application_deletes (id bigint NOT NULL, job_left boolean NOT NULL);
+         CREATE FUNCTION fixture_record_application_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO fixture_application_deletes
+             VALUES (OLD.id, EXISTS (SELECT 1 FROM jobs WHERE id = 'fixture-held-job'));
+           RETURN OLD;
+         END $$;
+         CREATE TRIGGER fixture_record_application_delete BEFORE DELETE ON applications
+           FOR EACH ROW WHEN (OLD.name = 'board')
+           EXECUTE FUNCTION fixture_record_application_delete()",
+    );
+    let holder = Sql::connect(vm.platform().url()).unwrap();
+    let holder_pid = holder.value("SELECT pg_backend_pid()").unwrap();
+    holder.batch("BEGIN");
+    let updated = holder.batch(
+        "UPDATE jobs SET revision = revision + 1 WHERE id = 'fixture-held-job' RETURNING revision",
+    );
+    assert_eq!(updated.len(), 1, "the held job row was not updated");
+    admin::set_expiry_in_past(&sql, APP, 1);
+    wait::until(
+        "cleanup's job DELETE waiting on the held row",
+        Duration::from_secs(15),
+        Duration::from_millis(20),
+        || {
+            sql.value(&format!(
+                "SELECT 1 FROM pg_stat_activity
+                  WHERE datname=current_database()
+                    AND pid NOT IN (pg_backend_pid(), {holder_pid})
+                    AND {holder_pid} = ANY(pg_blocking_pids(pid))"
+            ))
+            .is_some()
+            .then_some(())
+        },
+    );
+    holder.batch("COMMIT");
+    drop(holder);
+    wait::until(
+        "the skipped job row is retried by cleanup",
+        Duration::from_secs(15),
+        Duration::from_millis(20),
+        || {
+            let app = sql.value("SELECT 1 FROM applications WHERE name='board'");
+            let job = sql.value("SELECT 1 FROM jobs WHERE id='fixture-held-job'");
+            if app.is_none() && job.is_some() {
+                panic!("the name was released while the expired Application's job row remained");
+            }
+            sql.value("SELECT 1 FROM fixture_job_delete_attempts WHERE is_called")
+                .map(|_| ())
+        },
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM applications WHERE name='board' AND retiring")
+            .as_deref(),
+        Some("1"),
+        "the first cleanup turn did not keep the Application claimed"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM jobs WHERE id='fixture-held-job'")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        vm.api_as(&carol()).create_application(APP).status,
+        409,
+        "the name was released while the job row remained"
+    );
+    assert!(
+        sql.value("SELECT 1 FROM fixture_application_deletes WHERE job_left")
+            .is_none(),
+        "the applications row delete was attempted while the job row remained"
+    );
+    sql.batch("DROP TRIGGER fixture_pause_job_delete ON jobs");
+    wait::until(
+        "cleanup deletes the job and releases the name",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value("SELECT 1 FROM applications WHERE name='board'")
+                .is_none()
+                && sql
+                    .value("SELECT 1 FROM jobs WHERE id='fixture-held-job'")
+                    .is_none())
+            .then_some(())
+        },
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM fixture_application_deletes")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM fixture_application_deletes WHERE job_left")
+            .as_deref(),
+        Some("0"),
+        "the applications row was deleted while the job row remained"
+    );
+}
+
+#[test]
+fn a_remaining_static_row_keeps_release_claimed_until_cleanup_can_delete_it() {
+    let vm = admin::start();
+    let owner = vm.api_as(&alice());
+    owner.create_application(APP).expect_status(201);
+    let sql = platform_sql(&vm);
+    let digest = "d".repeat(64);
+    sql.batch(&format!(
+        "INSERT INTO static_files (application_name, sha256, size, sent_by)
+           VALUES ('board', {digest}, 1, 'alice');
+         CREATE FUNCTION fixture_skip_static_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER fixture_skip_static_delete BEFORE DELETE ON static_files
+           FOR EACH ROW WHEN (OLD.application_name = 'board')
+           EXECUTE FUNCTION fixture_skip_static_delete()",
+        digest = literal(&digest)
+    ));
+    admin::delete(&owner, APP);
+    admin::set_expiry_in_past(&sql, APP, 1);
+    wait::until(
+        "the expired Application claimed while its static delete is skipped",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            let app = sql.value("SELECT 1 FROM applications WHERE name='board' AND retiring");
+            if app.is_none()
+                && sql
+                    .value("SELECT 1 FROM static_files WHERE application_name='board'")
+                    .is_some()
+            {
+                panic!("cleanup released the Application while its static row remained");
+            }
+            app.map(|_| ())
+        },
+    );
+    let carol_api = vm.api_as(&carol());
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='board' AND retiring")
+                .is_some(),
+            "cleanup released the Application while a static row remained"
+        );
+        assert_eq!(carol_api.create_application(APP).status, 409);
+        assert_eq!(
+            sql.value("SELECT count(*) FROM static_files WHERE application_name='board'")
+                .as_deref(),
+            Some("1")
+        );
+    });
+    sql.batch("DROP TRIGGER fixture_skip_static_delete ON static_files");
+    wait::until(
+        "name released after the static row can be deleted",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value("SELECT 1 FROM applications WHERE name='board'")
+                .is_none()
+                && sql
+                    .value("SELECT 1 FROM static_files WHERE application_name='board'")
+                    .is_none())
+            .then_some(())
+        },
+    );
+}
