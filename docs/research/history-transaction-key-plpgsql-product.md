@@ -1,6 +1,6 @@
 # Product verification: PL/pgSQL transaction_key on the real program
 
-2026-12-26 · #59 (measurement only; no product edits in this file)
+2026-12-26 · #59 · Verified on Linux with function tracking enabled
 
 The committed product change (`50416f58`, schema/PG function and form-10
 fingerprint) was measured with the unchanged existing
@@ -56,14 +56,17 @@ Paired adjacent-block turn-1 `NEW − OLD` medians:
 The real product confirms the measured nested `transaction_key` gain: about
 **8–10 µs per verification** in all six turn/condition comparisons, with every
 paired block difference negative. `vm.attached` inclusive medians are lower
-in five of six cells (about 5–7.5 µs warm; first call at 24 holders only
-−1.24 µs with mixed paired signs due spread). First `vm.attached` remains
+in all six cells. Five fell by about 5–7.5 µs. At 24 holders the first
+call fell by only 1.24 µs overall and was slower in three of four pairs.
+First `vm.attached` remains
 above 30 µs at 24 holders (~40 µs) and near 36 µs at 0 holders; responses 2/3
 are ~15–17 µs. Thus the 30 µs target remains open.
 
 The `track_functions=all` UPDATE statement timer medians are higher for `NEW`
 in this run (with mixed paired signs at 24 holders); this is the same
 instrumented-statement caveat as before and is not a clean statement-level
-regression claim. The separate tracking-disabled comparison found no
-reproducible statement slowdown. No tag, validation, cleanup or product
-changes were made here.
+regression claim. The [tracking-disabled comparison](history-current-key-transaction-key-tracking-off.md)
+used a replacement function in disposable databases. It did not reproduce
+the slowdown. A [second comparison with tracking disabled](history-transaction-key-plpgsql-product-tracking-off.md)
+used the two binaries above and found lower UPDATE medians in all six
+comparisons. The size of the full statement effect remains uncertain.
