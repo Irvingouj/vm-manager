@@ -1021,12 +1021,14 @@ pub const STEPS: &[Step] = &[
         name: "the installation's bound private Storage root",
         sql: "
         -- One row once this installation has bound a Storage root for
-        -- Application private Storage (ADR 0050): the portable marker in
-        -- that root's reserved private subtree matches the installation's
-        -- durable identity. Presence binds the root; no path, device or
-        -- inode is stored.
+        -- Application private Storage (ADR 0050). binding_id is the
+        -- durable identifier chosen once at that first binding; the
+        -- portable marker in the root's reserved private subtree records
+        -- both the installation's durable identity and this binding_id.
+        -- No path, device or inode is stored.
         CREATE TABLE private_storage_root (
-            one boolean PRIMARY KEY DEFAULT true CHECK (one)
+            one boolean PRIMARY KEY DEFAULT true CHECK (one),
+            binding_id text NOT NULL CHECK (binding_id ~ '^[0-9a-f]{32}$')
         );
     ",
     },

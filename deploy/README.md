@@ -365,12 +365,16 @@ and quota. Monitor free space and inodes for the whole mount.
 The platform lazily binds the configured `--storage-root` by writing the
 hidden portable marker `.vibe-staging/private-v1/.vibe-installation` on the
 first private Storage operation (or when cleanup first finds pre-marker
-private files on a usable root). The marker matches the installation's
-durable identity, not an absolute path, device or inode. Include it in
-Storage backups and restores: a restored copy under new paths, inodes or
-host with hidden entries preserved matches and is accepted. After binding,
-a missing root, no `--storage-root`, a different root or an empty directory
-substituted at the same path is not adopted, and expiry keeps the
+private files on a usable root). The marker records both the installation's
+durable identity and the durable binding identifier kept in the platform
+database's one-row `private_storage_root` binding, not an absolute path,
+device or inode. Include it in Storage backups and restores together with
+the platform database: a restored copy under new paths, inodes or hosts with
+hidden entries preserved carries the same installation identity and binding
+identifier and is accepted as the same binding. A root carrying a different
+binding identifier or a partial or mismatched marker is refused. After
+binding, a missing root, no `--storage-root`, a different root or an empty
+directory substituted at the same path is not adopted, and expiry keeps the
 Application claimed and its name reserved until the bound root is usable
 again. An installation that never used private Storage has no marker or
 binding and can expire Applications without a storage root. Before this
@@ -508,11 +512,12 @@ hosted Git repository and this Application's push records, including
 platform records of external Git pushes, before releasing the name.
 External Git repositories and their contents are untouched. Private
 Storage is removed only through a usable configured storage root whose
-portable marker matches the installation's binding; a missing, different
-or substituted root keeps the Application claimed and the name reserved
-until the bound root returns. If the name stays reserved, check the
-platform logs and ask the DBA to investigate open sessions, database
-ownership and role permissions. Leave the reserved names and roles intact.
+portable marker matches both the installation identity and the recorded
+binding identifier; a missing, different or substituted root keeps the
+Application claimed and the name reserved until the bound root returns. If
+the name stays reserved, check the platform logs and ask the DBA to
+investigate open sessions, database ownership and role permissions. Leave
+the reserved names and roles intact.
 
 Before dropping an own database the worker ships outstanding Change
 history in batches. The installation login needs to connect to that
@@ -610,7 +615,7 @@ sudo -u postgres pg_ctl -D "$d" stop -m fast -w
 sudo -u postgres tar -C "$d" -cf - . > /secure/vibe-db-backup/cluster.tar
 ```
 
-Transfer that archive securely to `$b/cluster.tar` on the installation host. For **either** cluster, finish there. Archive the entire Storage directory, including hidden entries (including `.vibe-staging/private-v1/.vibe-installation`, the portable root marker). Use GNU tar with user extended attributes on both backup and restore: copying only file bytes loses stored content types. If `VIBE_STORAGE_DIR` points outside the site, first run `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe/storage -cf - . > "$b/storage.tar"` with the actual path. Include any out-of-tree configuration and link targets separately.
+Transfer that archive securely to `$b/cluster.tar` on the installation host. For **either** cluster, finish there. Archive the entire Storage directory, including hidden entries (including `.vibe-staging/private-v1/.vibe-installation`, the portable root marker recording the installation identity and binding identifier). Use GNU tar with user extended attributes on both backup and restore: copying only file bytes loses stored content types. If `VIBE_STORAGE_DIR` points outside the site, first run `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe/storage -cf - . > "$b/storage.tar"` with the actual path. Include any out-of-tree configuration and link targets separately.
 
 ```sh
 sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -cf - . > "$b/site.tar"
@@ -635,7 +640,7 @@ chmod 600 .env
 export COMPOSE_PROJECT_NAME=vibe-recovery
 ```
 
-Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Include the hidden `.vibe-staging/private-v1/.vibe-installation` marker; new paths, inodes and hosts are accepted because it matches the installation's durable identity. Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
+Restore any separate Storage archive into a new directory (`sudo mkdir /srv/vibe-recovery-storage` then `sudo tar --numeric-owner --xattrs --xattrs-include='user.*' -C /srv/vibe-recovery-storage -xpf - < "$b/storage.tar"`). Include the hidden `.vibe-staging/private-v1/.vibe-installation` marker together with the platform database backup; the copy restores the same binding at new paths, inodes and hosts because its marker matches both the installation's durable identity and the recorded binding identifier. Set `VIBE_STORAGE_DIR` in the restored `.env` to that copy. Check every bind mount, including absolute paths, and restore outside configuration. Preserve modes and ownership, especially `65532` for writable Storage folders and the private key. Keep the original key, domain and credentials.
 
 **Both configurations.** Restore Git and Postgres together before starting `vibe`. With the supplied volume naming, refuse an existing project or volume. Create containers without starting them. Remove only the empty seed directory; refuse any other contents. Use the same Compose overrides throughout, including `-f compose.yaml -f compose.own-postgres.yaml` for external Postgres.
 

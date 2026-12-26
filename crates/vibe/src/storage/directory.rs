@@ -77,8 +77,10 @@ use super::files::Files;
 use super::key::{self, KEY_BYTES, Key, SEGMENTS};
 use super::{
     Backend, CHUNK, CONTENT_TYPE_ATTRIBUTE, CONTENT_TYPE_BYTES, Delimiter, FILE_BYTES, Failure,
-    GivenUp, Got, Kind, ListQuery, Metadata, NotServed, OPERATION_TIME, Op, PAGE, Page, Position,
-    Reading, Source, Unreachable, Until, content_type_of, etag_of, is_content_type,
+    GivenUp, Got, Kind, ListQuery, Metadata, NotServed, OPERATION_TIME, Op, PAGE,
+    PRIVATE_BINDING_HEX, PRIVATE_INSTALLATION_HEX, Page, Position, PrivateBindingId,
+    PrivateInstallationId, Reading, Source, Unreachable, Until, content_type_of, etag_of,
+    is_content_type,
 };
 use crate::answer::RefusalReason;
 use crate::application_name::ApplicationName;
@@ -116,31 +118,36 @@ const PRIVATE_REMOVE_WAIT: Duration = Duration::from_secs(3);
 /// namespaces and the installation's portable marker.
 const PRIVATE_BASE: &str = "private-v1";
 
-/// The portable marker inside that reserved directory, matching the root
-/// to the installation's durable identity (ADR 0050).
+/// The portable marker inside that reserved directory, recording the
+/// installation's durable identity and the binding identifier (ADR 0050).
 const PRIVATE_MARKER: &str = ".vibe-installation";
 
-/// A marker is HMAC-SHA256 in lower-case hex: 64 ASCII bytes.
-const PRIVATE_MARKER_BYTES: usize = 64;
+/// The fixed first line of the portable marker layout.
+const PRIVATE_MARKER_HEADER: &str = "vibe-private-storage-1";
+
+/// The marker layout: a header line, the installation identity, and the
+/// binding identifier, each on its own line in lower-case hex.
+const PRIVATE_MARKER_BYTES: usize =
+    PRIVATE_MARKER_HEADER.len() + 1 + PRIVATE_INSTALLATION_HEX + 1 + PRIVATE_BINDING_HEX + 1;
 
 /// How long one root marker check, binding or name lookup waits on the
 /// file threads.
 const PRIVATE_ROOT_WAIT: Duration = Duration::from_secs(3);
 
 /// What binding a configured storage root for expiry cleanup came to.
-/// `Bound` carries the verified base opened once for the marker check and
-/// the removal that follows it.
+/// `Bound` carries the binding identifier whose marker was published or
+/// adopted on the root; the row must confirm it before files are removed.
 pub(crate) enum CleanupBinding {
-    Bound(Arc<PrivateBase>),
+    Bound(PrivateBindingId),
     Unused,
     Missing,
     Refused,
 }
 
-/// A configured storage root and its reserved private base, opened and
-/// verified together and pinned for one operation or cleanup turn. Every
-/// private directory and marker check is reached through these
-/// descriptors, never by opening the configured path again.
+/// A configured storage root and its reserved private base, opened
+/// together and pinned for one operation or cleanup turn. Every private
+/// directory and marker check is reached through these descriptors,
+/// never by opening the configured path again.
 pub(crate) struct PrivateBase {
     root: Opened,
     base: Opened,
@@ -155,15 +162,29 @@ impl PrivateBase {
         private_child(&self.base, namespace.as_str()).map(Arc::new)
     }
 
-    fn marker_state(&self, marker: &str) -> MarkerState {
+    fn marker(&self) -> PrivateMarker {
         if self.root.dev != self.base.dev {
-            return MarkerState::Differs;
+            return PrivateMarker::Invalid;
         }
-        marker_state(self.base.fd.as_fd(), marker)
+        read_private_marker(self.base.fd.as_fd())
     }
 
-    fn publish_marker(&self, marker: &str) -> bool {
-        write_private_marker(self.base.fd.as_fd(), marker)
+    fn matches(&self, installation: &PrivateInstallationId, binding: &PrivateBindingId) -> bool {
+        matches!(
+            self.marker(),
+            PrivateMarker::Valid {
+                installation: own,
+                binding: held,
+            } if own == *installation && held == *binding
+        )
+    }
+
+    fn publish_marker(
+        &self,
+        installation: &PrivateInstallationId,
+        binding: &PrivateBindingId,
+    ) -> bool {
+        write_private_marker(self.base.fd.as_fd(), installation, binding)
     }
 
     fn staging(&self) -> Result<OwnedFd, Failure> {
@@ -200,10 +221,17 @@ enum BindMode {
     Cleanup,
 }
 
-/// What binding a configured root came to, carrying the opened base when
-/// it bound.
+/// A configured root opened and bound for one first-binding attempt: the
+/// pinned base and the binding identifier its marker carries.
+pub(crate) struct BoundRoot {
+    pub(crate) base: Arc<PrivateBase>,
+    pub(crate) binding: PrivateBindingId,
+}
+
+/// What binding a configured root came to, carrying the opened base and
+/// candidate identifier when it bound or adopted a marker.
 enum BindResult {
-    Bound(Arc<PrivateBase>),
+    Bound(BoundRoot),
     Unused,
     Missing,
     Refused,
@@ -216,12 +244,14 @@ enum RelativeBase {
     Missing,
 }
 
-/// What the marker file at the reserved place holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MarkerState {
+/// What the portable marker at the reserved place holds.
+enum PrivateMarker {
     Absent,
-    Matches,
-    Differs,
+    Valid {
+        installation: PrivateInstallationId,
+        binding: PrivateBindingId,
+    },
+    Invalid,
 }
 
 /// How often a directory that could not be used is tried again, at most.
@@ -2498,15 +2528,12 @@ fn ensure_subdir(parent: BorrowedFd<'_>, dev: Dev, name: &str) -> rustix::io::Re
     open_subdir(parent, name, dev)?.ok_or(Errno::NOENT)
 }
 
-/// Whether the portable marker in `base` is absent, matches `marker`
-/// exactly, or is anything else. Opened without blocking first, so a FIFO
-/// or device at the marker's name is refused without holding a file
-/// thread, and classified by `fstat` before a byte is read.
-fn marker_state(base: BorrowedFd<'_>, marker: &str) -> MarkerState {
-    let wanted = marker.as_bytes();
-    if wanted.len() != PRIVATE_MARKER_BYTES {
-        return MarkerState::Differs;
-    }
+/// What the portable marker in `base` holds: absent, a valid layout with
+/// its installation identity and binding identifier, or anything else.
+/// Opened without blocking first, so a FIFO or device at the marker's
+/// name is refused without holding a file thread, and classified by
+/// `fstat` before a byte is read.
+fn read_private_marker(base: BorrowedFd<'_>) -> PrivateMarker {
     let fd = match rustix::fs::openat(
         base,
         PRIVATE_MARKER,
@@ -2514,43 +2541,99 @@ fn marker_state(base: BorrowedFd<'_>, marker: &str) -> MarkerState {
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(Errno::NOENT) => return MarkerState::Absent,
-        Err(_) => return MarkerState::Differs,
+        Err(Errno::NOENT) => return PrivateMarker::Absent,
+        Err(_) => return PrivateMarker::Invalid,
     };
     let Ok(stat) = rustix::fs::fstat(&fd) else {
-        return MarkerState::Differs;
+        return PrivateMarker::Invalid;
     };
-    let expected = match i64::try_from(PRIVATE_MARKER_BYTES) {
-        Ok(size) => size,
-        Err(_) => return MarkerState::Differs,
+    let Ok(expected) = i64::try_from(PRIVATE_MARKER_BYTES) else {
+        return PrivateMarker::Invalid;
     };
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_size != expected {
-        return MarkerState::Differs;
+        return PrivateMarker::Invalid;
     }
     let mut bytes = [0_u8; PRIVATE_MARKER_BYTES];
     let mut file = std::fs::File::from(fd);
     if file.read_exact(&mut bytes).is_err() {
-        return MarkerState::Differs;
+        return PrivateMarker::Invalid;
     }
-    if bytes.as_slice() != wanted {
-        MarkerState::Differs
-    } else {
-        MarkerState::Matches
+    let mut extra = [0_u8; 1];
+    match file.read(&mut extra) {
+        Ok(0) => {}
+        _ => return PrivateMarker::Invalid,
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return PrivateMarker::Invalid;
+    };
+    parse_private_marker(text)
+}
+
+/// Reads the fixed marker layout: header, installation identity, binding
+/// identifier, each on its own line.
+fn parse_private_marker(text: &str) -> PrivateMarker {
+    if text.len() != PRIVATE_MARKER_BYTES {
+        return PrivateMarker::Invalid;
+    }
+    let mut lines = text.split('\n');
+    let (Some(header), Some(installation), Some(binding), Some(tail)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return PrivateMarker::Invalid;
+    };
+    if header != PRIVATE_MARKER_HEADER || !tail.is_empty() || lines.next().is_some() {
+        return PrivateMarker::Invalid;
+    }
+    let Some(installation) = PrivateInstallationId::parse(installation) else {
+        return PrivateMarker::Invalid;
+    };
+    let Some(binding) = PrivateBindingId::parse(binding) else {
+        return PrivateMarker::Invalid;
+    };
+    PrivateMarker::Valid {
+        installation,
+        binding,
     }
 }
 
-/// Publishes `marker` into `base` atomically and without replacing any
-/// existing entry. A target that appeared meanwhile is accepted only when
-/// it already holds the same marker. A crashed or failed write leaves only
-/// a stale temporary that the next attempt clears.
-fn write_private_marker(base: BorrowedFd<'_>, marker: &str) -> bool {
-    if marker.len() != PRIVATE_MARKER_BYTES {
+/// The fixed bytes of a marker naming `installation` and `binding`.
+fn private_marker_text(
+    installation: &PrivateInstallationId,
+    binding: &PrivateBindingId,
+) -> Option<String> {
+    let mut text = String::with_capacity(PRIVATE_MARKER_BYTES);
+    text.push_str(PRIVATE_MARKER_HEADER);
+    text.push('\n');
+    text.push_str(installation.as_str());
+    text.push('\n');
+    text.push_str(binding.as_str());
+    text.push('\n');
+    (text.len() == PRIVATE_MARKER_BYTES).then_some(text)
+}
+
+/// Publishes the marker naming `installation` and `binding` into `base`
+/// atomically and without replacing any existing entry. A target that
+/// appeared meanwhile is accepted only when it already holds the same
+/// installation and binding. A crashed or failed write leaves only a
+/// stale temporary that the next attempt clears.
+fn write_private_marker(
+    base: BorrowedFd<'_>,
+    installation: &PrivateInstallationId,
+    binding: &PrivateBindingId,
+) -> bool {
+    let Some(text) = private_marker_text(installation, binding) else {
         return false;
-    }
-    match disk::write_new_atomic_at(base, PRIVATE_MARKER, marker.as_bytes(), Some(FILE_MODE)) {
+    };
+    match disk::write_new_atomic_at(base, PRIVATE_MARKER, text.as_bytes(), Some(FILE_MODE)) {
         Ok(()) => true,
         Err(disk::WriteNew::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            marker_state(base, marker) == MarkerState::Matches
+            matches!(
+                read_private_marker(base),
+                PrivateMarker::Valid {
+                    installation: own,
+                    binding: held,
+                } if own == *installation && held == *binding
+            )
         }
         Err(_) => false,
     }
@@ -2682,8 +2765,13 @@ impl Drop for HeldPath {
 
 /// Removes both private namespaces of an Application on one opened and
 /// verified base within one removal turn's entry and time bounds.
-fn remove_namespaces_before(base: &PrivateBase, marker: &str, namespaces: &[Namespace; 2]) -> bool {
-    if base.marker_state(marker) != MarkerState::Matches {
+fn remove_namespaces_before(
+    base: &PrivateBase,
+    installation: &PrivateInstallationId,
+    binding: &PrivateBindingId,
+    namespaces: &[Namespace; 2],
+) -> bool {
+    if !base.matches(installation, binding) {
         return false;
     }
     let until = Until::new(Instant::now() + PRIVATE_REMOVE_TURN);
@@ -2919,38 +3007,46 @@ impl Root {
     }
 
     /// Opens and verifies the bound root and its reserved base once,
-    /// keeping those descriptors for the work that follows. Never creates
-    /// anything.
-    fn open_verified_sync(self: &Arc<Self>, marker: &str) -> Option<Arc<PrivateBase>> {
+    /// checking that its portable marker names both `installation` and
+    /// `binding`, and keeping those descriptors for the work that follows.
+    /// Never creates anything.
+    fn open_verified_sync(
+        self: &Arc<Self>,
+        installation: &PrivateInstallationId,
+        binding: &PrivateBindingId,
+    ) -> Option<Arc<PrivateBase>> {
         let RelativeBase::Present(base) = self
             .open_reserved(RootLookup::Existing, ReservedBaseOpen::Existing)
             .ok()?
         else {
             return None;
         };
-        if base.marker_state(marker) == MarkerState::Matches {
+        if base.matches(installation, binding) {
             Some(Arc::new(base))
         } else {
             None
         }
     }
 
-    /// Binds the configured storage root on the first private Storage
-    /// operation: its portable marker is published atomically when absent
-    /// or matched when present, and the opened root and base are returned
-    /// pinned for the operation. A missing, unreadable or mismatched root
-    /// is refused and never overwritten.
+    /// Binds the configured storage root for a first private Storage
+    /// operation: when the marker is absent a fresh binding identifier is
+    /// drawn and its marker published atomically; a valid marker for this
+    /// installation is adopted without rewriting it. The opened root,
+    /// base and candidate identifier are returned pinned for the operation
+    /// only after the caller records that identifier. A missing,
+    /// unreadable, mismatched or invalid marker, or no randomness, is
+    /// refused and nothing existing is overwritten.
     pub(crate) async fn bind_for_use(
         self: &Arc<Self>,
         files: &Files,
-        marker: &str,
+        installation: &PrivateInstallationId,
         application: &ApplicationName,
-    ) -> Option<Arc<PrivateBase>> {
+    ) -> Option<BoundRoot> {
         match self
-            .bind(files, marker, BindMode::Use, Some(application))
+            .bind(files, installation, BindMode::Use, Some(application))
             .await
         {
-            BindResult::Bound(base) => Some(base),
+            BindResult::Bound(bound) => Some(bound),
             BindResult::Unused | BindResult::Missing | BindResult::Refused => None,
         }
     }
@@ -2962,10 +3058,13 @@ impl Root {
     pub(crate) async fn bind_for_cleanup(
         self: &Arc<Self>,
         files: &Files,
-        marker: &str,
+        installation: &PrivateInstallationId,
     ) -> CleanupBinding {
-        match self.bind(files, marker, BindMode::Cleanup, None).await {
-            BindResult::Bound(base) => CleanupBinding::Bound(base),
+        match self
+            .bind(files, installation, BindMode::Cleanup, None)
+            .await
+        {
+            BindResult::Bound(bound) => CleanupBinding::Bound(bound.binding),
             BindResult::Unused => CleanupBinding::Unused,
             BindResult::Missing => CleanupBinding::Missing,
             BindResult::Refused => CleanupBinding::Refused,
@@ -2975,13 +3074,13 @@ impl Root {
     async fn bind(
         self: &Arc<Self>,
         files: &Files,
-        marker: &str,
+        installation: &PrivateInstallationId,
         mode: BindMode,
         application: Option<&ApplicationName>,
     ) -> BindResult {
         let root = Arc::clone(self);
-        let marker = marker.to_owned();
-        let job = move || root.bind_root_sync(&marker, mode);
+        let installation = installation.clone();
+        let job = move || root.bind_root_sync(&installation, mode);
         let answer = tokio::time::timeout(PRIVATE_ROOT_WAIT, async {
             let receiver = files.run(job, application).await?;
             Some(receiver.await.unwrap_or(BindResult::Refused))
@@ -2994,18 +3093,20 @@ impl Root {
     }
 
     /// Whether the configured storage root is usable and its portable
-    /// marker matches the installation's binding, returning that same
-    /// opened base for the operation that asked. Never creates a root,
-    /// reserved directory or marker.
+    /// marker names both `installation` and `binding`, returning that
+    /// same opened base for the operation that asked. Never creates a
+    /// root, reserved directory or marker.
     pub(crate) async fn open_bound_base(
         self: &Arc<Self>,
         files: &Files,
-        marker: &str,
+        installation: &PrivateInstallationId,
+        binding: &PrivateBindingId,
         application: Option<&ApplicationName>,
     ) -> Option<Arc<PrivateBase>> {
         let root = Arc::clone(self);
-        let marker = marker.to_owned();
-        let job = move || root.open_verified_sync(&marker);
+        let installation = installation.clone();
+        let binding = binding.clone();
+        let job = move || root.open_verified_sync(&installation, &binding);
         let answer = tokio::time::timeout(PRIVATE_ROOT_WAIT, async {
             let receiver = files.run(job, application).await?;
             receiver.await.ok().flatten()
@@ -3019,17 +3120,18 @@ impl Root {
 
     /// Permanently removes both private namespaces of one Application
     /// (the current id-based one and the legacy name-based one), after
-    /// checking the usable configured root and its portable marker on the
-    /// file threads and using that same opened base for the removal.
-    /// Never follows a link out of a namespace and touches no other
-    /// directory beneath `.vibe-staging/private-v1/`. A missing root or a
-    /// different marker is never success. `false` when a step failed or
-    /// the turn's work bound ran out; the caller keeps the Application
-    /// claimed and retries.
+    /// checking the usable configured root and its portable marker names
+    /// both `installation` and `binding` on the file threads and using
+    /// that same opened base for the removal. Never follows a link out of
+    /// a namespace and touches no other directory beneath
+    /// `.vibe-staging/private-v1/`. A missing root or a different marker
+    /// is never success. `false` when a step failed or the turn's work
+    /// bound ran out; the caller keeps the Application claimed and retries.
     pub(crate) async fn remove_bound_private(
         self: &Arc<Self>,
         files: &Files,
-        marker: &str,
+        installation: &PrivateInstallationId,
+        binding: &PrivateBindingId,
         application: &ApplicationName,
         id: i64,
     ) -> bool {
@@ -3038,37 +3140,14 @@ impl Root {
             Namespace::new(application, None, None),
         ];
         let root = Arc::clone(self);
-        let marker = marker.to_owned();
+        let installation = installation.clone();
+        let binding = binding.clone();
         let job = move || -> bool {
-            let Some(base) = root.open_verified_sync(&marker) else {
+            let Some(base) = root.open_verified_sync(&installation, &binding) else {
                 return false;
             };
-            remove_namespaces_before(&base, &marker, &namespaces)
+            remove_namespaces_before(&base, &installation, &binding, &namespaces)
         };
-        let answer = tokio::time::timeout(PRIVATE_REMOVE_WAIT, async {
-            let receiver = files.run(job, None).await?;
-            receiver.await.ok()
-        })
-        .await;
-        matches!(answer, Ok(Some(true)))
-    }
-
-    /// Removes both namespaces on a base already opened and verified for
-    /// this cleanup turn, checking the marker again on that same base.
-    pub(crate) async fn remove_private_on(
-        self: &Arc<Self>,
-        files: &Files,
-        base: Arc<PrivateBase>,
-        marker: &str,
-        application: &ApplicationName,
-        id: i64,
-    ) -> bool {
-        let namespaces = [
-            Namespace::new(application, Some(id), None),
-            Namespace::new(application, None, None),
-        ];
-        let marker = marker.to_owned();
-        let job = move || remove_namespaces_before(&base, &marker, &namespaces);
         let answer = tokio::time::timeout(PRIVATE_REMOVE_WAIT, async {
             let receiver = files.run(job, None).await?;
             receiver.await.ok()
@@ -3106,7 +3185,11 @@ impl Root {
         Ok(Some(Opened::of(fd)?))
     }
 
-    fn bind_root_sync(self: &Arc<Self>, marker: &str, mode: BindMode) -> BindResult {
+    fn bind_root_sync(
+        self: &Arc<Self>,
+        installation: &PrivateInstallationId,
+        mode: BindMode,
+    ) -> BindResult {
         let (lookup, reserved) = match mode {
             BindMode::Use => (RootLookup::LocalOnUse, ReservedBaseOpen::Create),
             BindMode::Cleanup => (RootLookup::Existing, ReservedBaseOpen::Existing),
@@ -3117,16 +3200,28 @@ impl Root {
             Ok(RelativeBase::Missing) => return BindResult::Missing,
             Err(_) => return BindResult::Refused,
         };
-        match base.marker_state(marker) {
-            MarkerState::Matches => BindResult::Bound(Arc::new(base)),
-            MarkerState::Absent => {
-                if base.publish_marker(marker) {
-                    BindResult::Bound(Arc::new(base))
+        match base.marker() {
+            PrivateMarker::Valid {
+                installation: own,
+                binding,
+            } if &own == installation => BindResult::Bound(BoundRoot {
+                base: Arc::new(base),
+                binding,
+            }),
+            PrivateMarker::Absent => {
+                let Ok(binding) = PrivateBindingId::fresh() else {
+                    return BindResult::Refused;
+                };
+                if base.publish_marker(installation, &binding) {
+                    BindResult::Bound(BoundRoot {
+                        base: Arc::new(base),
+                        binding,
+                    })
                 } else {
                     BindResult::Refused
                 }
             }
-            MarkerState::Differs => BindResult::Refused,
+            _ => BindResult::Refused,
         }
     }
 

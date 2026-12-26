@@ -26,10 +26,12 @@ history, Versions, static files and staged pieces, permissions, and the
 local hosted Git repository and its push records, including platform
 records of external Git pushes, before releasing the name. Application
 private Storage is bound to the installation by a portable hidden marker
-in the storage root, so a restored copy works at new paths or inodes,
-while a missing or substituted bound root keeps the Application claimed
-and its name reserved until it returns; an installation that never used
-private Storage expires without a storage root. External Git repositories
+in the storage root recording the installation identity and the recorded
+binding identifier, so a restored copy works at new paths or inodes while
+a marker from a competing binding is refused; a missing or substituted
+bound root keeps the Application claimed and its name reserved until it
+returns; an installation that never used private Storage expires without
+a storage root. External Git repositories
 themselves are untouched. Backups may still contain copies made before
 removal. The Operation log keeps its own retention policy.
 
