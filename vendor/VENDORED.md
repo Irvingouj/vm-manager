@@ -946,6 +946,9 @@ terminated.
 
 | File | Change |
 |---|---|
-| `src/security/cpu_enforcer.rs` (`CpuEnforcer::new`, `begin_turn`, `end_turn`, fields `timer` and `target`) | Only `timeout_ms == 0` returns `None`; it still returns before any clock or timer setup, so a zero budget remains disabled and is never turned into `CpuTimeLimit`. With a nonzero budget, the initial thread CPU clock is read first: if it cannot be read, or Linux cannot create the POSIX CPU timer, the enforcer is returned terminated (with no timer or watchdog target) and logs the failure. Every consumer checks `was_terminated()` and refuses as `TerminationReason::CpuTimeLimit` before evaluating Application code, both for ordinary requests and Version loads. When setup succeeds, normal CPU accounting is unchanged. Mid-turn sampling and read failures are out of scope and unchanged. |
+| `src/security/cpu_enforcer.rs` (`CpuEnforcer::new`, `begin_turn`, `end_turn`, fields `timer` and `target`) | Only `timeout_ms == 0` returns `None`; it still returns before any clock or timer setup, so a zero budget remains disabled and is never turned into `CpuTimeLimit`. With a nonzero budget, the initial thread CPU clock is read first: if it cannot be read, the enforcer starts terminated, creates no timer or watchdog target, and logs the failure. Linux also sets it terminated when `timer_create` fails (logging there). On macOS and Windows, watchdog target creation may set it terminated when the watchdog is unavailable. When setup succeeds, normal CPU accounting is unchanged, including end-of-turn accounting on other Unix platforms. Consumers handle a terminated guard before evaluating Application code: Version load and ordinary request refuse as `TerminationReason::CpuTimeLimit`; `run_clear_guest_state` returns its reset CPU-limit text, and `drain_waituntil` observes termination through its event loop. Mid-turn sampling and read failures are out of scope and unchanged. |
 
-Held by `blackbox/tests/cpu_guard_setup.rs`.
+Held by `blackbox/tests/cpu_guard_setup.rs`, which exercises Linux
+`timer_create` failure by starting the child with no pending-signal allowance
+(`RLIMIT_SIGPENDING=0`); initial CPU clock-read failure is not exercised by
+that test.

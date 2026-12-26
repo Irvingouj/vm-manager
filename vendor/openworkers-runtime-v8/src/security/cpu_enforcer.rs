@@ -22,8 +22,11 @@
 //! `GetThreadTimes`. That clock advances in scheduler ticks (about 15.6 ms by
 //! default), so a turn overshoots by one tick plus one watchdog tick at most.
 //!
-//! Elsewhere the thread CPU clock is unavailable, so a configured nonzero
-//! budget starts terminated and the request is refused before running code.
+//! Other Unix platforms have the thread CPU clock for end-of-turn accounting
+//! but no in-turn watchdog. Where the thread CPU clock does not exist, or its
+//! initial read fails, or Linux cannot create the POSIX timer, a configured
+//! nonzero budget starts terminated and the request is refused before running
+//! code.
 //!
 //! Wall-clock time alone does not catch a worker that computes without
 //! waiting on I/O: crypto mining, an expensive regex, a tight loop.
@@ -80,11 +83,15 @@ impl CpuEnforcer {
             );
         }
 
-        let terminated = Arc::new(AtomicBool::new(false));
+        let terminated = Arc::new(AtomicBool::new(!clock_readable));
 
         #[cfg(target_os = "linux")]
         let timer = if clock_readable {
-            linux::Timer::new(turn, request, Arc::clone(&terminated))
+            let timer = linux::Timer::new(turn, request, Arc::clone(&terminated));
+            if timer.is_none() {
+                terminated.store(true, Ordering::SeqCst);
+            }
+            timer
         } else {
             None
         };
@@ -102,17 +109,6 @@ impl CpuEnforcer {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = (turn, request);
-
-        #[cfg(target_os = "linux")]
-        let ready = timer.is_some();
-        #[cfg(any(target_os = "macos", windows))]
-        let ready = target.is_some();
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let ready = clock_readable;
-
-        if !ready {
-            terminated.store(true, Ordering::SeqCst);
-        }
 
         let budget = Duration::from_millis(timeout_ms);
 
