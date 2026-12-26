@@ -18,12 +18,15 @@
 //! A connection serves one pool all its life, so it is never shared
 //! between a shared database's levels or between databases, and it goes
 //! back to its pool only shown
-//! clean: its transaction ended and its session state discarded (settings,
-//! search path, temp tables, prepared statements, cursors, advisory locks,
-//! `LISTEN` and any role change; cached function plans stay), both answered
-//! without error and the connection idle. Otherwise it is closed. The
-//! program never sends `SET ROLE` or `SET SESSION AUTHORIZATION` except to
-//! reset the session to its default user.
+//! clean: its transaction ended and its session reset according to the
+//! pool. A shared Resource pool sends `DISCARD ALL` (clearing cached plans
+//! too); an own database's runtime pool sends the selective reset that
+//! clears settings, search path, temp tables, prepared statements, cursors,
+//! advisory locks, `LISTEN` and any role change while keeping cached
+//! function plans. Both must be answered without error and leave the
+//! connection idle; otherwise it is closed. The program never sends
+//! `SET ROLE` or `SET SESSION AUTHORIZATION` except to reset the session to
+//! its default user.
 //!
 //! A transaction that stays open between operations (blackbox/CONTRACT.md,
 //! "Transactions") takes a connection with [`Pool::checkout`] and holds it
@@ -61,7 +64,7 @@ pub use identity::{
     LabelActor, LeaseError, ReadTransaction, RewriteToken, identity,
 };
 pub use wire::PgBool;
-use wire::{Connection, Exchange, WireError};
+use wire::{Connection, Exchange, Reset, WireError};
 
 pub use crate::platform_db::Password;
 
@@ -458,6 +461,10 @@ pub struct Pool {
     /// Connections not in use: at most `limits.size`, since each stands for
     /// a permit given back.
     idle: Mutex<Vec<Connection>>,
+    /// What every connection of this pool sends after a transaction before
+    /// it returns: `DISCARD ALL` for a shared Resource, the selective reset
+    /// that keeps cached function plans for an own database.
+    reset: Reset,
     /// An own database's keys and rotation gate: with them, every operation
     /// whose label has an actor gets the signed identity attached, not only
     /// the label.
@@ -485,6 +492,10 @@ impl Pool {
         current: Arc<Current>,
     ) -> Self {
         let size = limits.size.max(1);
+        let reset = match &source {
+            Source::OwnDatabase(_) => Reset::KeepFunctionPlans,
+            Source::Resource(_) => Reset::DiscardAll,
+        };
         Self {
             source,
             levels,
@@ -493,6 +504,7 @@ impl Pool {
             current,
             permits: Semaphore::new(size),
             idle: Mutex::new(Vec::with_capacity(size)),
+            reset,
             keys: None,
             runtime_login: None,
         }
@@ -767,18 +779,18 @@ impl Pool {
     /// stops waiting at any stage, before a statement can be sent.
     async fn new_connection(&self) -> Result<Connection, WireError> {
         let (Source::OwnDatabase(_), Some(login)) = (&self.source, &self.runtime_login) else {
-            return Connection::open(&self.target, self.limits.connect).await;
+            return Connection::open(&self.target, self.limits.connect, self.reset).await;
         };
         let deadline = Instant::now() + self.limits.connect;
         let repair = login.at_open(deadline);
         let open = async {
-            match Connection::open_now(&self.target).await {
+            match Connection::open_now(&self.target, self.reset).await {
                 Err(WireError::InvalidPassword) => match repair.await {
                     Repair::Restored => {
                         if deadline.saturating_duration_since(Instant::now()).is_zero() {
                             return Err(WireError::TimedOut);
                         }
-                        Connection::open_now(&self.target).await
+                        Connection::open_now(&self.target, self.reset).await
                     }
                     Repair::Failed => Err(WireError::InvalidPassword),
                 },
@@ -852,7 +864,8 @@ impl Pool {
     async fn end_from_outside(&self, stuck: wire::Stuck, whose: Option<&ApplicationName>) {
         let process_id = stuck.process_id;
         let ended = tokio::time::timeout(END_FROM_OUTSIDE, async {
-            let mut connection = Connection::open(&self.target, END_FROM_OUTSIDE).await?;
+            let mut connection =
+                Connection::open(&self.target, END_FROM_OUTSIDE, self.reset).await?;
             let sql = sql!(
                 "SELECT pg_terminate_backend({process_id})",
                 process_id = process_id
@@ -1458,7 +1471,7 @@ fn probe_failure(error: WireError) -> ProbeFailure {
 /// Connects as `target` and closes: the check of a write login, which is
 /// asked nothing. The socket is read only by the wire's bounded parser.
 pub async fn reach(target: &Target, limit: Duration) -> Result<(), ProbeFailure> {
-    Connection::open(target, limit)
+    Connection::open(target, limit, Reset::DiscardAll)
         .await
         .map(|_| ())
         .map_err(probe_failure)
@@ -1484,7 +1497,7 @@ pub async fn probe(
         statement,
         ..RunLimits::of(LimitSet::DEFAULTS)
     };
-    let mut connection = Connection::open(target, connect)
+    let mut connection = Connection::open(target, connect, Reset::DiscardAll)
         .await
         .map_err(probe_failure)?;
     // The probe's time runs from when the login connected, and is one time
