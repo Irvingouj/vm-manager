@@ -5700,6 +5700,19 @@ A request's memory has its limit (`request-memory`: its heap, and its buffers). 
 - "No argument and no native of the runtime lets an Application stop the program" ("A native that copies what it is given": a name is at most 1 KiB): a binding's name and its command are names too.
 - "Storage: Bounds" and the streams of a response's body: a stream ends once, and the text of its error is at most 16,384 bytes.
 
+## Initial CPU guard setup failures (chosen by the agent)
+
+Chosen by the agent for #40. A configured nonzero CPU limit (`max_cpu_time_ms > 0`; the installation's `request-cpu` is always nonzero) requires the engine to establish its CPU guard before evaluating Application code. If the initial CPU clock cannot be read on any platform, or Linux cannot create the POSIX CPU timer (`timer_create`), the attempt is refused at the CPU limit **before any Application code runs**: no script top-level, handler, promise reaction, timer callback, print, host call, operation or write from that code.
+
+The outcome is the same as the runtime's unavailable-watchdog `CpuTimeLimit`:
+
+- A Version load is refused `422` `load-not-finished` with `limit: "cpu"` and follows the existing unchanged-Version rules ("A Version is made only of a bundle that loads": no Version made, no number used, serving Version state unchanged, `printed: []`), with the existing `version-not-loaded` record. A load ended at a limit adds no `uncaught` record (that record remains the existing one for a thrown error).
+- An ordinary request is answered the fixed `500` with `x-vm-limit: cpu`, its `request` record carries `limit: "cpu"`, its Application log has the `cpu` limit row, and it has the existing `uncaught` record for a request ended at its CPU limit. No part of its code runs. Other requests and Applications whose own CPU guards can be established are unaffected; a persistent clock or timer outage can affect multiple requests. The serving Version state is unchanged; once the initial guard can be established, the next request or load is served normally without redeploying.
+
+A zero CPU budget (`max_cpu_time_ms = 0`) still disables the CPU limit: no CPU clock or timer is required for it, and their unavailability does not turn a zero-budget load or request into `CpuTimeLimit`.
+
+This decision covers initial guard setup only. A failure to read CPU time during a turn or from the watchdog's sampling after setup remains separate and open; it does not change the accounting of a guard that was established.
+
 ## Application Secrets: use a named credential on an approved outbound call
 
 ADR 0043. A Secret is a write-only credential a Platform administrator binds to one existing Application, one name and one HTTPS destination. It authorizes no access to a shared Resource. A Version can ask for it by name. The program supplies the credential to the service; the SDK cannot read it. A Platform administrator must trust the service (including all its paths, any tenant it can reach and what it may echo back) and the Application's Contributors with the use of that credential.
