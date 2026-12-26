@@ -1,11 +1,9 @@
 # Disposable Linux VM proof and two-Builder trial (#52)
 
-**Verified on Linux x64 glibc on 2026-12-26. This is a real KVM guest with a
-separate Linux kernel, not a second physical host and not a container.**
-The guest ran on the same physical host under QEMU/KVM. A container
-(Docker or rootless Podman) would share the host kernel and could not stand
-in for this test. Cross-physical-host behavior, a second network path and an
-external Git host remain unverified.
+**Verified on Linux x64 glibc on 2026-12-26.** The second Builder used a
+QEMU/KVM virtual machine with its own kernel and filesystem on the same
+physical host. A second physical host and an independent network path
+remain unverified.
 
 ## What ran
 
@@ -33,7 +31,7 @@ external Git host remain unverified.
   projects, initramfs trees, logs and package caches were under the scratch
   directory. That directory was removed after the successful run, and no
   smoke process was left running. The retained local summary log is
-  `/home/irvingou/.cache/issue52-vm-smoke.log`.
+  `~/.cache/issue52-vm-smoke.log`.
 
 No sudo, system package install, package publication, external upload or
 host network configuration change was made. The host account's normal
@@ -234,8 +232,8 @@ the full Linux package was not included.
 - **Loopback test transport only.** HTTPS used a generated test CA and
   wildcard test certificate; sign-in used the development stand-in with
   synthetic identities `dana` and `grace`. No real credentials, private
-  keys or host home/SSH files entered the guest. No external network,
-  registry, upload or publication was contacted. Only one explicit
+  keys or host home/SSH files entered the guest. After package downloads
+  on the host, the trial used only local services. Only one explicit
   guestfwd endpoint was exposed; there were no inbound forwards, TAP devices
   or external routes.
 - **API clone path, not native Git over HTTPS.** The guest's `vibe clone`
