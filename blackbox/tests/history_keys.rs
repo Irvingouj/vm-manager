@@ -4,6 +4,7 @@
 use std::sync::Barrier;
 use std::time::Duration;
 
+use blackbox::admin;
 use blackbox::changed_outside::stop;
 use blackbox::history::{
     APP, NO_IDENTITY, attempt, base64, from_hex, history, history_standard, identity_now,
@@ -2709,4 +2710,131 @@ fn a_failed_audit_mark_stops_the_turn_and_the_next_turn_repeats_the_unmarked_rec
         "all emitted audits must not be logged again after restart"
     );
     assert!(audit_rows_of(&db).iter().all(|(_, _, emitted)| *emitted));
+}
+
+#[test]
+fn retention_refuses_deleted_rotation_keeps_restored_keys_and_starts_reused_name_fresh() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    let (_, seeded) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (6001, 'before retention', 1)",
+        ),
+    );
+    assert_ok(&seeded, "seeding a row before retention");
+    let initial = read_keys(&db);
+    assert_eq!(initial.generation, 1, "generation starts at 1");
+    let rotated = rotate_as_admin(&own.vm, APP, None);
+    rotated.expect_status(200);
+    assert_eq!(rotated.json(), json!({"application": APP, "generation": 2}));
+    let before_delete = read_keys(&db);
+    assert_eq!(before_delete.generation, 2);
+    assert_ne!(before_delete.k1, initial.k1);
+    assert_ne!(before_delete.k2, initial.k2);
+    let history_before = history(&db);
+    assert_eq!(history_before.len(), 1, "{history_before:?}");
+    let audit_before = audit_rows_of(&db);
+    assert_eq!(audit_before.len(), 1, "{audit_before:?}");
+    assert_eq!(audit_before[0].0, 2);
+    assert_eq!(audit_before[0].1, admin.id);
+    let retired_before = retired_history(&db);
+    assert_eq!(retired_before.len(), 1, "{retired_before:?}");
+
+    admin::delete(&own.api(), APP);
+    let keys_while_deleted = read_keys(&db);
+    let audit_while_deleted = audit_rows_of(&db);
+    let retired_while_deleted = retired_history(&db);
+    let history_while_deleted = history(&db);
+    let records_while_deleted = rotated_records(&own.vm);
+    let operation_log_while_deleted = own.log();
+    let refused = rotate_as_admin(&own.vm, APP, None);
+    assert_api_error(&refused, 404, "not-found");
+    assert_no_key_material(
+        &refused.text(),
+        &keys_while_deleted,
+        "rotation of a deleted Application",
+    );
+    let after_refusal = read_keys(&db);
+    assert_eq!(after_refusal.generation, keys_while_deleted.generation);
+    assert_eq!(after_refusal.k1, keys_while_deleted.k1);
+    assert_eq!(after_refusal.k2, keys_while_deleted.k2);
+    assert_eq!(audit_rows_of(&db), audit_while_deleted);
+    assert_eq!(retired_history(&db), retired_while_deleted);
+    assert_eq!(history(&db), history_while_deleted);
+    assert_eq!(
+        rotated_records(&own.vm),
+        records_while_deleted,
+        "a refused rotation of a deleted Application must write no rotation audit"
+    );
+    assert_eq!(
+        own.log(),
+        operation_log_while_deleted,
+        "a refused rotation of a deleted Application must write no Operation log entry"
+    );
+
+    admin::restore(&own.vm, APP);
+    let after_restore = read_keys(&db);
+    assert_eq!(
+        after_restore.generation, before_delete.generation,
+        "restoration must keep the generation"
+    );
+    assert_eq!(
+        after_restore.k1, before_delete.k1,
+        "restoration must keep k1"
+    );
+    assert_eq!(
+        after_restore.k2, before_delete.k2,
+        "restoration must keep k2"
+    );
+    assert_eq!(audit_rows_of(&db), audit_before);
+    assert_eq!(retired_history(&db), retired_before);
+    assert_eq!(history(&db), history_before);
+
+    let old_db_name = db.name.clone();
+    let old_keys = read_keys(&db);
+    admin::delete(&own.api(), APP);
+    let vm = admin::restart_after_expiry(own.vm, APP);
+    let fresh_own = Own { vm };
+    admin::create_when_free(|| fresh_own.api().create_application(APP));
+    fresh_own.send_ok(APP, &history_standard());
+    let fresh_db = fresh_own.own_database(APP);
+    assert_ne!(
+        fresh_db.name, old_db_name,
+        "the replacement must not reuse the expired own database"
+    );
+    let platform = admin::platform_sql(&fresh_own.vm);
+    assert!(
+        platform
+            .value(&format!(
+                "SELECT 1 FROM pg_database WHERE datname={}",
+                literal(&old_db_name)
+            ))
+            .is_none(),
+        "expiry must remove the old own database"
+    );
+    let fresh = read_keys(&fresh_db);
+    assert_eq!(
+        fresh.generation, 1,
+        "a replacement starts with a fresh generation"
+    );
+    assert_ne!(fresh.k1, old_keys.k1, "the replacement reused old k1");
+    assert_ne!(fresh.k2, old_keys.k2, "the replacement reused old k2");
+    assert!(
+        audit_rows_of(&fresh_db).is_empty(),
+        "the replacement inherited rotation audit rows"
+    );
+    assert!(
+        retired_history(&fresh_db).is_empty(),
+        "the replacement inherited retired key pairs"
+    );
+    assert!(
+        rotated_records(&fresh_own.vm).is_empty(),
+        "expiry and name reuse must not re-emit old rotation audit"
+    );
+    assert_old_key_refused_in_new_write_transaction(&fresh_db, &old_keys);
 }
