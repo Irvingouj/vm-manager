@@ -513,12 +513,10 @@ fn proxy_pair(
         let mut chunk = [0_u8; 16 * 1024];
         let mut buffered = Vec::new();
         loop {
-            let Ok(n) = server_in.read(&mut chunk) else {
-                break;
+            let n = match server_in.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
             };
-            if n == 0 {
-                break;
-            }
             let phase = phase_of(&server_control);
             if phase == DropAnswerPhase::Buffering || phase == DropAnswerPhase::Dropping {
                 buffered.extend_from_slice(&chunk[..n]);

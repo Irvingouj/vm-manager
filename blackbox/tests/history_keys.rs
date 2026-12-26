@@ -1149,15 +1149,44 @@ fn a_ninth_rotation_with_a_read_only_transaction_is_503_then_restart_prunes_and_
     assert_eq!(records[0]["generation"], 10);
     assert!(retired_history(&db).len() <= 8);
     assert_old_ctx_refused(&db, &old_ctx);
-    let (_, written) = restarted.one(
-        &alice,
-        APP,
-        &own_execute(
-            "user",
-            "INSERT INTO things (title) VALUES ('after the read-only bound')",
-        ),
+    let history_before_write = history(&db);
+    let written = restarted
+        .vm
+        .request(APP, "/")
+        .as_user(&alice)
+        .method("POST")
+        .json(&json!({
+            "steps": [step(
+                "execute",
+                json!({
+                    "own": true,
+                    "as": "user",
+                    "sql": "INSERT INTO things (title) VALUES ('after the read-only bound')",
+                }),
+            )],
+        }))
+        .timeout(Duration::from_secs(40))
+        .send();
+    assert_eq!(written.status, 200, "{}", written.describe());
+    let body = written.json();
+    assert!(
+        body["answers"][0]["ok"].is_object(),
+        "expected the write after the read-only bound to run, got {body}"
     );
-    assert_ok(&written, "a write after the read-only bound");
+    let after_write = history(&db);
+    assert_eq!(
+        after_write.len(),
+        history_before_write.len() + 1,
+        "expected one more history row after the write: {after_write:?}"
+    );
+    assert_eq!(
+        &after_write[..history_before_write.len()],
+        &history_before_write[..]
+    );
+    assert_eq!(
+        after_write.last().unwrap()["new"]["title"],
+        "after the read-only bound"
+    );
 }
 
 #[test]
