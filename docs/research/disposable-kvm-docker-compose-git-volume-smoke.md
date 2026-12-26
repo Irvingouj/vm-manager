@@ -1,9 +1,8 @@
 # Disposable KVM guest Docker Engine + Compose smoke: `git-data` volume and security profile (#52)
 
-Date: 2026-12-26 UTC. This is a narrow, offline, synthetic smoke inside one
-disposable KVM guest with its own Docker daemon and Compose plugin. It is **not**
-a release image build, not the full installation gate, and not a full installation
-claim.
+Date: 2026-12-26 UTC. **Verified:** Git volume persistence and container
+permissions in a disposable KVM guest with its own Docker daemon and Compose
+plugin. **Not verified:** the release image build or a full installation.
 
 ## What ran
 
@@ -25,7 +24,7 @@ claim.
   5,569,315,749 bytes (about 5.19 GiB), allocated size before cleanup was
   2,196,447,232 bytes (about 2.05 GiB), under the 8 GiB cap. All scratch and
   processes were removed after the run. Preserved local log:
-  `/home/irvingou/.cache/issue52-docker-vm-smoke.log`.
+  `~/.cache/issue52-docker-vm-smoke.log`.
 - **Docker daemon and Compose:** copied host public runtime binaries into the
   disposable guest: Docker Engine **29.10.1** (`dockerd`, `docker`, `containerd`,
   `containerd-shim-runc-v2`, `runc`, `docker-proxy`, `docker-init`) and Docker
@@ -41,7 +40,7 @@ claim.
   `1a1a620c80563b6861bdb5d2697a92a64bd602be3758e1c8b5d3ecfb116cd8bc` before the
   run and remained unchanged. Only a disposable copy was modified: its
   `/usr/local/bin/vibe` was replaced with
-  `/home/irvingou/.cache/vm-verify-199/target/debug/vibe`, SHA-256
+  `~/.cache/vm-verify-199/target/debug/vibe`, SHA-256
   `0d63c3d4eecdf4a8156fb68fb6013ec35c65fa068f453aa8e4670f3bdfb3e484`,
   reporting `vibe 0.1.11` (supplied as product code matching main `654d8f4c`).
 - **Image import metadata:** the disposable copy was written to an uncompressed
@@ -104,8 +103,8 @@ Exact differences from the production Compose invocation:
   credential or database connection. `./ca` and `./storage` were created in the
   guest scratch project directory (mode `0777` in this synthetic setup, not the
   documented `65532:65532` ownership workflow).
-- `COMPOSE_PROGRESS=plain` and tiny approval/UI layers were local-only; no
-  external registry, network, source upload or publication occurred.
+- Compose ran with `COMPOSE_PROGRESS=plain`. The guest used no external
+  registry or network.
 
 ## Observed evidence
 
