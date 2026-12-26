@@ -6778,10 +6778,31 @@ from before #198 remain on disk untouched and unreachable (ADR 0046).
   is retried. Each step is safe to repeat after a restart or a lost reply.
   The name is released only after all associated rows and files are gone.
 - Application private Storage is deleted without following links out of the
-  private namespace. A failed or interrupted Storage removal keeps the name
-  reserved and is retried; no other Application, shared Resource, or old
-  User-scoped files are touched. A replacement Application gets a fresh
-  namespace and no old files.
+  private namespace, only through a usable configured storage root. A
+  missing root (for example renamed away temporarily or disconnected) is
+  not an absent namespace: cleanup cannot tell that no private files
+  remain, so it keeps the Application claimed and its name reserved and
+  retries. Once a storage root has been bound to the installation, a
+  portable marker inside its reserved private subtree is matched to the
+  installation's durable identity (never to its absolute path, device or
+  inode). A later start with no `--storage-root`, with a missing root, or
+  with a different root (another directory, disk, or an empty directory
+  substituted at the same path) is not adopted and never releases the name
+  on the guess that old files are gone. A recovered copy of the Storage
+  tree, including hidden entries, under new paths, inodes or host matches
+  the marker and works. Cleanup proceeds only when the bound root is usable
+  again, and then an absent current and legacy Application namespace
+  beneath the usable root means no Application files remain. A failed or
+  interrupted Storage removal, or an incomplete bounded turn, keeps the
+  name reserved and is retried; no other Application, shared Resource, or
+  old User-scoped files are touched. A replacement Application gets a fresh
+  namespace and no old files. An installation that never used private
+  Storage has no bound marker and can expire Applications without a storage
+  root. Before this marker existed, an installation's pre-marker private
+  files cannot be tied to a root that is missing or replaced on the first
+  upgrade use; the original root, including hidden files, must be present
+  when private Storage is first used or cleanup first runs, failing which
+  the operator must restore that root or remove those old files.
 - Secrets, Jobs, Logs, Change history, permissions, usage and sessions are
   gone for a replacement after cleanup, including when the name is reused
   in the same running installation; no old Secret binding, Job lease or
