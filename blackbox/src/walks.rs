@@ -426,15 +426,24 @@ impl Site {
     }
 
     /// `name`, made by `sub` through the platform's API with
-    /// `description`, its first Version the fixture [`FIXTURE`], shared
-    /// with nobody. Returns `sub`'s tool credential.
-    pub fn application_of(&self, sub: &str, name: &str, description: Option<&str>) -> String {
+    /// `description`, with no Version and no source, so its hosted
+    /// repository starts empty. Returns `sub`'s tool credential.
+    pub fn empty_application_of(&self, sub: &str, name: &str, description: Option<&str>) -> String {
         let credential = self.credential_for(sub);
         let created = bearer(&self.at.vm, "/v1/applications", &credential)
             .method("POST")
             .json(&json!({ "name": name, "description": description }))
             .send();
         created.expect_status(201);
+        credential
+    }
+
+    /// `name`, made by `sub` through the platform's API with
+    /// `description`, its first Version the fixture [`FIXTURE`] with
+    /// verified hosted Git source, shared with nobody. Returns `sub`'s
+    /// tool credential.
+    pub fn application_of(&self, sub: &str, name: &str, description: Option<&str>) -> String {
+        let credential = self.empty_application_of(sub, name, description);
         let body = self.at.verified_credential_body(
             &credential,
             name,

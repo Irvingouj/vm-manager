@@ -653,6 +653,16 @@ Start the bundled installation with `docker compose up -d`. For either installat
 For platform step 29, review [Application retention](#application-retention)
 and include retained own databases when planning the upgrade window.
 
+**Upgrading from 0.1.11:** Take the cold backup using the
+[0.1.11 backup procedure](https://github.com/Irvingouj/vm-manager/blob/v0.1.11/deploy/README.md#backing-up-and-restoring).
+That version has no `git-data` volume. Use the new Compose files to add
+the volume for hosted Git (step 30). Step 31 adds the restoration period
+setting. Before step 32, make sure the original Storage tree, including
+hidden files, is mounted so the first private Storage binding uses the
+right directory. After upgrading, include `git-data` in every cold
+backup. If a hosted Git installation is missing its volume, stop and
+recover the matching backup before starting the platform.
+
 1. Read the release notes for every version crossed, especially Compose changes beyond the image tag. Download all assets into a new directory outside the installation (replace `<version>`):
 
    ```sh

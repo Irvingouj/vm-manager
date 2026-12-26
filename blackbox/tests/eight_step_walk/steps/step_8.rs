@@ -428,7 +428,11 @@ pub fn step_8_refusals_hostile_fixtures_and_operation_log(
                 request_id: &hedy.open_request,
                 user: HEDY,
                 application: reference::APPLICATION,
-                entries: ExpectedEntries::Allowed(&[LogKind::SharedQuery, LogKind::OwnQuery]),
+                entries: ExpectedEntries::Allowed(&[
+                    LogKind::SharedQuery,
+                    LogKind::OwnQuery,
+                    LogKind::History,
+                ]),
             },
             ExpectedRequest {
                 label: "Mallory's no-grant refusal on incident-board",

@@ -49,3 +49,30 @@ fingerprint. An arbitrary database named `devops` pulls another structure
 and does not reproduce this fixture. The local stand-in uses the project's
 `test-rows/devops.sql` and `test-rows/own-database.sql`; the deployed
 Application uses the real shared database and starts with no notes.
+
+## Page demo limits
+
+The HTML board at `GET /` is a bounded demo view, while the JSON routes
+keep their full answers. The page constants live at the top of
+`src/index.ts`:
+
+- **Notes:** the whole page shows at most 100 notes (`PAGE_NOTE_LIMIT`),
+  chosen in incident id order and then note id order. Its notes query is
+  ordered that way and asks for at most 101 rows
+  (`PAGE_NOTE_QUERY_LIMIT`), so omission is known without reading every
+  note. The choice and bound happen before any `own.history` call, the
+  omitted notes get no history read, and the page discloses when notes
+  are omitted.
+- **History:** each shown note gets at most one `own.history` read, asking
+  for at most the 11 newest changes (`NOTE_HISTORY_QUERY_LIMIT`). The page
+  shows at most the 10 newest changes (`NOTE_HISTORY_LIMIT`), so it can
+  tell whether older changes were omitted and disclose that truncation. A
+  note with no changes says so.
+- **Author:** `[data-vm-note-author]` shows the newest change's `userId`
+  only when that change is a row change whose `new` row matches the
+  note's current `id` and `body`; otherwise it shows `Unknown`. The
+  history details still list the changes the bounded read returned.
+- **Forms:** the add-note and edit-note forms share validation and note
+  writing with the JSON routes. A form field (`incidentId` or `body`)
+  given more than once, or a missing or blank `body`, is refused with a
+  `400` HTML page and writes nothing.
