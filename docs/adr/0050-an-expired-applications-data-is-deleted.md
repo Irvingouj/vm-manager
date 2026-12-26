@@ -50,6 +50,31 @@ are unaffected.
   that original root (with hidden entries) is present at the first use or
   cleanup after upgrade; that limit is documented in the contract and
   deployment guide.
+- **The marker is opened without blocking and published whole or not at
+  all.** A marker that is not a regular file of the exact marker bytes
+  (a FIFO, device, link, directory or wrong content) is refused without
+  a blocking open: the file work it uses ends, private operations fail
+  `unavailable`, cleanup keeps the Application claimed, other Storage
+  still works, and shutdown stays bounded. Writing a missing marker first
+  publishes it atomically and never replaces any existing entry, so a
+  crash or failed write leaves no partial marker that blocks binding
+  forever; a later attempt replaces only its own stale temporary and
+  publishes the whole marker. A private operation checks the root and
+  marker and uses the private directories through the same opened
+  root and reserved base, so substituting the path between the check and
+  the use cannot create or reach files in an unverified root.
+- **The final name-release transaction checks a fresh snapshot.** After the
+  bounded deletion batches, the last transaction checks again (after its
+  own deletes, in the same snapshot) that no row of the retiring
+  Application remains in Versions, static files or pieces, Version static
+  files, hosted Git push records, Jobs (including one whose concurrent
+  lease settlement or retry update could move it out of a batch), Change
+  history, usage, sessions, one-time codes, permissions, Secrets, Logs, or
+  own-database records, and that its private namespaces are gone. A
+  concurrent update that leaves a matching row keeps the Application
+  claimed and its name reserved; no row is released on the strength of a
+  batch count alone. The `applications` row is deleted only when the
+  fresh check is empty.
 - **Existing User-scoped files are not erased.** There is no built-in
   User-owned Storage ([ADR 0046](0046-private-storage-belongs-to-the-application-or-the-current-user.md)).
   Files written in the old User scope before this decision stay on disk,

@@ -3548,6 +3548,8 @@ export interface Storage<Name extends string = string> extends ReadOnlyStorage<N
 - `ctx.user().db("marketing")` when `marketing` is declared `storage`: the message lists the names declared `postgres`.
 - `put` or `delete` through a handle declared at `read`: the message contains `'marketing' is declared at 'read' in manifest.ts. Declare it at 'write' to change files.`
 - `ctx.app().storage(...)`: `Property 'storage' does not exist on type 'ActingAsApplication'.`
+- `ctx.user().ownStorage()`: the compiler's natural diagnostic for the removed member (`TS2551` suggesting `storage` if the pinned compiler emits that, otherwise `TS2339`), with no type workaround forcing one code over the other.
+- `ctx.user()()`: the acting-as-User handle is not callable. An unrelated function has no `storage` member (no global augmentation of `CallableFunction` or other types).
 
 Forced past the types, each ends at the host: `not-declared`, `declared-lower`, `not-own-database` (`ctx.app().storage(name)` exists at run time for that reason).
 
@@ -6802,7 +6804,26 @@ from before #198 remain on disk untouched and unreachable (ADR 0046).
   files cannot be tied to a root that is missing or replaced on the first
   upgrade use; the original root, including hidden files, must be present
   when private Storage is first used or cleanup first runs, failing which
-  the operator must restore that root or remove those old files.
+  the operator must restore that root or remove those old files. A marker
+  that is not a regular file holding the exact marker bytes (a FIFO, a
+  device, a link, a directory or different text) is refused without a
+  blocking open and is never overwritten: private operations fail
+  `unavailable`, cleanup keeps the Application claimed, other Storage
+  continues, and shutdown stays bounded. Publishing a missing marker is
+  atomic and never replaces an existing entry, so a crash leaves it absent
+  or whole, never a partial marker that blocks binding forever. The root
+  and marker are checked and the private directories are used through the
+  same opened root and reserved base, so replacing the path between the
+  check and the use cannot redirect private files into an unverified root.
+- The final transaction that removes the `applications` row checks a fresh
+  post-delete snapshot that no row of the retiring Application remains in
+  Versions, static files or pieces, Version static files, hosted Git push
+  records, Jobs (including a row concurrently moved by lease settlement or
+  retry update), Change history, usage, sessions, one-time codes,
+  permissions, Secrets, Logs or own-database records, and that its private
+  namespaces are gone. Any remaining row keeps the Application claimed and
+  the name reserved for a bounded retry; a batch count alone never releases
+  the name.
 - Secrets, Jobs, Logs, Change history, permissions, usage and sessions are
   gone for a replacement after cleanup, including when the name is reused
   in the same running installation; no old Secret binding, Job lease or

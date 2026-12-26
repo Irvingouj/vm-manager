@@ -22,7 +22,13 @@ later Grant.
 `ctx.app().ownStorage()` selects the files shared within the Application.
 Its code is responsible for deciding who can read or change them.
 `ctx.user()` has no `ownStorage()`. There is no owner argument for
-`ctx.app().ownStorage()`, including for administrators.
+`ctx.app().ownStorage()`, including for administrators. The SDK types say
+this naturally: `ctx.user()` remains a plain object with its declared
+methods (`storage(name)` stays a member), is not callable, and no global
+augmentation adds `storage` to unrelated functions. The type tests pin the
+compiler's natural diagnostic for removed `ownStorage` (`TS2551` if it
+suggests `storage`, otherwise `TS2339`), `ctx.user()()` not callable, and
+`storage` absent from an unrelated function.
 
 The host derives the Application from the same trusted subject as the
 operation, including for Jobs. An Application can process the bytes of the
