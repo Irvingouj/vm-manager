@@ -97,6 +97,14 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 use crate::platform::{DRAIN_WAIT, LOCAL_DOMAIN as DOMAIN};
 
+/// The path of a Postgres program in `bin`, named with the platform's
+/// executable suffix: none on Linux and macOS, `.exe` on Windows. Every
+/// lookup of `postgres`, `initdb` and `pg_ctl` goes through here, with no
+/// bare-name fallback.
+fn program_path(bin: &Path, name: &str) -> PathBuf {
+    bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// The local Versions kept: the newest, the earlier ones forgotten.
 const KEPT_VERSIONS: u32 = 50;
 

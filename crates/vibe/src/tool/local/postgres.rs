@@ -144,7 +144,7 @@ pub(super) struct Programs {
 
 impl Programs {
     fn program(&self, name: &str) -> PathBuf {
-        self.bin.join(name)
+        super::program_path(&self.bin, name)
     }
 }
 
@@ -218,7 +218,7 @@ pub(super) async fn programs(
         ));
     };
     let bin = folder.join(archive.folder_name()).join("bin");
-    if !bin.join("postgres").is_file() {
+    if !super::program_path(&bin, "postgres").is_file() {
         let base = mirror.map_or_else(|| download::MAVEN_CENTRAL.to_owned(), str::to_owned);
         say(&format!(
             "Postgres {} is not on this machine yet: downloading it, once, from {base} into {} (it is kept there for every project)",

@@ -417,13 +417,13 @@ pub(super) async fn download(
         .map_err(|_| Failed::UnpackingLost)??;
     let bin = unpacking.join("bin");
     for program in ["postgres", "initdb", "pg_ctl"] {
-        if !bin.join(program).is_file() {
+        if !super::program_path(&bin, program).is_file() {
             return Err(Failed::NoProgram { url, program });
         }
     }
     let home = folder.join(archive.folder_name());
     if crate::disk::move_folder(&unpacking, &home).is_err()
-        && !home.join("bin").join("postgres").is_file()
+        && !super::program_path(&home.join("bin"), "postgres").is_file()
     {
         return Err(Failed::HomeNotMade { home });
     }
