@@ -326,30 +326,59 @@ esac"#;
     );
 }
 
+/// The executable suffix the platform's programs must not use: `.exe` when
+/// the platform's own suffix is empty (Linux, macOS), and none when it is
+/// `.exe` (Windows).
+fn other_executable_suffix() -> &'static str {
+    if std::env::consts::EXE_SUFFIX.is_empty() {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+/// A folder of three scripts, named with `suffix` after `postgres`,
+/// `initdb` and `pg_ctl`, each running the harness's own program of that
+/// name, `postgres` saying this version line when asked: a distribution's
+/// Postgres, as Homebrew's.
+fn distribution_with_suffix(
+    local: &Local,
+    name: &str,
+    suffix: &str,
+    version_line: &str,
+) -> std::path::PathBuf {
+    let real = blackbox::local::local_postgres_bin();
+    let platform = std::env::consts::EXE_SUFFIX;
+    let postgres = format!(
+        "case \"$1\" in\n  --version|-V) echo \"{version_line}\" ;;\n  *) exec \"{real}/postgres{platform}\" \"$@\" ;;\nesac"
+    );
+    let initdb = format!("exec \"{real}/initdb{platform}\" \"$@\"");
+    let pg_ctl = format!("exec \"{real}/pg_ctl{platform}\" \"$@\"");
+    let postgres_name = format!("postgres{suffix}");
+    let initdb_name = format!("initdb{suffix}");
+    let pg_ctl_name = format!("pg_ctl{suffix}");
+    stand_ins(
+        &local.machine.root().join(name),
+        &[
+            (postgres_name.as_str(), postgres.as_str()),
+            (initdb_name.as_str(), initdb.as_str()),
+            (pg_ctl_name.as_str(), pg_ctl.as_str()),
+        ],
+    )
+}
+
 /// A folder of three scripts, `postgres`, `initdb` and `pg_ctl`, each
 /// running the harness's own program of that name, `postgres` saying this
 /// version line when asked: a distribution's Postgres, as Homebrew's.
 fn distribution(local: &Local, name: &str, version_line: &str) -> std::path::PathBuf {
-    let real = blackbox::local::local_postgres_bin();
-    let postgres = format!(
-        "case \"$1\" in\n  --version|-V) echo \"{version_line}\" ;;\n  *) exec \"{real}/postgres\" \"$@\" ;;\nesac"
-    );
-    let initdb = format!("exec \"{real}/initdb\" \"$@\"");
-    let pg_ctl = format!("exec \"{real}/pg_ctl\" \"$@\"");
-    stand_ins(
-        &local.machine.root().join(name),
-        &[
-            ("postgres", postgres.as_str()),
-            ("initdb", initdb.as_str()),
-            ("pg_ctl", pg_ctl.as_str()),
-        ],
-    )
+    distribution_with_suffix(local, name, std::env::consts::EXE_SUFFIX, version_line)
 }
 
 /// The number the harness's own Postgres gives after `(PostgreSQL)`.
 fn real_version() -> String {
     let out = std::process::Command::new(
-        Path::new(&blackbox::local::local_postgres_bin()).join("postgres"),
+        Path::new(&blackbox::local::local_postgres_bin())
+            .join(format!("postgres{}", std::env::consts::EXE_SUFFIX)),
     )
     .arg("--version")
     .output()
@@ -376,6 +405,58 @@ fn a_distributions_version_line_is_read_up_to_the_number() {
     assert!(
         mirror.requests().is_empty(),
         "expected the Builder's Postgres used, nothing downloaded"
+    );
+}
+
+/// CONTRACT.md: a `VIBE_LOCAL_POSTGRES_BIN` folder's `postgres`, `initdb`
+/// and `pg_ctl` are named with the platform's executable suffix (no suffix
+/// on Linux and macOS; `.exe` on Windows, with no bare-name fallback).
+#[test]
+fn a_postgres_folder_uses_the_platforms_executable_suffix_only() {
+    let mirror = Mirror::start(Serving::Archive);
+    let probe = Local::new();
+    let line = format!("postgres (PostgreSQL) {} (Homebrew)", real_version());
+
+    let native = distribution(&probe, "platform-native", &line);
+    let local = Local::new()
+        .with_bin(native.to_str().unwrap())
+        .with_mirror(&mirror.base_url());
+    let project = local_project(&local.machine, "pg-platform-native", &[]);
+    page_ok(&local, &project.dir);
+    assert!(
+        !local.postgres_folder().exists(),
+        "expected nothing made in the user's data folder"
+    );
+    assert!(
+        mirror.requests().is_empty(),
+        "expected the platform-named Postgres used, nothing downloaded, got {:?}",
+        mirror.requests()
+    );
+
+    let other = distribution_with_suffix(
+        &probe,
+        "platform-other-suffix",
+        other_executable_suffix(),
+        &line,
+    );
+    let local = Local::new()
+        .with_bin(other.to_str().unwrap())
+        .with_mirror(&mirror.base_url());
+    let project = local_project(&local.machine, "pg-platform-other-suffix", &[]);
+    let run = local.request(&project.dir, "/", OUTSIDER, &[]);
+    let message = run.json_error(1, "postgres-unavailable");
+    assert!(
+        message.contains("VIBE_LOCAL_POSTGRES_BIN"),
+        "expected the message to name VIBE_LOCAL_POSTGRES_BIN, got {message:?}"
+    );
+    assert!(
+        !local.postgres_folder().exists(),
+        "expected nothing made in the user's data folder"
+    );
+    assert!(
+        mirror.requests().is_empty(),
+        "expected nothing downloaded for the other-suffix folder, got {:?}",
+        mirror.requests()
     );
 }
 
