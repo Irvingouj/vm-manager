@@ -310,12 +310,10 @@ DECLARE
     v_old_nulls jsonb;
     v_new_nulls jsonb;
 BEGIN
-    -- A move has no AFTER UPDATE row event. Keep all partitions on the
-    -- statement path, even when named directly. Check membership here so
-    -- attaching or detaching an existing table needs no trigger change.
-    IF EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID AND c.relispartition) THEN
-        RETURN NULL;
-    END IF;
+    -- A move has no AFTER UPDATE row event; an in-place update of a leaf
+    -- partition fires this row trigger and keeps its OLD/NEW pair. The
+    -- statement trigger on the named table consumes them and refuses a
+    -- mismatch (a move) as VM007.
     -- An Application trigger may have changed the casts between rows.
     PERFORM vm.capture_guard();
     v_old := pg_catalog.to_jsonb(OLD);
@@ -345,8 +343,11 @@ END
 $f$;
 
 -- An AFTER STATEMENT trigger verifies identity once per nonempty change.
--- Ordinary updates use capture_pair's OLD and NEW. Partition updates still
--- use transition order because moving a row skips the row update trigger.
+-- Updates use capture_pair's OLD and NEW pairs, from the named table and
+-- its descendant physical relations (ordinary inheritance children and
+-- partition leaves). A partitioned UPDATE whose pairs do not cover every
+-- row of its OLD and NEW transition sets moved a row between partitions
+-- and is refused as VM007; no outbox row is written for it.
 --
 -- A row is turned into JSON whole, as `to_jsonb(vm_row.*)`: a column
 -- named like the alias (`t`, `vm_row`, `vm_new`, `vm_old`) cannot stand
@@ -380,6 +381,9 @@ DECLARE
     v_old_nulls jsonb;
     v_new_nulls jsonb;
     v_written bigint;
+    v_old_count bigint;
+    v_new_count bigint;
+    v_pairs bigint;
     v_direct_child boolean := false;
 BEGIN
     IF TG_OP = 'INSERT' THEN
@@ -414,15 +418,71 @@ BEGIN
       JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid
        AND pg_catalog.array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts
      WHERE i.indrelid = v_relation AND i.indisprimary;
-    IF TG_OP = 'UPDATE' AND EXISTS (
-        SELECT FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID AND c.relkind = 'r' AND NOT c.relispartition) THEN
+    IF TG_OP = 'UPDATE' THEN
         SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attnum)
           INTO v_columns
           FROM pg_catalog.pg_attribute a
-         WHERE a.attrelid = TG_RELID AND a.attnum > 0 AND NOT a.attisdropped;
-        -- An inherited UPDATE fires row triggers on the physical children
-        -- but the statement trigger on the named parent. Keep only columns
-        -- visible through that parent, just like its transition table.
+         WHERE a.attrelid = v_relation AND a.attnum > 0 AND NOT a.attisdropped;
+        -- An inherited or partitioned UPDATE fires row triggers on the
+        -- physical children but the statement trigger on the named table.
+        WITH RECURSIVE targets(id) AS (
+            SELECT TG_RELID
+            UNION
+            SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN targets t ON t.id = i.inhparent)
+        SELECT pg_catalog.count(*) INTO v_pairs
+          FROM vm.update_pairs p
+         WHERE p.xid = pg_catalog.pg_current_xact_id()
+           AND p.depth = pg_catalog.pg_trigger_depth()
+           AND p.relation IN (SELECT id FROM targets);
+        SELECT pg_catalog.count(*) INTO v_old_count FROM vm_old;
+        SELECT pg_catalog.count(*) INTO v_new_count FROM vm_new;
+        IF EXISTS (
+            SELECT FROM pg_catalog.pg_class c
+             WHERE c.oid = TG_RELID AND (c.relkind = 'p' OR c.relispartition)) THEN
+            IF v_pairs <> v_old_count OR v_pairs <> v_new_count THEN
+                -- A capture trigger disabled or missing on a partition leaf
+                -- is a capture change the check at the migration's end
+                -- reports; record nothing and leave the statement to it.
+                IF (v_who ->> 'actor') = 'migration'
+                   AND EXISTS (
+                       WITH RECURSIVE targets(id) AS (
+                           SELECT TG_RELID
+                           UNION
+                           SELECT i.inhrelid FROM pg_catalog.pg_inherits i
+                             JOIN targets t ON t.id = i.inhparent)
+                       SELECT 1
+                         FROM targets t
+                         JOIN pg_catalog.pg_class c ON c.oid = t.id
+                        WHERE c.relkind = 'r'
+                          AND NOT EXISTS (
+                              SELECT FROM pg_catalog.pg_trigger g
+                               WHERE g.tgrelid = c.oid
+                                 AND g.tgfoid = 'vm.capture_pair()'::pg_catalog.regprocedure
+                                 AND g.tgenabled IN ('O', 'A'))) THEN
+                    RETURN NULL;
+                END IF;
+                -- #197 precedence: when this migration statement also
+                -- touched a partition new in this statement, record nothing
+                -- here so the statement succeeds and the host's
+                -- partition-capture audit refuses the Version with its own
+                -- partition and split guidance.
+                IF (v_who ->> 'actor') = 'migration'
+                   AND EXISTS (
+                       SELECT FROM vm.partition_touches pt
+                        WHERE NOT EXISTS (
+                            SELECT FROM vm.rewrite_nodes rn
+                             WHERE rn.kids IS NOT NULL
+                               AND pt.relid = ANY (rn.kids))) THEN
+                    RETURN NULL;
+                END IF;
+                RAISE EXCEPTION USING ERRCODE = 'VM007',
+                    MESSAGE = pg_catalog.format(
+                        'UPDATE of %I.%I moved a row between partitions, which Change history cannot pair: keep the partition-key columns unchanged in an UPDATE, or move the row with separate DELETE and INSERT statements (delete the old row, then insert the new row)',
+                        v_schema, v_table);
+            END IF;
+        ELSIF NOT v_direct_child AND v_pairs <> v_old_count THEN
+            RAISE EXCEPTION USING ERRCODE = 'VM004', MESSAGE = 'incomplete Change history update pairs';
+        END IF;
         WITH RECURSIVE targets(id) AS (
             SELECT TG_RELID
             UNION
@@ -434,13 +494,13 @@ BEGIN
             RETURNING p.*),
         pairs AS (
             SELECT p.seq,
-                   CASE WHEN p.relation = TG_RELID THEN p.prior ELSE
+                   CASE WHEN p.relation = v_relation THEN p.prior ELSE
                        (SELECT pg_catalog.jsonb_object_agg(c, p.prior -> c) FROM pg_catalog.unnest(v_columns) c) END AS o,
-                   CASE WHEN p.relation = TG_RELID THEN p.successor ELSE
+                   CASE WHEN p.relation = v_relation THEN p.successor ELSE
                        (SELECT pg_catalog.jsonb_object_agg(c, p.successor -> c) FROM pg_catalog.unnest(v_columns) c) END AS n,
-                   CASE WHEN p.relation = TG_RELID THEN p.prior_nulls ELSE
+                   CASE WHEN p.relation = v_relation THEN p.prior_nulls ELSE
                        pg_catalog.to_jsonb(ARRAY(SELECT c FROM pg_catalog.unnest(v_columns) c WHERE p.prior_nulls ? c)) END AS oz,
-                   CASE WHEN p.relation = TG_RELID THEN p.successor_nulls ELSE
+                   CASE WHEN p.relation = v_relation THEN p.successor_nulls ELSE
                        pg_catalog.to_jsonb(ARRAY(SELECT c FROM pg_catalog.unnest(v_columns) c WHERE p.successor_nulls ? c)) END AS nz
               FROM taken p)
         INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, old, new, changed,
@@ -458,7 +518,7 @@ BEGIN
           -- parent UPDATE cannot pick up these pairs.
           FROM pairs p WHERE NOT v_direct_child ORDER BY p.seq;
         GET DIAGNOSTICS v_written = ROW_COUNT;
-        IF NOT v_direct_child AND v_written <> (SELECT pg_catalog.count(*) FROM vm_old) THEN
+        IF NOT v_direct_child AND v_written <> v_old_count THEN
             RAISE EXCEPTION USING ERRCODE = 'VM004', MESSAGE = 'incomplete Change history update pairs';
         END IF;
         RETURN NULL;
@@ -515,33 +575,6 @@ BEGIN
           FROM (SELECT pg_catalog.to_jsonb(vm_row.*) AS j, pg_catalog.row_number() OVER () AS i
                   FROM vm_old vm_row) r
          ORDER BY r.i;
-    ELSE
-        SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attnum)
-          INTO v_columns
-          FROM pg_catalog.pg_attribute a
-         WHERE a.attrelid = v_relation AND a.attnum > 0 AND NOT a.attisdropped;
-        INSERT INTO vm.outbox (at, schema_name, table_name, kind, key, old, new, changed,
-                               user_id, application, actor, request, migration, json_nulls)
-        SELECT v_at, v_schema, v_table, 'update',
-               CASE WHEN v_key IS NULL THEN NULL
-                    ELSE (SELECT pg_catalog.jsonb_object_agg(c, o.j -> c) FROM pg_catalog.unnest(v_key) c) END,
-               o.j, n.j,
-               (SELECT coalesce(pg_catalog.jsonb_agg(u.c ORDER BY u.p), '[]'::jsonb)
-                  FROM pg_catalog.unnest(v_columns) WITH ORDINALITY u(c, p)
-                 -- JSONB equality ignores numeric scale. Compare the
-                 -- recorded spelling, even under a nondeterministic collation.
-                 WHERE (o.j -> u.c)::text COLLATE "C" IS DISTINCT FROM (n.j -> u.c)::text
-                    OR (v_old_nulls -> (o.i - 1)::integer ? u.c)
-                       IS DISTINCT FROM (v_new_nulls -> (o.i - 1)::integer ? u.c)),
-               v_who ->> 'user_id', v_who ->> 'application', v_who ->> 'actor',
-               v_who ->> 'request', v_who ->> 'migration',
-               vm.json_nulls(v_old_nulls -> (o.i - 1)::integer, v_new_nulls -> (o.i - 1)::integer)
-          FROM (SELECT pg_catalog.to_jsonb(vm_row.*) AS j, pg_catalog.row_number() OVER () AS i
-                  FROM vm_old vm_row) o
-          JOIN (SELECT pg_catalog.to_jsonb(vm_row.*) AS j, pg_catalog.row_number() OVER () AS i
-                  FROM vm_new vm_row) n
-            ON n.i = o.i
-         ORDER BY o.i;
     END IF;
     RETURN NULL;
 END
@@ -1488,7 +1521,8 @@ $f$;
 -- with history; VM003 a cast to json of the Application's; VM004 a commit
 -- refused while a strong lock is held (`vm.before_commit`); VM005 a
 -- rewrite of a table whose rows cannot be paired; VM006 row security that
--- applies to a rewrite's reading.
+-- applies to a rewrite's reading; VM007 a partitioned `UPDATE` that moved
+-- a row between partitions.
 --
 -- `vm.rewrite_nodes`: `stamp`, the trigger tuples checked at migration
 -- end for a child first seen during the migration (the host has the

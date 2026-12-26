@@ -680,7 +680,8 @@ words! {
 /// history; `VM003` a cast to json of the Application's; `VM004` a commit
 /// refused while a strong lock is held (at run time, never here); `VM005`
 /// a rewrite of a table whose rows cannot be paired; `VM006` row security
-/// that applies to a rewrite's reading.
+/// that applies to a rewrite's reading; `VM007` a partitioned update that
+/// moved a row between partitions.
 fn rewrite_problem(migration: &Migration, error: &tokio_postgres::Error) -> Problem {
     let refusal = error.as_db_error().and_then(|db| match VmState::of(db.code().code())? {
         VmState::JsonCast => Some((
@@ -946,7 +947,8 @@ fn capture_parts(triggers: &str) -> CaptureParts<'_> {
         touch: Vec::new(),
     };
     for entry in triggers.split(';').filter(|entry| !entry.is_empty()) {
-        if entry.starts_with("vm_capture_touch_") {
+        let name = entry.split('|').next().unwrap_or_default();
+        if name.starts_with("vm_capture_touch_") {
             parts.touch.push(entry);
         } else {
             parts.fixed.push(entry);

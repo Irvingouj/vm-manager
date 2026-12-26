@@ -122,22 +122,23 @@ pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 
 /// The form of the platform's part of an own database this program brings
-/// every one to: 8 adds the partition-touch triggers and strict partition
-/// migration audit; 7 asks only whether a cast to json exists before
-/// checking its function in `vm.capture_guard()`; 6 preserves monitored
-/// structure across upgrades and handles row trigger name collisions; 5
-/// captures new partitions (4 added reading a rewrite's rows; 2 kept the
-/// history in `vm.history`). Raise it whenever `own_db_schema.sql` or the
-/// roles change, so that every own database is brought to the new form at
-/// the next start.
-pub const FORM: i32 = 8;
+/// every one to: 9 pairs partitioned table updates from the row trigger
+/// and refuses moves between partitions as `VM007`; 8 added the
+/// partition-touch triggers and strict partition migration audit; 7 asks
+/// only whether a cast to json exists before checking its function in
+/// `vm.capture_guard()`; 6 preserves monitored structure across upgrades
+/// and handles row trigger name collisions; 5 captures new partitions
+/// (4 added reading a rewrite's rows; 2 kept the history in `vm.history`).
+/// Raise it whenever `own_db_schema.sql` or the roles change, so that
+/// every own database is brought to the new form at the next start.
+pub const FORM: i32 = 9;
 
 /// The SHA-256 (hex) of `own_db_schema.sql` followed by [`vm_grants`] of two
 /// fixed names, as it was when [`FORM`] was last raised. A unit test holds
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "b078098a43b661efc566b6c3e279215f12a4616d9832f3d5bc1dc91c18ff563c";
+const FORM_FINGERPRINT: &str = "53eec03607836dcc2c5e7b1f240010061e2e6c6662fc0b6970a9fdd4fc769200";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
