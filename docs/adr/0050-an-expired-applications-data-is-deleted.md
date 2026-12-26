@@ -37,15 +37,23 @@ are unaffected.
   (`.vibe-staging/private-v1/.vibe-installation`, included in a Storage
   backup/restore with hidden entries) records both the installation's
   durable identity and that binding identifier, not a path, device or
-  inode. A binding attempt that finds no row picks a fresh random
-  identifier, publishes a marker for it on the usable configured root,
-  and only then tries to insert that identifier as the one binding row.
-  If another attempt recorded its identifier first, or the insert's
-  outcome is unknown or failed, the attempt uses no base and writes no
-  private file; only the identifier actually recorded in the row is ever
-  accepted. Once the row exists, a marker is never newly published for it:
-  an operation or cleanup accepts only a root that already carries the
-  marker matching both the installation and the recorded identifier. A
+  inode. A binding attempt that finds no row and an absent marker picks a
+  fresh random identifier and publishes a marker for it on the usable
+  configured root; an attempt that finds no row but an existing valid
+  marker for this installation adopts that marker's identifier without
+  rewriting the marker (so retrying on the unchanged original root after a
+  failed first insert can still succeed). It then tries to insert the
+  identifier as the one binding row. If another attempt recorded a
+  different identifier first, or the insert's outcome is unknown or
+  failed, the attempt uses no base and writes no private file; only the
+  identifier actually recorded in the row is ever accepted, and a failed
+  retry on an unchanged original root remains usable while no competing
+  binding won. Once the row exists, a marker is never newly published for
+  it: an operation or cleanup accepts only a root that already carries
+  the marker matching both the installation and the recorded identifier.
+  The marker carries the binding identifier explicitly together with the
+  installation-authenticated value so an unbound root's marker can be
+  adopted by identifier. A
   root carrying a valid marker for a different binding attempt, a partial
   or mismatched marker, or no marker is refused. Concurrent first
   operations, a root substituted while an insert waits, or an uncertain
