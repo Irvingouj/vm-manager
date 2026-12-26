@@ -4,21 +4,31 @@
 //! Every wait is bounded. Even on failure the holder drops before joining
 //! the workers. Only one small, non-repeatable migration is ever pending.
 
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use blackbox::admin::platform_sql;
 use blackbox::api::{assert_served_by, marked_bundle, state_of};
+use blackbox::deploy::git_binary;
 use blackbox::groups;
 use blackbox::logs::{from_to, go_back};
-use blackbox::own_database::{OwnDatabase, first_tables, version_body_with_migrations};
+use blackbox::lost_answer::HeldPostgres;
+use blackbox::own_database::{
+    BREAKPOINT, Migration, Own, OwnDatabase, comment_of, first_tables, literal,
+    version_body_with_migrations,
+};
 use blackbox::people::{alice, bob, carol};
 use blackbox::scenario;
 use blackbox::sharing::{
     BOARD, add, as_read, assert_cannot_open, group, keys, platform_group, remove, user,
 };
 use blackbox::sql::Sql;
-use blackbox::{Response, Vm, assert_api_error, wait};
+use blackbox::tool::set_mode;
+use blackbox::{Response, Vm, VmOptions, assert_api_error, wait};
 use serde_json::Value;
 
 const TEAM: &str = "publishers";
@@ -323,25 +333,95 @@ fn directory_standing_survives_a_platform_group_removal() {
 
 #[test]
 fn a_concurrent_send_cannot_shorten_the_latest_migration_list() {
-    let vm = board();
-    let owner = vm.api_as(&alice());
-    let body = owner.verified_version_body(BOARD, &extended_version());
-    let short =
-        owner.verified_version_body(BOARD, &blackbox::api::version_body(&marked_bundle("short")));
-    let (extended, refused) = queued(
-        &vm,
-        || owner.send_version_raw(BOARD, &body),
-        || owner.send_version_raw(BOARD, &short),
-        || {},
+    let held = HeldPostgres::start();
+    held.superuser()
+        .batch("ALTER ROLE CURRENT_USER RESET synchronous_commit");
+    let platform = held.platform("vm_platform_late_migration_race");
+    let gate_root = platform.data_home().join("git-gate");
+    fs::create_dir_all(&gate_root).unwrap();
+    let gate = GitGate::new(&gate_root);
+    let own = Own::start_with(
+        &VmOptions::new()
+            .memory_cap_mib(768)
+            .platform(&platform)
+            .env("PATH", &gate.path()),
+    );
+    let owner = own.vm.api_as(&alice());
+    owner.create_application(BOARD).expect_status(201);
+    for marker in ["first", "second"] {
+        owner
+            .send_bundle_verified(BOARD, &marked_bundle(marker))
+            .expect_status(201);
+    }
+    let db_name = board_db_name(&held, platform.name());
+    let migration = paused_extension();
+    let extended_body = late_extension_body(&owner, &migration);
+    let short_body = owner.verified_version_body(
+        BOARD,
+        &version_body_with_migrations(&marked_bundle("short"), &[], &[]),
+    );
+
+    held.hold();
+    let (extended, refused, waiting, reached) = thread::scope(|scope| {
+        let extended_request = owner
+            .request(&format!("/v1/applications/{BOARD}/versions"))
+            .method("POST")
+            .json(&extended_body)
+            .timeout(Duration::from_secs(60));
+        let extended_sender = scope.spawn(move || extended_request.try_send());
+        let waiting = migration_commit_waiting(&held, &db_name, &extended_sender);
+        gate.arm();
+        held.let_through();
+        let reached = wait::poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(25),
+            || gate.reached(),
+            |reached| *reached,
+        );
+        let short_request = owner
+            .request(&format!("/v1/applications/{BOARD}/versions"))
+            .method("POST")
+            .json(&short_body)
+            .timeout(Duration::from_secs(60));
+        let short_sender = scope.spawn(move || short_request.try_send());
+        if reached {
+            gate.release();
+        }
+        let extended = extended_sender
+            .join()
+            .expect("the extended Version thread ended")
+            .expect("the extended Version was answered");
+        let refused = short_sender
+            .join()
+            .expect("the shorter Version thread ended")
+            .expect("the shorter Version was answered");
+        (extended, refused, waiting, reached)
+    });
+    assert!(
+        waiting.is_some(),
+        "expected the extension migration COMMIT waiting before recording"
+    );
+    assert!(
+        reached,
+        "expected the extension submission to pause in final Git validation"
     );
     extended.expect_status(201);
+    assert_eq!(extended.json()["number"], 3);
     assert_api_error(&refused, 409, "migrations-diverged");
-    assert!(
-        OwnDatabase::find(vm.platform(), BOARD)
-            .unwrap()
-            .has_table("seeded")
+    let app_db = Sql::connect(&held.postgres().url(&db_name)).unwrap();
+    assert_eq!(
+        app_db.value("SELECT label FROM seeded").as_deref(),
+        Some("seeded by 0000"),
+        "the committed extension migration must remain after the shorter refusal"
     );
-    assert_served_by(&vm, &vm.get_as(&alice(), BOARD, "/"), BOARD, "third", 3);
+    assert_eq!(owner.versions(BOARD).len(), 3);
+    assert_served_by(
+        &own.vm,
+        &own.vm.get_as(&alice(), BOARD, "/"),
+        BOARD,
+        "third",
+        3,
+    );
 }
 
 #[test]
@@ -382,4 +462,374 @@ fn recording_checks_the_latest_migrations_after_the_lock_wait() {
     assert_api_error(&refused, 409, "migrations-diverged");
     assert_eq!(owner.versions(BOARD).len(), 2);
     assert_served_by(&vm, &vm.get_as(&alice(), BOARD, "/"), BOARD, "second", 2);
+}
+
+struct PausedBoard {
+    held: HeldPostgres,
+    own: Own,
+    db_name: String,
+}
+
+fn board_db_name(held: &HeldPostgres, platform_name: &str) -> String {
+    held.superuser()
+        .value(&format!(
+            "SELECT d.datname FROM pg_database d
+             WHERE d.datname LIKE '{}_app_%'
+               AND shobj_description(d.oid, 'pg_database') = {}",
+            platform_name,
+            literal(&comment_of(BOARD))
+        ))
+        .expect("the Application's own database on the held Postgres")
+}
+
+fn paused_board() -> PausedBoard {
+    let held = HeldPostgres::start();
+    held.superuser()
+        .batch("ALTER ROLE CURRENT_USER RESET synchronous_commit");
+    let platform = held.platform("vm_platform_contributor_waits");
+    let own = Own::start_with(&VmOptions::new().memory_cap_mib(768).platform(&platform));
+    let owner = own.vm.api_as(&alice());
+    owner.create_application(BOARD).expect_status(201);
+    for marker in ["first", "second"] {
+        owner
+            .send_bundle_verified(BOARD, &marked_bundle(marker))
+            .expect_status(201);
+    }
+    let db_name = board_db_name(&held, own.vm.platform().name());
+    PausedBoard { held, own, db_name }
+}
+
+fn paused_extension() -> Migration {
+    let first = first_tables();
+    first.with_sql(&format!(
+        "{}\n{}\nSET LOCAL synchronous_commit = on;\n",
+        first.sql.trim_end(),
+        BREAKPOINT
+    ))
+}
+
+fn late_extension_body(api: &blackbox::Api<'_>, migration: &Migration) -> Value {
+    api.verified_version_body(
+        BOARD,
+        &version_body_with_migrations(
+            &marked_bundle("third"),
+            &[],
+            std::slice::from_ref(migration),
+        ),
+    )
+}
+
+fn migration_commit_waiting(
+    held: &HeldPostgres,
+    db_name: &str,
+    sender: &thread::ScopedJoinHandle<'_, Result<Response, String>>,
+) -> Option<String> {
+    wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(25),
+        || {
+            held.superuser().value(&format!(
+                "SELECT pid::text FROM pg_stat_activity
+                 WHERE datname='{db_name}' AND usename='{db_name}_owner'
+                   AND wait_event='SyncRep' AND query ILIKE 'COMMIT%'"
+            ))
+        },
+        |pid| pid.is_some() || sender.is_finished(),
+    )
+}
+
+fn during_paused_migration_commit(
+    board: &PausedBoard,
+    api: &blackbox::Api<'_>,
+    body: &Value,
+    while_paused: impl FnOnce(),
+) -> (Response, Option<String>) {
+    board.held.hold();
+    let (waiting, response) = thread::scope(|scope| {
+        let request = api
+            .request(&format!("/v1/applications/{BOARD}/versions"))
+            .method("POST")
+            .json(body)
+            .timeout(Duration::from_secs(60));
+        let sender = scope.spawn(move || request.try_send());
+        let waiting = migration_commit_waiting(&board.held, &board.db_name, &sender);
+        while_paused();
+        board.held.let_through();
+        let response = sender
+            .join()
+            .expect("the Version request thread ended")
+            .expect("the Version request was answered");
+        (waiting, response)
+    });
+    (response, waiting)
+}
+
+#[test]
+fn direct_removal_after_committed_migration_refuses_and_keeps_late_postconditions() {
+    let board = paused_board();
+    let vm = &board.own.vm;
+    let owner = vm.api_as(&alice());
+    let entry = user("bob");
+    owner
+        .change_contributors(BOARD, &add(std::slice::from_ref(&entry)))
+        .expect_status(200);
+    let bob_api = vm.api_as(&bob().in_groups(&["staff"]));
+    let migration = paused_extension();
+    let body = late_extension_body(&bob_api, &migration);
+    let versions = owner.versions(BOARD);
+    let mut removed_slot = None;
+    let (refused, waiting) = during_paused_migration_commit(&board, &bob_api, &body, || {
+        removed_slot = Some(owner.change_contributors(BOARD, &remove(&[entry])));
+    });
+    assert!(
+        waiting.is_some(),
+        "expected the migration COMMIT waiting before the recording check"
+    );
+    let removed = removed_slot.expect("the Contributor removal ran while paused");
+    removed.expect_status(200);
+    assert_api_error(&refused, 403, "not-a-contributor");
+    let expected = (as_read(&removed.json()), versions);
+    let app_db = Sql::connect(&board.held.postgres().url(&board.db_name)).unwrap();
+    assert_eq!(
+        app_db.value("SELECT label FROM seeded").as_deref(),
+        Some("seeded by 0000"),
+        "the committed migration must stay committed after the late refusal"
+    );
+    assert_eq!(state_of(&owner, BOARD), expected);
+    still_second(vm);
+
+    let vm = board.own.vm.restart();
+    let owner = vm.api_as(&alice());
+    assert_eq!(state_of(&owner, BOARD), expected);
+    still_second(&vm);
+    let app_db = Sql::connect(&board.held.postgres().url(&board.db_name)).unwrap();
+    assert_eq!(
+        app_db.value("SELECT label FROM seeded").as_deref(),
+        Some("seeded by 0000")
+    );
+    assert_api_error(
+        &owner.send_bundle_verified(BOARD, &marked_bundle("short")),
+        409,
+        "migrations-diverged",
+    );
+    let extended = owner
+        .send_version_verified(
+            BOARD,
+            &version_body_with_migrations(
+                &marked_bundle("third"),
+                &[],
+                std::slice::from_ref(&migration),
+            ),
+        )
+        .expect_status(201)
+        .json();
+    assert_eq!(extended["number"], 3);
+    assert_eq!(
+        app_db.value("SELECT label FROM seeded").as_deref(),
+        Some("seeded by 0000")
+    );
+    assert_served_by(&vm, &vm.get_as(&alice(), BOARD, "/"), BOARD, "third", 3);
+}
+
+#[test]
+fn group_removal_after_committed_migration_refuses_and_keeps_late_postconditions() {
+    let board = paused_board();
+    let vm = &board.own.vm;
+    let owner = vm.api_as(&alice());
+    groups::create_ok(vm, TEAM, None);
+    groups::add_users(vm, TEAM, &[&bob().id]);
+    owner
+        .change_contributors(BOARD, &add(&[platform_group(TEAM)]))
+        .expect_status(200);
+    let bob_api = vm.api_as(&bob().in_groups(&["staff"]));
+    let migration = paused_extension();
+    let body = late_extension_body(&bob_api, &migration);
+    let versions = owner.versions(BOARD);
+    let before = state_of(&owner, BOARD);
+    let (refused, waiting) = during_paused_migration_commit(&board, &bob_api, &body, || {
+        groups::remove_users(vm, TEAM, &[&bob().id]);
+    });
+    assert!(
+        waiting.is_some(),
+        "expected the migration COMMIT waiting before the recording check"
+    );
+    assert_api_error(&refused, 403, "not-a-contributor");
+    assert_eq!(owner.versions(BOARD), versions);
+    assert_eq!(state_of(&owner, BOARD), before);
+    still_second(vm);
+    let app_db = Sql::connect(&board.held.postgres().url(&board.db_name)).unwrap();
+    assert_eq!(
+        app_db.value("SELECT label FROM seeded").as_deref(),
+        Some("seeded by 0000"),
+        "the committed migration must stay committed after the Group removal refusal"
+    );
+
+    let vm = board.own.vm.restart();
+    let owner = vm.api_as(&alice());
+    assert_eq!(state_of(&owner, BOARD), before);
+    still_second(&vm);
+    assert_api_error(
+        &owner.send_bundle_verified(BOARD, &marked_bundle("short")),
+        409,
+        "migrations-diverged",
+    );
+    let extended = owner
+        .send_version_verified(
+            BOARD,
+            &version_body_with_migrations(
+                &marked_bundle("third"),
+                &[],
+                std::slice::from_ref(&migration),
+            ),
+        )
+        .expect_status(201)
+        .json();
+    assert_eq!(extended["number"], 3);
+    let app_db = Sql::connect(&board.held.postgres().url(&board.db_name)).unwrap();
+    assert_eq!(
+        app_db.value("SELECT label FROM seeded").as_deref(),
+        Some("seeded by 0000")
+    );
+    assert_served_by(&vm, &vm.get_as(&alice(), BOARD, "/"), BOARD, "third", 3);
+}
+
+struct GitGate {
+    bin: PathBuf,
+    pause: PathBuf,
+    reached: PathBuf,
+    fifo: PathBuf,
+}
+
+impl GitGate {
+    fn new(root: &Path) -> Self {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let pause = root.join("pause");
+        let reached = root.join("reached");
+        let fifo = root.join("fifo");
+        let shim = bin.join("git");
+        let real = git_binary();
+        let script = format!(
+            "#!/bin/sh\nif [ -e \"{}\" ]; then\n  rm -f \"{}\"\n  : > \"{}\"\n  cat \"{}\" >/dev/null\nfi\nexec \"{}\" \"$@\"\n",
+            pause.display(),
+            pause.display(),
+            reached.display(),
+            fifo.display(),
+            real.display()
+        );
+        fs::write(&shim, script).unwrap();
+        set_mode(&shim, 0o700);
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        Self {
+            bin,
+            pause,
+            reached,
+            fifo,
+        }
+    }
+
+    fn path(&self) -> String {
+        format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    fn arm(&self) {
+        fs::write(&self.pause, b"pause").unwrap();
+    }
+
+    fn reached(&self) -> bool {
+        fs::symlink_metadata(&self.reached).is_ok()
+    }
+
+    fn release(&self) {
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.fifo)
+            .expect("open the Git gate pipe for writing");
+        writer.write_all(b"go\n").expect("release the Git gate");
+    }
+}
+
+#[test]
+fn group_member_removed_while_final_git_validation_waits_cannot_record_version() {
+    let held = HeldPostgres::start();
+    held.superuser()
+        .batch("ALTER ROLE CURRENT_USER RESET synchronous_commit");
+    let platform = held.platform("vm_platform_final_git_revocation");
+    let gate_root = platform.data_home().join("git-gate");
+    fs::create_dir_all(&gate_root).unwrap();
+    let gate = GitGate::new(&gate_root);
+    let own = Own::start_with(
+        &VmOptions::new()
+            .memory_cap_mib(768)
+            .platform(&platform)
+            .env("PATH", &gate.path()),
+    );
+    let vm = &own.vm;
+    let owner = vm.api_as(&alice());
+    owner.create_application(BOARD).expect_status(201);
+    owner
+        .send_bundle_verified(BOARD, &marked_bundle("first"))
+        .expect_status(201);
+    groups::create_ok(vm, TEAM, None);
+    groups::add_users(vm, TEAM, &[&bob().id]);
+    owner
+        .change_contributors(BOARD, &add(&[platform_group(TEAM)]))
+        .expect_status(200);
+    let bob_api = vm.api_as(&bob().in_groups(&["staff"]));
+    let migration = paused_extension();
+    let body = late_extension_body(&bob_api, &migration);
+    let versions_before = owner.versions(BOARD);
+    let state_before = state_of(&owner, BOARD);
+    let db_name = board_db_name(&held, platform.name());
+    let app_db = Sql::connect(&held.postgres().url(&db_name)).unwrap();
+
+    held.hold();
+    let (waiting, response, reached) = thread::scope(|scope| {
+        let request = bob_api
+            .request(&format!("/v1/applications/{BOARD}/versions"))
+            .method("POST")
+            .json(&body)
+            .timeout(Duration::from_secs(60));
+        let sender = scope.spawn(move || request.try_send());
+        let waiting = migration_commit_waiting(&held, &db_name, &sender);
+        gate.arm();
+        held.let_through();
+        let reached = wait::poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(25),
+            || gate.reached(),
+            |reached| *reached,
+        );
+        groups::remove_users(vm, TEAM, &[&bob().id]);
+        if reached {
+            gate.release();
+        }
+        let response = sender
+            .join()
+            .expect("the Version request thread ended")
+            .expect("the Version request was answered");
+        (waiting, response, reached)
+    });
+    assert!(
+        waiting.is_some(),
+        "expected the migration COMMIT waiting before the final source check"
+    );
+    assert!(
+        reached,
+        "expected the final Git source validation to reach the deterministic gate"
+    );
+    assert_eq!(
+        app_db.value("SELECT label FROM seeded").as_deref(),
+        Some("seeded by 0000"),
+        "the migration committed before the final source check must stay committed"
+    );
+    assert_api_error(&response, 403, "not-a-contributor");
+    assert_eq!(owner.versions(BOARD), versions_before);
+    assert_eq!(state_of(&owner, BOARD), state_before);
+    assert_served_by(vm, &vm.get_as(&alice(), BOARD, "/"), BOARD, "first", 1);
 }
