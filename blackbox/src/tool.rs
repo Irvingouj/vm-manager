@@ -574,6 +574,8 @@ pub fn assert_delete_help(text: &str) {
         "on this invocation",
         "30-day",
         "retention period",
+        "30 days by default",
+        "platform administrator can set another period for future deletions",
         "only a platform administrator",
         "vibe admin restore",
         "unavailable through mcp",
@@ -593,6 +595,12 @@ pub fn assert_delete_help(text: &str) {
         assert!(
             words.contains(phrase),
             "delete help lacks {phrase:?}:\n{text}"
+        );
+    }
+    for fixed in ["after 30 days", "before the 30-day retention period ends"] {
+        assert!(
+            !words.contains(fixed),
+            "delete help promises a fixed 30-day deadline with {fixed:?}:\n{text}"
         );
     }
 }

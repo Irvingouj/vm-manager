@@ -639,8 +639,26 @@ pub fn create_when_free(create: impl Fn() -> Response) {
     );
 }
 
-/// Undo hosted Git on a stopped, disposable installation with no pushes.
+/// Undo the retention period setting step (31) on a stopped, disposable
+/// installation.
+pub fn revert_retention_setting_step(sql: &Sql) {
+    sql.batch(
+        "BEGIN;
+         DROP TABLE retention;
+         DELETE FROM structure_steps WHERE number=31;
+         COMMIT",
+    );
+    assert_eq!(
+        sql.value("SELECT max(number) FROM structure_steps")
+            .as_deref(),
+        Some("30")
+    );
+}
+
+/// Undo hosted Git on a stopped, disposable installation with no pushes,
+/// together with the newer retention period setting step above it.
 pub fn revert_hosted_git_step(sql: &Sql) {
+    revert_retention_setting_step(sql);
     sql.batch(
         "BEGIN;
          ALTER TABLE versions DROP COLUMN hosted_receipt;

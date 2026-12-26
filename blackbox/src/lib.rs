@@ -259,6 +259,7 @@ pub mod reference;
 pub mod refused_stream;
 pub mod release;
 pub mod resources;
+pub mod retention;
 pub mod scenario;
 pub mod sdk;
 pub mod sdk_history;
