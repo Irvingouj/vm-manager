@@ -8,8 +8,97 @@ use blackbox::history::APP;
 use blackbox::out_of_reach::platform_role;
 use blackbox::own_database::{Migration, Own, assert_ok, literal, own_execute, own_query};
 use blackbox::people::{administrator, alice};
+use blackbox::sql::DbError;
 use blackbox::transactions::{Target, Txs, begin, commit, execute_in, query_in};
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// The read-only transaction facts row: no xid8, the backend's virtual
+/// transaction id and the transaction timestamp in microseconds.
+const READ_ONLY_TRANSACTION_FACTS: &str = "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text, pg_catalog.pg_backend_pid()::text, (SELECT l.virtualtransaction FROM pg_catalog.pg_locks l WHERE l.locktype = 'virtualxid' AND l.pid = pg_catalog.pg_backend_pid() AND l.virtualxid = l.virtualtransaction AND l.granted LIMIT 1), ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text";
+
+/// The read-write transaction facts row: the assigned top-level xid8, the
+/// backend pid and the transaction timestamp in microseconds.
+const READ_WRITE_TRANSACTION_FACTS: &str = "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, pg_catalog.pg_backend_pid()::text, ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text";
+
+/// The statements as the harness's SQL runner takes them.
+fn owned_statements(statements: &[&str]) -> Vec<String> {
+    statements
+        .iter()
+        .map(|statement| (*statement).to_owned())
+        .collect()
+}
+
+/// One text cell of rows from the harness's own SQL client: a missing row,
+/// a missing column and SQL NULL each fail with their own context, while
+/// empty text (`Some("")`) is returned as it is.
+fn cell_text<'a>(
+    context: &str,
+    rows: &'a [Vec<Option<String>>],
+    row: usize,
+    column: usize,
+) -> &'a str {
+    let found = rows.get(row).unwrap_or_else(|| {
+        panic!(
+            "{context}: missing row {row} (the result has {} rows)",
+            rows.len()
+        )
+    });
+    let value = found.get(column).unwrap_or_else(|| {
+        panic!(
+            "{context}: row {row} has no column {column} (the row has {} columns)",
+            found.len()
+        )
+    });
+    match value {
+        Some(text) => text.as_str(),
+        None => panic!("{context}: row {row} column {column} is SQL NULL, expected text"),
+    }
+}
+
+/// One text cell of a statement result: a missing result, a failed
+/// statement, a missing row, a missing column and SQL NULL are each named
+/// apart, and empty text is allowed.
+fn statement_cell_text<'a>(
+    context: &str,
+    results: &'a [Result<Vec<Vec<Option<String>>>, DbError>],
+    statement: usize,
+    row: usize,
+    column: usize,
+) -> &'a str {
+    let result = results.get(statement).unwrap_or_else(|| {
+        panic!(
+            "{context}: missing result for statement {statement} (the run has {} results)",
+            results.len()
+        )
+    });
+    let rows = result
+        .as_ref()
+        .unwrap_or_else(|error| panic!("{context}: statement {statement} failed: {error}"));
+    cell_text(
+        &format!("{context}: statement {statement}"),
+        rows,
+        row,
+        column,
+    )
+}
+
+/// Fails unless `answer` holds exactly one identity row for `user_id` and
+/// `request_id`, keeping the whole context on every field assertion.
+fn assert_identity_row(answer: &Value, user_id: &str, request_id: &str, context: &str) {
+    let rows = answer["ok"]["rows"].as_array().unwrap_or_else(|| {
+        panic!("{context}: expected `ok.rows` to be an array of one identity row, got {answer}")
+    });
+    let [row] = rows.as_slice() else {
+        panic!(
+            "{context}: expected exactly one identity row in `ok.rows`, got {} in {answer}",
+            rows.len()
+        );
+    };
+    assert_eq!(row[0], json!(user_id), "{context}");
+    assert_eq!(row[1], json!(APP), "{context}");
+    assert_eq!(row[2], json!("user"), "{context}");
+    assert_eq!(row[3], json!(request_id), "{context}");
+}
 
 #[test]
 fn installed_transaction_key_is_plpgsql_volatile_parallel_unsafe_with_fixed_search_path_and_grants()
@@ -18,17 +107,6 @@ fn installed_transaction_key_is_plpgsql_volatile_parallel_unsafe_with_fixed_sear
     let db = own.install(APP, &[]);
     let platform = platform_role(&db);
     let sql = db.superuser();
-
-    assert_eq!(
-        sql.value(
-            "SELECT count(*)::text
-               FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-              WHERE n.nspname = 'vm' AND p.proname = 'transaction_key'"
-        )
-        .as_deref(),
-        Some("1"),
-        "expected exactly one vm.transaction_key() function"
-    );
 
     let rows = db.rows(
         "SELECT pg_get_function_identity_arguments(p.oid),
@@ -47,50 +125,64 @@ fn installed_transaction_key_is_plpgsql_volatile_parallel_unsafe_with_fixed_sear
           WHERE n.nspname = 'vm' AND p.proname = 'transaction_key'",
     );
     assert_eq!(rows.len(), 1, "expected one catalog row: {rows:?}");
-    let row = &rows[0];
-    let field = |index: usize| -> String { row.get(index).cloned().flatten().unwrap_or_default() };
-    assert_eq!(field(0), "", "expected no identity arguments");
-    assert_eq!(field(1), "0", "expected zero arguments");
-    assert_eq!(field(2), "text", "expected return type text");
+    const CATALOG: &str = "transaction_key catalog function";
     assert_eq!(
-        field(3),
+        cell_text(CATALOG, &rows, 0, 0),
+        "",
+        "expected no identity arguments"
+    );
+    assert_eq!(
+        cell_text(CATALOG, &rows, 0, 1),
+        "0",
+        "expected zero arguments"
+    );
+    assert_eq!(
+        cell_text(CATALOG, &rows, 0, 2),
+        "text",
+        "expected return type text"
+    );
+    assert_eq!(
+        cell_text(CATALOG, &rows, 0, 3),
         "plpgsql",
         "expected vm.transaction_key() to be a PL/pgSQL function (prolang = plpgsql)"
     );
-    assert_eq!(field(4), "v", "expected VOLATILE");
-    assert_eq!(field(5), "u", "expected PARALLEL UNSAFE");
+    assert_eq!(cell_text(CATALOG, &rows, 0, 4), "v", "expected VOLATILE");
     assert_eq!(
-        field(6),
+        cell_text(CATALOG, &rows, 0, 5),
+        "u",
+        "expected PARALLEL UNSAFE"
+    );
+    assert_eq!(
+        cell_text(CATALOG, &rows, 0, 6),
         "false",
         "expected security invoker (prosecdef = false)"
     );
     assert_eq!(
-        field(7),
+        cell_text(CATALOG, &rows, 0, 7),
         "search_path=pg_catalog, pg_temp",
         "expected the fixed search_path"
     );
     assert_eq!(
-        field(8),
+        cell_text(CATALOG, &rows, 0, 8),
         platform,
         "expected the own database's platform role to own the function"
     );
     assert_eq!(
-        field(9),
+        cell_text(CATALOG, &rows, 0, 9),
         "false",
         "expected an explicit ACL rather than the default PUBLIC grant"
     );
 
-    let mut acl: Vec<String> = db
-        .rows(
-            "SELECT coalesce(r.rolname, 'PUBLIC') || ':' || a.privilege_type
-                    || ':' || pg_get_userbyid(a.grantor) || ':' || a.is_grantable::text
-               FROM pg_proc p,
-                    LATERAL aclexplode(p.proacl) a
-               LEFT JOIN pg_roles r ON r.oid = a.grantee
-              WHERE p.oid = 'vm.transaction_key()'::regprocedure",
-        )
-        .into_iter()
-        .map(|acl_row| acl_row.into_iter().next().flatten().unwrap_or_default())
+    let acl_rows = db.rows(
+        "SELECT coalesce(r.rolname, 'PUBLIC') || ':' || a.privilege_type
+                || ':' || pg_get_userbyid(a.grantor) || ':' || a.is_grantable::text
+           FROM pg_proc p,
+                LATERAL aclexplode(p.proacl) a
+           LEFT JOIN pg_roles r ON r.oid = a.grantee
+          WHERE p.oid = 'vm.transaction_key()'::regprocedure",
+    );
+    let mut acl: Vec<&str> = (0..acl_rows.len())
+        .map(|index| cell_text("transaction_key ACL", &acl_rows, index, 0))
         .collect();
     acl.sort();
     let mut expected = vec![
@@ -105,11 +197,11 @@ fn installed_transaction_key_is_plpgsql_volatile_parallel_unsafe_with_fixed_sear
     );
 
     let privilege = |role: &str| -> String {
-        sql.value(&format!(
+        let rows = sql.batch(&format!(
             "SELECT pg_catalog.has_function_privilege({}, 'vm.transaction_key()', 'EXECUTE')::text",
             literal(role)
-        ))
-        .unwrap_or_default()
+        ));
+        cell_text(&format!("EXECUTE privilege of {role}"), &rows, 0, 0).to_owned()
     };
     assert_eq!(privilege(&db.runtime), "true", "expected runtime EXECUTE");
     assert_eq!(privilege(&db.owner), "true", "expected owner EXECUTE");
@@ -139,38 +231,23 @@ fn read_write_and_read_only_keys_are_exact_and_follow_each_transactions_mode() {
     let own = Own::start();
     let db = own.install(APP, &migrations);
 
-    let statements: Vec<String> = [
+    let statements = owned_statements(&[
         "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
         "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text",
         "SELECT vm.transaction_key()",
-        "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, pg_catalog.pg_backend_pid()::text, ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text",
+        READ_WRITE_TRANSACTION_FACTS,
         "ROLLBACK",
-    ]
-    .iter()
-    .map(|statement| (*statement).to_owned())
-    .collect();
+    ]);
     let results = db.as_runtime(&statements);
-    let at = |index: usize, row: usize, col: usize| -> String {
-        results
-            .get(index)
-            .unwrap_or_else(|| panic!("missing read-write result {index}"))
-            .as_ref()
-            .unwrap_or_else(|error| panic!("read-write statement {index} failed: {error}"))
-            .get(row)
-            .and_then(|r| r.get(col))
-            .cloned()
-            .flatten()
-            .unwrap_or_default()
-    };
     assert_eq!(
-        at(1, 0, 0),
+        statement_cell_text("read-write", &results, 1, 0, 0),
         "true",
         "expected no xid8 immediately after the begin"
     );
-    let rw_key = at(2, 0, 0);
-    let xid = at(3, 0, 0);
-    let pid = at(3, 0, 1);
-    let stamp = at(3, 0, 2);
+    let rw_key = statement_cell_text("read-write", &results, 2, 0, 0);
+    let xid = statement_cell_text("read-write", &results, 3, 0, 0);
+    let pid = statement_cell_text("read-write", &results, 3, 0, 1);
+    let stamp = statement_cell_text("read-write", &results, 3, 0, 2);
     assert!(
         !xid.is_empty(),
         "expected vm.transaction_key() to assign the top-level xid8"
@@ -181,39 +258,24 @@ fn read_write_and_read_only_keys_are_exact_and_follow_each_transactions_mode() {
         "read-write key must be pid/top-level xid8/transaction timestamp in microseconds"
     );
 
-    let statements: Vec<String> = [
+    let statements = owned_statements(&[
         "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
         "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text",
         "SELECT vm.transaction_key()",
-        "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text, pg_catalog.pg_backend_pid()::text, (SELECT l.virtualtransaction FROM pg_catalog.pg_locks l WHERE l.locktype = 'virtualxid' AND l.pid = pg_catalog.pg_backend_pid() AND l.virtualxid = l.virtualtransaction AND l.granted LIMIT 1), ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text",
+        READ_ONLY_TRANSACTION_FACTS,
         "ROLLBACK",
-    ]
-    .iter()
-    .map(|statement| (*statement).to_owned())
-    .collect();
+    ]);
     let results = db.as_runtime(&statements);
-    let at = |index: usize, row: usize, col: usize| -> String {
-        results
-            .get(index)
-            .unwrap_or_else(|| panic!("missing read-only result {index}"))
-            .as_ref()
-            .unwrap_or_else(|error| panic!("read-only statement {index} failed: {error}"))
-            .get(row)
-            .and_then(|r| r.get(col))
-            .cloned()
-            .flatten()
-            .unwrap_or_default()
-    };
     assert_eq!(
-        at(1, 0, 0),
+        statement_cell_text("read-only", &results, 1, 0, 0),
         "true",
         "expected no xid8 after the read-only begin"
     );
-    let ro_key = at(2, 0, 0);
-    let still_no_xid = at(3, 0, 0);
-    let pid = at(3, 0, 1);
-    let vxid = at(3, 0, 2);
-    let stamp = at(3, 0, 3);
+    let ro_key = statement_cell_text("read-only", &results, 2, 0, 0);
+    let still_no_xid = statement_cell_text("read-only", &results, 3, 0, 0);
+    let pid = statement_cell_text("read-only", &results, 3, 0, 1);
+    let vxid = statement_cell_text("read-only", &results, 3, 0, 2);
+    let stamp = statement_cell_text("read-only", &results, 3, 0, 3);
     assert_eq!(still_no_xid, "true", "read-only call must assign no xid");
     assert!(
         !vxid.is_empty(),
@@ -225,42 +287,27 @@ fn read_write_and_read_only_keys_are_exact_and_follow_each_transactions_mode() {
         "read-only key must be pid/virtual transaction id/transaction timestamp in microseconds"
     );
 
-    let statements: Vec<String> = [
+    let statements = owned_statements(&[
         "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
         "SELECT vm.transaction_key()",
-        "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text, pg_catalog.pg_backend_pid()::text, (SELECT l.virtualtransaction FROM pg_catalog.pg_locks l WHERE l.locktype = 'virtualxid' AND l.pid = pg_catalog.pg_backend_pid() AND l.virtualxid = l.virtualtransaction AND l.granted LIMIT 1), ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text",
+        READ_ONLY_TRANSACTION_FACTS,
         "COMMIT",
         "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
         "SELECT vm.transaction_key()",
-        "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, pg_catalog.pg_backend_pid()::text, ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text",
+        READ_WRITE_TRANSACTION_FACTS,
         "COMMIT",
         "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
         "SELECT vm.transaction_key()",
-        "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text, pg_catalog.pg_backend_pid()::text, (SELECT l.virtualtransaction FROM pg_catalog.pg_locks l WHERE l.locktype = 'virtualxid' AND l.pid = pg_catalog.pg_backend_pid() AND l.virtualxid = l.virtualtransaction AND l.granted LIMIT 1), ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text",
+        READ_ONLY_TRANSACTION_FACTS,
         "COMMIT",
-    ]
-    .iter()
-    .map(|statement| (*statement).to_owned())
-    .collect();
+    ]);
     let results = db.as_runtime(&statements);
-    let at = |index: usize, row: usize, col: usize| -> String {
-        results
-            .get(index)
-            .unwrap_or_else(|| panic!("missing mixed-mode result {index}"))
-            .as_ref()
-            .unwrap_or_else(|error| panic!("mixed-mode statement {index} failed: {error}"))
-            .get(row)
-            .and_then(|r| r.get(col))
-            .cloned()
-            .flatten()
-            .unwrap_or_default()
-    };
-    let first_ro = at(1, 0, 0);
-    let first_pid = at(2, 0, 1);
-    let first_vxid = at(2, 0, 2);
-    let first_stamp = at(2, 0, 3);
+    let first_ro = statement_cell_text("mixed-mode", &results, 1, 0, 0);
+    let first_pid = statement_cell_text("mixed-mode", &results, 2, 0, 1);
+    let first_vxid = statement_cell_text("mixed-mode", &results, 2, 0, 2);
+    let first_stamp = statement_cell_text("mixed-mode", &results, 2, 0, 3);
     assert_eq!(
-        at(2, 0, 0),
+        statement_cell_text("mixed-mode", &results, 2, 0, 0),
         "true",
         "first read-only transaction must assign no xid"
     );
@@ -269,10 +316,10 @@ fn read_write_and_read_only_keys_are_exact_and_follow_each_transactions_mode() {
         format!("{first_pid}/{first_vxid}/{first_stamp}"),
         "first read-only key must use its virtual transaction id"
     );
-    let rw_key = at(5, 0, 0);
-    let xid = at(6, 0, 0);
-    let rw_pid = at(6, 0, 1);
-    let rw_stamp = at(6, 0, 2);
+    let rw_key = statement_cell_text("mixed-mode", &results, 5, 0, 0);
+    let xid = statement_cell_text("mixed-mode", &results, 6, 0, 0);
+    let rw_pid = statement_cell_text("mixed-mode", &results, 6, 0, 1);
+    let rw_stamp = statement_cell_text("mixed-mode", &results, 6, 0, 2);
     assert!(
         !xid.is_empty(),
         "middle read-write transaction must assign an xid8"
@@ -286,11 +333,11 @@ fn read_write_and_read_only_keys_are_exact_and_follow_each_transactions_mode() {
         format!("{rw_pid}/{xid}/{rw_stamp}"),
         "middle read-write key must use the assigned top-level xid8"
     );
-    let last_ro = at(9, 0, 0);
-    let last_no_xid = at(10, 0, 0);
-    let last_pid = at(10, 0, 1);
-    let last_vxid = at(10, 0, 2);
-    let last_stamp = at(10, 0, 3);
+    let last_ro = statement_cell_text("mixed-mode", &results, 9, 0, 0);
+    let last_no_xid = statement_cell_text("mixed-mode", &results, 10, 0, 0);
+    let last_pid = statement_cell_text("mixed-mode", &results, 10, 0, 1);
+    let last_vxid = statement_cell_text("mixed-mode", &results, 10, 0, 2);
+    let last_stamp = statement_cell_text("mixed-mode", &results, 10, 0, 3);
     assert_eq!(
         last_no_xid, "true",
         "last read-only transaction must assign no xid"
@@ -305,40 +352,29 @@ fn read_write_and_read_only_keys_are_exact_and_follow_each_transactions_mode() {
         "last read-only key must use its virtual transaction id"
     );
 
-    let statements: Vec<String> = [
+    let statements = owned_statements(&[
         "SET search_path = shadow, pg_catalog, public",
         "SELECT current_user::text, pg_catalog.current_setting('search_path')",
         "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
         "SELECT vm.transaction_key()",
-        "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text, pg_catalog.pg_backend_pid()::text, (SELECT l.virtualtransaction FROM pg_catalog.pg_locks l WHERE l.locktype = 'virtualxid' AND l.pid = pg_catalog.pg_backend_pid() AND l.virtualxid = l.virtualtransaction AND l.granted LIMIT 1), ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text",
+        READ_ONLY_TRANSACTION_FACTS,
         "ROLLBACK",
         "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
         "SELECT vm.transaction_key()",
-        "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text, pg_catalog.pg_backend_pid()::text, ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text",
+        READ_WRITE_TRANSACTION_FACTS,
         "ROLLBACK",
-    ]
-    .iter()
-    .map(|statement| (*statement).to_owned())
-    .collect();
+    ]);
     let results = db.as_runtime(&statements);
-    let at = |index: usize, row: usize, col: usize| -> String {
-        results
-            .get(index)
-            .unwrap_or_else(|| panic!("missing search-path result {index}"))
-            .as_ref()
-            .unwrap_or_else(|error| panic!("search-path statement {index} failed: {error}"))
-            .get(row)
-            .and_then(|r| r.get(col))
-            .cloned()
-            .flatten()
-            .unwrap_or_default()
-    };
-    assert_eq!(at(1, 0, 0), db.runtime, "expected the runtime role");
-    let ro_key = at(3, 0, 0);
-    let ro_no_xid = at(4, 0, 0);
-    let ro_pid = at(4, 0, 1);
-    let ro_vxid = at(4, 0, 2);
-    let ro_stamp = at(4, 0, 3);
+    assert_eq!(
+        statement_cell_text("search-path", &results, 1, 0, 0),
+        db.runtime,
+        "expected the runtime role"
+    );
+    let ro_key = statement_cell_text("search-path", &results, 3, 0, 0);
+    let ro_no_xid = statement_cell_text("search-path", &results, 4, 0, 0);
+    let ro_pid = statement_cell_text("search-path", &results, 4, 0, 1);
+    let ro_vxid = statement_cell_text("search-path", &results, 4, 0, 2);
+    let ro_stamp = statement_cell_text("search-path", &results, 4, 0, 3);
     assert_eq!(
         ro_no_xid, "true",
         "changed search_path must not assign an xid in read-only mode"
@@ -348,10 +384,10 @@ fn read_write_and_read_only_keys_are_exact_and_follow_each_transactions_mode() {
         format!("{ro_pid}/{ro_vxid}/{ro_stamp}"),
         "read-only key under changed session search_path must remain exact"
     );
-    let rw_key = at(7, 0, 0);
-    let rw_xid = at(8, 0, 0);
-    let rw_pid = at(8, 0, 1);
-    let rw_stamp = at(8, 0, 2);
+    let rw_key = statement_cell_text("search-path", &results, 7, 0, 0);
+    let rw_xid = statement_cell_text("search-path", &results, 8, 0, 0);
+    let rw_pid = statement_cell_text("search-path", &results, 8, 0, 1);
+    let rw_stamp = statement_cell_text("search-path", &results, 8, 0, 2);
     assert!(
         !rw_xid.is_empty(),
         "read-write key under changed search_path must assign an xid8"
@@ -404,7 +440,7 @@ $f$;"#,
     let own = Own::start();
     let db = own.install(APP, &[migration]);
 
-    let statements: Vec<String> = [
+    let statements = owned_statements(&[
         "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
         "SELECT vm.transaction_key()",
         "SAVEPOINT txkey_save",
@@ -415,31 +451,14 @@ $f$;"#,
         "SELECT vm.transaction_key()",
         "SELECT public.transaction_key_probe()",
         "COMMIT",
-    ]
-    .iter()
-    .map(|statement| (*statement).to_owned())
-    .collect();
+    ]);
     let results = db.as_runtime(&statements);
-    let at = |index: usize, row: usize, col: usize| -> String {
-        results
-            .get(index)
-            .unwrap_or_else(|| panic!("missing read-write stability result {index}"))
-            .as_ref()
-            .unwrap_or_else(|error| {
-                panic!("read-write stability statement {index} failed: {error}")
-            })
-            .get(row)
-            .and_then(|r| r.get(col))
-            .cloned()
-            .flatten()
-            .unwrap_or_default()
-    };
-    let first = at(1, 0, 0);
-    let second = at(4, 0, 0);
-    let after_rollback = at(7, 0, 0);
-    let triple = at(8, 0, 0);
+    let first = statement_cell_text("read-write stability", &results, 1, 0, 0);
+    let second = statement_cell_text("read-write stability", &results, 4, 0, 0);
+    let after_rollback = statement_cell_text("read-write stability", &results, 7, 0, 0);
+    let triple = statement_cell_text("read-write stability", &results, 8, 0, 0);
     assert_eq!(
-        at(6, 0, 0),
+        statement_cell_text("read-write stability", &results, 6, 0, 0),
         "true",
         "savepoint rollback must undo its setting"
     );
@@ -462,7 +481,7 @@ $f$;"#,
         "nested exception subtransaction and its rollback must keep the read-write key: {triple:?}"
     );
 
-    let statements: Vec<String> = [
+    let statements = owned_statements(&[
         "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
         "SELECT vm.transaction_key()",
         "SAVEPOINT txkey_save",
@@ -474,34 +493,19 @@ $f$;"#,
         "SELECT public.transaction_key_probe()",
         "SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text",
         "COMMIT",
-    ]
-    .iter()
-    .map(|statement| (*statement).to_owned())
-    .collect();
+    ]);
     let results = db.as_runtime(&statements);
-    let at = |index: usize, row: usize, col: usize| -> String {
-        results
-            .get(index)
-            .unwrap_or_else(|| panic!("missing read-only stability result {index}"))
-            .as_ref()
-            .unwrap_or_else(|error| panic!("read-only stability statement {index} failed: {error}"))
-            .get(row)
-            .and_then(|r| r.get(col))
-            .cloned()
-            .flatten()
-            .unwrap_or_default()
-    };
-    let first = at(1, 0, 0);
-    let second = at(4, 0, 0);
-    let after_rollback = at(7, 0, 0);
-    let triple = at(8, 0, 0);
+    let first = statement_cell_text("read-only stability", &results, 1, 0, 0);
+    let second = statement_cell_text("read-only stability", &results, 4, 0, 0);
+    let after_rollback = statement_cell_text("read-only stability", &results, 7, 0, 0);
+    let triple = statement_cell_text("read-only stability", &results, 8, 0, 0);
     assert_eq!(
-        at(6, 0, 0),
+        statement_cell_text("read-only stability", &results, 6, 0, 0),
         "true",
         "savepoint rollback must undo its setting"
     );
     assert_eq!(
-        at(9, 0, 0),
+        statement_cell_text("read-only stability", &results, 9, 0, 0),
         "true",
         "stability must not assign an xid in read-only mode"
     );
@@ -579,18 +583,11 @@ fn rotation_keeps_current_and_retired_identity_verification_working_in_both_mode
             answer["ok"].is_object(),
             "current {access} identity failed: {answer}"
         );
-        let row = &answer["ok"]["rows"][0];
-        assert_eq!(
-            row[0],
-            json!(user.id),
-            "{access} current identity: {answer}"
-        );
-        assert_eq!(row[1], json!(APP), "{access} current identity: {answer}");
-        assert_eq!(row[2], json!("user"), "{access} current identity: {answer}");
-        assert_eq!(
-            row[3],
-            json!(response.request_id()),
-            "{access} current identity: {answer}"
+        assert_identity_row(
+            answer,
+            &user.id,
+            &response.request_id(),
+            &format!("{access} current identity: {answer}"),
         );
     }
 
@@ -678,26 +675,11 @@ fn rotation_keeps_current_and_retired_identity_verification_working_in_both_mode
             answers.iter().all(|answer| answer["ok"].is_object()),
             "every {access} transaction step must succeed: {answers:?}"
         );
-        let identity = &answers[2]["ok"]["rows"][0];
-        assert_eq!(
-            identity[0],
-            json!(user.id),
-            "{access} retired identity: {answers:?}"
-        );
-        assert_eq!(
-            identity[1],
-            json!(APP),
-            "{access} retired identity: {answers:?}"
-        );
-        assert_eq!(
-            identity[2],
-            json!("user"),
-            "{access} retired identity: {answers:?}"
-        );
-        assert_eq!(
-            identity[3],
-            json!(response.request_id()),
-            "{access} retired identity: {answers:?}"
+        assert_identity_row(
+            &answers[2],
+            &user.id,
+            &response.request_id(),
+            &format!("{access} retired identity: {answers:?}"),
         );
         if access == "write" {
             assert_eq!(answers.len(), 5, "{answers:?}");
