@@ -115,6 +115,35 @@ verification (identical in every round of the condition).
    530.77/696.38 µs (8 rotations); `transaction_key` is 422.40/762.53 and
    448.33/634.80 µs. This is the largest measured cost in the matrix.
 
+## Follow-up: one call-local lookup per `vm.attached()`
+
+Commit `cfdbe8de` changed `vm.attached()` to compute `v_key := vm.transaction_key()` once per invocation into a call-local variable and use it for every current and retired-key hash/membership check in that call; nothing is reused across calls, and `vm.rewrite_who()`, the hash formula, validation, retirement conditions and cleanup are unchanged. Form stays 10 (unpublished), with the schema fingerprint updated; upgrade tests from prior forms passed. The same probe, same capped single-client conditions and unchanged probe source were run again at `cfdbe8de`:
+
+- [optimized raw timings](history-retired-verification-optimized-raw.csv) (288 call rows)
+- [optimized controls](history-retired-verification-optimized-controls.csv) (291 checks, all passing)
+- Baseline files [raw](history-retired-verification-raw.csv) and [controls](history-retired-verification-controls.csv) are preserved unchanged.
+
+`track_functions` counts now show **one `vm.transaction_key()` call in every one of the 288 optimized call rows**, in all current/retired, read-write/read-only and 0/24-holder conditions, versus 1 current, 2 retired read-write and 3 retired read-only in the baseline. All controls remained identical in pass/fail terms (attribution, exact retired-row counts, same backend, empty history before retired samples, holder setup/cleanup, and old-`ctx`/forged `VM001` refusals).
+
+Medians in microseconds, baseline → optimized (`A` is `vm.attached`, `K` nested `transaction_key`; baseline data from the earlier run on the same probe):
+
+| State | Access | Holders | A 1 / 2 / 3 baseline | A 1 / 2 / 3 optimized | K 1 / 2 / 3 baseline | K 1 / 2 / 3 optimized |
+|---|---|---:|---|---|---|---|
+| current | rw | 0 | 55.01 / 27.49 / 25.42 | 35.65 / 20.87 / 19.27 | 15.85 / 13.18 / 12.21 | 11.41 / 10.45 / 9.53 |
+| current | rw | 24 | 34.61 / 20.40 / 19.44 | 49.54 / 27.34 / 25.09 | 11.72 / 10.06 / 9.52 | 15.73 / 13.32 / 12.07 |
+| current | ro | 0 | 203.62 / 136.14 / 122.64 | 149.80 / 75.94 / 71.12 | 166.05 / 124.53 / 112.48 | 122.53 / 67.36 / 64.09 |
+| current | ro | 24 | 195.97 / 139.54 / 133.92 | 338.56 / 258.79 / 237.78 | 168.83 / 130.74 / 126.92 | 302.06 / 246.28 / 227.09 |
+| retired_1 | rw | 0 | 100.39 / 45.72 / 37.24 | 94.18 / 44.25 / 34.92 | 38.68 / 21.03 / 17.20 | 22.61 / 15.19 / 12.21 |
+| retired_1 | rw | 24 | 111.22 / 54.10 / 53.06 | 99.45 / 41.08 / 34.90 | 40.75 / 24.02 / 23.86 | 28.51 / 14.84 / 12.26 |
+| retired_1 | ro | 0 | 486.27 / 353.28 / 342.04 | 351.98 / 192.43 / 147.49 | 422.40 / 325.80 / 317.50 | 258.08 / 167.47 / 126.66 |
+| retired_1 | ro | 24 | 831.50 / 704.19 / 692.27 | 440.19 / 315.16 / 300.13 | 762.53 / 676.60 / 669.04 | 367.79 / 283.85 / 273.44 |
+| retired_8 | rw | 0 | 97.86 / 48.80 / 45.45 | 77.98 / 40.61 / 34.70 | 35.24 / 22.40 / 20.67 | 22.32 / 14.53 / 11.97 |
+| retired_8 | rw | 24 | 85.04 / 39.19 / 34.80 | 79.91 / 41.99 / 35.46 | 31.90 / 18.56 / 16.29 | 22.50 / 14.82 / 12.07 |
+| retired_8 | ro | 0 | 530.77 / 372.36 / 355.17 | 255.01 / 161.15 / 140.12 | 448.33 / 343.80 / 332.20 | 193.48 / 139.60 / 120.29 |
+| retired_8 | ro | 24 | 696.38 / 493.18 / 467.65 | 383.47 / 278.08 / 251.50 | 634.80 / 469.64 / 447.93 | 318.91 / 254.75 / 230.85 |
+
+The retired read-only medians fell substantially (for example first call 486→352 µs at 0 holders and 832→440 µs at 24 for one rotation; 531→255 and 696→383 µs for eight), and retired read-write first calls also fell. Current-key medians moved in both directions across this single pair of runs (for example current read-only at 24 holders rose) even though the optimized current path already had one key lookup; read that as host/order variance, not an optimization regression claim. The raw optimized CSV also records statement `call_us`, snapshot controls and `request_us`. **No acceptance claim for the 30 µs target:** optimized medians still exceed 30 µs for first verification, especially read-only; this change only removes redundant lookups without changing validation, algorithms, retirement or cleanup.
+
 ## Short-circuit before eight candidates
 
 `retired_8` samples had verified `vm.key_history` row counts of 8 (control
