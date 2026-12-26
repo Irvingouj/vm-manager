@@ -270,8 +270,9 @@ at the project"). Non-Unix keeps the previous UTF-8 text parsing.
 [`tool/source.rs`](../../crates/vibe/src/tool/source.rs) require Git 2.45 or
 later (`--no-lazy-fetch`), `/usr/bin/prlimit` on Linux, and a sanitized
 `PATH` containing only absolute entries ([`config.rs`](../../crates/vibe/src/config.rs)).
-Git runs with a cleared environment and disabled repository/system config,
-transport and lazy fetching; `git-missing`, `git-too-old`,
+Git starts with a cleared environment, ignores global and system configuration,
+and disables transport and lazy fetching. Discovery still reads local
+repository settings such as `core.worktree`. The errors `git-missing`, `git-too-old`,
 `prlimit-missing`, `not-a-repository` and `nested-project` remain exit-code-1
 refusals with nothing built, written or published. These are deliberate
 requirements, not fallbacks: do not run Git against an untrusted pack without
