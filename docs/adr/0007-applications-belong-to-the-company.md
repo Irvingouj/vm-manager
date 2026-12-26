@@ -324,14 +324,25 @@ the existing bounded hosted checks in the same lock order (Application
 row, then repository file lock, then the existing bounded Git worker) and
 does not add an unbounded scan, wait or worker pool. A missing or invalid
 store, identity, repository, required `HEAD`, ref registration, pack or
-index, or inability to read and pack the selected commit, refuses the
-Version with `503 unavailable` before load, migrations or recording, with
-no Version, own-database or serving change. A receipt mismatch remains
-`404 no-source` and is checked before reading the repository. Failure is
-not sticky: restoring the source lets the same submission succeed. Source
-publication retries keep their existing semantics: a publication whose
-`request_id` already has a committed receipt returns the prior receipt
-without reading or modifying the repository.
+index, or inability to read and pack the selected commit refuses the
+Version with `503 unavailable` at the checkpoint:
+- before loading the bundle, it makes no bundle load, migration, Version,
+  own-database or serving change;
+- after loading and before migrations, the load check may have run but no
+  migration, Version, own-database or serving change is made;
+- under the recording lock after migrations committed, no Version is
+  recorded and serving does not change, while committed migrations stay
+  committed per the existing committed-migration rule. The failure leaves
+  no retry state of its own: after restoring the source, retrying the same
+  Version body is safe, does not apply those migrations again, and records
+  one Version with them. Operator guidance directs checking Versions, the
+  Application and the own database's migrations, restoring matching
+  Postgres and Git backups from the same point, and retrying.
+
+A receipt mismatch remains `404 no-source` and is checked before reading
+the repository. Source publication retries keep their existing semantics:
+a publication whose `request_id` already has a committed receipt returns
+the prior receipt without reading or modifying the repository.
 
 This verifies source availability at those checks, not how the submitted
 bundle was built and not continuous monitoring. It relies on the existing

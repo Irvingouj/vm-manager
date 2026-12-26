@@ -275,6 +275,20 @@ approval for the target and the complete history upload, then pass both
 `--allow-source-upload` and the preview's `--confirm-source <confirmation>`
 value. Data-loss approval is separate.
 
+A Version submission checks the Application's hosted Git source before
+loading the bundle, before migrations and again under the recording lock.
+If the source cannot be read, it answers `503 unavailable`. Before
+migrations this leaves no load or own-database effect; if the failure is
+found only under the recording lock after migrations committed, those
+migrations stay applied in the Application's own database, no Version is
+recorded and the previous Version keeps serving. Check `vibe versions
+<name>`, `vibe applications` and the own database's `vm.migrations`.
+Restore `git-data` and Postgres together from the same backup point, then
+retry the same submission: already applied migrations are not applied
+again and one Version is recorded. Do not delete repository, `HEAD`, ref
+or `pending` files to work around the refusal; never restore the Git
+volume and Postgres from different backup points.
+
 ## Storage
 
 A Storage Resource is a shared folder of files that Applications read and write through the SDK, as the User of the request. Each one is a folder on the host, beneath the one folder `vibe` sees at `/var/lib/vibe/storage`, so the files are yours to inspect and back up. The program writes them as its user `65532` (files mode `0640`, folders `0750`), so another user of the host reads them with `sudo`.

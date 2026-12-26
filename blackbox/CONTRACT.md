@@ -6202,27 +6202,43 @@ to, push to, synchronize with or back up those remotes.
   bounded Git worker). Missing or invalid store/root/namespace/repository
   identity, missing required `HEAD`, unregistered or malformed refs,
   missing pack or index files, or inability of the bounded Git check to
-  read and pack the selected commit refuses the submission as `503`
-  `unavailable` before load, before migrations and again under the
-  recording lock, with no load, migration, Version, own-database or serving
-  effect. A receipt mismatch stays `404 no-source` and is decided before
-  reading the repository; a source failure leaves no Version or retry
-  state, so the same submission succeeds once the source is restored.
-  Existing source-publication retry semantics stay exact: a request whose
-  `request_id` already has a committed receipt still returns that receipt
-  without reading or changing the repository. Older clients must upgrade
-  before deploying; there is no legacy omission and the Version form no
-  longer offers one. Verification establishes availability of the commit
-  and source in built-in Git at these checks, not how the bundle was
-  built, and does not promise continuous monitoring. It assumes the host
-  filesystem and disks do not silently corrupt or forge the installed
-  files: it detects unavailable or invalid files the existing bounded
-  checks and Git actually read, not every possible external disk
-  corruption, silent bit rot, tampering with media that still reads
-  successfully, or corruption introduced after recording. Restoring
-  matching Postgres and Git backups from the same point remains required.
-  Local runs make local Versions, not installation Version submissions,
-  and need no hosted source.
+  read and pack the selected commit is refused as `503` `unavailable` at
+  that point. The effects depend on the checkpoint:
+  - **Before loading the bundle:** no bundle load, migration, Version,
+    own-database or serving effect.
+  - **After loading and before migrations:** the load check may already
+    have run (including starting an engine process), but no migration,
+    Version, own-database or serving change is made.
+  - **Under the recording lock after migrations have committed:** no
+    Version is recorded and serving and its generation do not change;
+    own-database migrations already committed by this submission stay
+    committed, as the committed-migration rule of "Contributor changes
+    during an Application write" says. The refusal leaves no retry state
+    of its own: once the source is restored, retrying the same Version
+    body is safe, applies no already-committed migration again, and
+    records one Version with those migrations. Operator guidance tells
+    the operator to check `vibe versions <name>`, `vibe applications` and
+    the own database's migrations, restore the matching Git store and
+    Postgres from the same backup point, and retry; a `503` found at
+    recording does not mean the own database was unchanged.
+  A receipt mismatch stays `404 no-source` and is decided before reading
+  the repository. Existing source-publication retry semantics stay exact:
+  a request whose `request_id` already has a committed receipt still
+  returns that receipt without reading or changing the repository. Older
+  clients must upgrade before deploying; there is no legacy omission and
+  the Version form no longer offers one. Verification establishes
+  availability of the commit and source in built-in Git at these checks,
+  not how the bundle was built, and does not promise continuous
+  monitoring. It assumes the host filesystem and disks do not silently
+  corrupt or forge the installed files: it detects unavailable or invalid
+  files the existing bounded checks and Git actually read, not every
+  possible external disk corruption, silent bit rot, tampering with media
+  that still reads successfully, or corruption introduced after
+  recording. Restoring matching Postgres and Git backups from the same
+  point remains required. The checks use only the existing bounded Git
+  worker pool and temporary-work cleanup; no new unbounded queue or
+  cleanup path is added. Local runs make local Versions, not installation
+  Version submissions, and need no hosted source.
 - Existing Versions recorded before this requirement remain available with
   their original `source.status`: those without a verified receipt stay
   `unverified`, and verified ones stay `hosted`. No new Version may be

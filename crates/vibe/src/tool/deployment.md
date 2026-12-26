@@ -66,7 +66,12 @@ their own timeout behavior.
 A lost reply, timeout or interruption may leave the push recorded.
 Check `vibe pushes <name>` and `vibe versions <name>` before retrying. Each
 invocation uses a new request id and can add another push record or Version.
-A later deployment failure cannot undo a push.
+A later deployment failure cannot undo a push. If the installation answers
+`503 unavailable` because the hosted Git source cannot be read, check
+`vibe versions <name>` and `vibe applications`; if migrations had already
+committed under the recording lock, they stay applied while the previous
+Version keeps serving. Retry once the installation's Git store is
+restored: already applied migrations are not applied again.
 
 `vibe deploy` sends the project as it is in its last commit, so a deploy needs everything committed: it refuses uncommitted changes and names the files; commit them (or add what is not part of the Application to `.gitignore`) and deploy again. It pulls every declared Resource again: when a shared structure changed, it updates `resources/<name>/` and builds against it (commit those files after), and it fails only if the code no longer type-checks against it. It then makes the checks of `vibe check`, and stops on any problem as the check does.
 
