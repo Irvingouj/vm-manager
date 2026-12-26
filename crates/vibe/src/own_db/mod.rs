@@ -895,9 +895,10 @@ impl OwnDatabases {
                 },
             };
             if in_form {
-                // Read keys, prune safely and write any unrecorded rotation
-                // audit before serving; an unreachable own database is read
-                // again at its next use.
+                // Read keys, prune safely and drain one bounded turn of
+                // unrecorded rotation audit before serving; any remaining
+                // rows stay for later uses or starts, and an unreachable
+                // own database is read again at its next use.
                 let _synced = self.ensure_identity_keys(&name, &known).await;
             }
         }
@@ -1211,8 +1212,9 @@ impl OwnDatabases {
     }
 
     /// Reads the own database's current keys and generation, pruning safely
-    /// and draining pending rotation audit, if this program has not yet or
-    /// its state is stale after a failed rotation.
+    /// and draining one bounded turn of pending rotation audit, if this
+    /// program has not yet or its state is stale or audit remains; later
+    /// uses or starts continue any remaining audit turns.
     async fn ensure_identity_keys(
         &self,
         application: &ApplicationName,
@@ -1307,10 +1309,11 @@ impl OwnDatabases {
     /// Reconciles the held keys and pending audit with `vm.keys` and
     /// `vm.key_rotations`: takes the exclusive admission, checks freshness
     /// again, marks stale before any database work, prunes safely, reads the
-    /// current pair and generation, drains pending audit and only then
-    /// publishes the pair and marks the state fresh. Leaves stale state
-    /// untouched when another rotation still holds `vm.keys` or the own
-    /// database cannot be reached (ADR 0051).
+    /// current pair and generation, drains one bounded turn of pending audit
+    /// and then publishes the pair and marks the state fresh while recording
+    /// whether later audit turns remain. Leaves stale state untouched when
+    /// another rotation still holds `vm.keys` or the own database cannot be
+    /// reached (ADR 0051).
     async fn reconcile_keys(
         &self,
         application: &ApplicationName,
