@@ -644,7 +644,6 @@ pub fn revert_hosted_git_step(sql: &Sql) {
     sql.batch(
         "BEGIN;
          ALTER TABLE versions DROP COLUMN hosted_receipt;
-         DROP TABLE external_git_bindings;
          DROP TABLE hosted_git_pushes;
          DROP TABLE hosted_git_store;
          DELETE FROM structure_steps WHERE number=30;

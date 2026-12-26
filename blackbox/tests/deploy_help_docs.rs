@@ -119,3 +119,31 @@ fn deployment_docs_explain_the_limits_static_checks_and_mapping_fallback() {
         "deployment docs must say the initial hash accepts only the exact recorded length"
     );
 }
+
+#[test]
+fn deployment_docs_do_not_describe_a_platform_external_git_destination() {
+    let output = Machine::new()
+        .run_with_env(
+            &["docs", "deployment", "--json"],
+            &[("PATH", "/no-such-bin")],
+        )
+        .ok_json();
+    let body = output["topics"][0]["body"]
+        .as_str()
+        .filter(|body| !body.trim().is_empty())
+        .expect("the deployment topic must have a body");
+    let text = squashed(body).to_lowercase();
+    for stale in [
+        "external_push_may_remain",
+        "vibe-external-ref-update",
+        "vibe_git_bindings",
+        "external-git-publication",
+        "external git host controls",
+        "external host controls access",
+    ] {
+        assert!(
+            !text.contains(stale),
+            "deployment docs still describe a platform external Git destination ({stale:?})"
+        );
+    }
+}

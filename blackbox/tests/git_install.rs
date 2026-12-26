@@ -287,7 +287,7 @@ fn overlays_keep_git_data_and_the_base_hardening() {
 }
 
 #[test]
-fn backup_instructions_cover_a_consistent_restore_and_external_ownership() {
+fn backup_instructions_cover_a_consistent_restore_without_platform_external_ownership() {
     let readme = read_repository_file("deploy/README.md").to_lowercase();
     let section = readme
         .split("\n## ")
@@ -304,7 +304,6 @@ fn backup_instructions_cover_a_consistent_restore_and_external_ownership() {
         "stop",
         "writer|writes|writing",
         "whole|entire|all of",
-        "external repositor|external git|externally hosted",
         "postgres",
         "same point|same time|together|same snapshot",
         "hidden|dotfile",
@@ -318,12 +317,55 @@ fn backup_instructions_cover_a_consistent_restore_and_external_ownership() {
         "hard link|hardlink|hard-link",
         "restore",
         "before start|before restart|before running|before bringing",
-        "external",
-        "administrator|admin's",
     ] {
         assert!(
             alternatives.split('|').any(|word| section.contains(word)),
             "Git backup instructions missing {alternatives}"
         );
+    }
+    for stale in [
+        "external git administrator",
+        "external repositories remain under",
+        "external git host controls",
+        "external git publication",
+    ] {
+        assert!(
+            !section.contains(stale),
+            "Git backup instructions still describe a platform external Git destination ({stale:?}); employees' own remotes are outside the platform"
+        );
+    }
+}
+
+#[test]
+fn docs_describe_built_in_git_without_a_platform_external_destination() {
+    for path in [
+        "deploy/README.md",
+        "docs/getting-started.md",
+        "crates/vibe/template/AGENTS.md",
+        "site/content/commands.md",
+        "site/scripts/capture-commands.sh",
+    ] {
+        let text = blackbox::project::squashed(&read_repository_file(path)).to_lowercase();
+        for stale in [
+            "vibe_git_bindings",
+            "git-bindings",
+            "external_revision",
+            "vibe-external-ref-update",
+            "external_push_may_remain",
+            "optional external git",
+            "external git host controls",
+            "external host controls access",
+            "external git administrator",
+            "external-git-publication",
+            "records of external git pushes",
+            "external repositories remain under",
+            "external git repositories are unchanged",
+            "external git repositories themselves",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "{path}: still documents a platform external Git destination ({stale:?}); built-in Git is the only destination and employees' own remotes are outside the platform"
+            );
+        }
     }
 }

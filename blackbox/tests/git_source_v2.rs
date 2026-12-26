@@ -1,221 +1,39 @@
-//! Installation-wide External Git revisions. The Smart HTTPS server, the
-//! tool's HTTP relay and both Git object databases are private to each test.
+//! Hosted source v2: static identity, publication retry and recovery, and
+//! static file checks. The Smart HTTPS server, the tool's HTTP relay and the
+//! Git object databases are private to each test.
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use blackbox::admin::{self, platform_sql};
 use blackbox::deploy::{
-    BUILDERS, DEPLOY_TIMEOUT, commit_all, deploy, deploy_project, git_binary, git_ok, head,
-    signed_in, tool_path,
+    BUILDERS, DEPLOY_TIMEOUT, commit_all, deploy, deploy_project, git_ok, head, signed_in,
+    tool_path,
 };
 use blackbox::groups::{add_users, create_ok, members_path};
 use blackbox::http::{Acceptor, Request, Response, read_head_lossy};
-use blackbox::outbound::{Origin, Reply, Seen, Wire};
-use blackbox::own_database::{Migration, OwnDatabase};
 use blackbox::people::{administrator, alice, dana};
-use blackbox::program::run_with_input;
 use blackbox::sharing::{add, contributors_ok, platform_group, remove, user};
 use blackbox::static_files::{self, File, STATIC_PUBLIC, static_project};
-use blackbox::tls::{Authority, Files, Front, requests};
-use blackbox::tool::{Machine, Run, refs, set_mode, sign_in_args, signed_in_as};
-use blackbox::{Api, Vm, VmOptions};
+use blackbox::tls::requests;
+use blackbox::tool::{Machine, Run, refs, sign_in_args};
+use blackbox::{Api, Vm};
 use serde_json::{Value, json};
 
 const APP: &str = "board";
-const FIRST: &str = "synthetic-first-73baM2d6kbQ9";
-const SECOND: &str = "synthetic-next-4cN3d82oPK95";
 const WAIT: Duration = Duration::from_secs(20);
-const CONFIG: &str = "VIBE_GIT_BINDINGS";
 const UPLOAD: &str = "--allow-source-upload";
-
-// Use Git's stateless RPC plumbing directly. Only fixed repository and service
-// names enter argv. The input is serialized by the Origin script's mutex.
-fn rpc(root: &Path, request: &Seen, receives: &AtomicUsize) -> Reply {
-    let (repository, route) = match request.target.split_once(".git/") {
-        Some(("/board", route)) => ("board.git", route),
-        Some(("/moved", route)) => ("moved.git", route),
-        _ => return Reply::new(404),
-    };
-    let (service, advertise) = match (request.method.as_str(), route) {
-        ("GET", "info/refs?service=git-receive-pack") => ("receive-pack", true),
-        ("GET", "info/refs?service=git-upload-pack") => ("upload-pack", true),
-        ("POST", "git-receive-pack") => ("receive-pack", false),
-        _ => return Reply::new(404),
-    };
-    if !request.body_complete || request.body_len != u64::try_from(request.body_head.len()).unwrap()
-    {
-        return Reply::new(413);
-    }
-    let input = root.join("rpc.in");
-    fs::write(&input, &request.body_head).unwrap();
-    let mut git = Command::new(git_binary());
-    git.current_dir(root)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["-c", "core.hooksPath=/dev/null", service, "--stateless-rpc"]);
-    if advertise {
-        git.arg("--advertise-refs");
-    } else {
-        receives.fetch_add(1, Ordering::SeqCst);
-    }
-    git.arg(repository);
-    // Only ASCII advertisements and receive status go through the rig's
-    // bounded text reader. The submitted pack is binary, at most 1 MiB.
-    let result = run_with_input(git, fs::File::open(input).unwrap().into(), WAIT).unwrap();
-    assert!(
-        result.status.is_some_and(|s| s.success()),
-        "{}",
-        result.stderr
-    );
-    if advertise {
-        let line = format!("# service=git-{service}\n");
-        let body = format!("{:04x}{line}0000{}", line.len() + 4, result.stdout);
-        Reply::ok(body.as_bytes()).header(
-            "Content-Type",
-            &format!("application/x-git-{service}-advertisement"),
-        )
-    } else {
-        Reply::ok(result.stdout.as_bytes())
-            .header("Content-Type", "application/x-git-receive-pack-result")
-    }
-}
-
-struct Installation {
-    front: Front,
-    origin: Origin,
-    files: Files,
-    base: VmOptions,
-    binding: Value,
-    receives: Arc<AtomicUsize>,
-}
-
-impl Installation {
-    fn new() -> Self {
-        let files = Files::new();
-        set_mode(files.dir(), 0o700);
-        git_ok(
-            files.dir(),
-            &["init", "--bare", "--template=", "-b", "main", "board.git"],
-        );
-        let ca = Authority::new("Revision fixture");
-        let trust = files.authorities("ca.pem", &[&ca]);
-        let origin = Origin::start_at([127, 0, 0, 1].into(), Wire::BehindFront);
-        let front = Front::tls(
-            &ca.issue(&["localhost"]),
-            ([127, 0, 0, 1], origin.port()).into(),
-        );
-        let base = admin::options()
-            .clear_environment()
-            .memory_cap_mib(768)
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", files.dir().to_str().unwrap())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("VIBE_CA_FILE", trust.to_str().unwrap());
-        let vm = Vm::start(&base);
-        vm.api_as(&dana().in_groups(&[BUILDERS]))
-            .create_application(APP)
-            .expect_status(201);
-        let id: i64 = platform_sql(&vm)
-            .value("SELECT id FROM applications WHERE name='board'")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let binding = json!({
-            "application":APP, "application_id":id,
-            "repository":format!("https://localhost:{}/board.git", front.port()),
-            "credential_file":files.dir().join("bearer")
-        });
-        let installation = Self {
-            front,
-            origin,
-            files,
-            base: base.platform(vm.platform()),
-            binding,
-            receives: Arc::new(AtomicUsize::new(0)),
-        };
-        installation.rotate(FIRST);
-        installation
-    }
-
-    fn rotate(&self, token: &str) {
-        set_mode(&self.files.write("bearer", token.as_bytes()), 0o600);
-        self.require_bearer(token);
-    }
-
-    fn require_bearer(&self, token: &str) {
-        let expected = format!("Bearer {}", token.trim_end_matches('\n'));
-        let root = Mutex::new(self.files.dir().to_owned());
-        let receives = Arc::clone(&self.receives);
-        self.origin.script(move |request| {
-            if request.header_all("authorization") != [expected.as_str()] {
-                return Reply::new(401);
-            }
-            rpc(&root.lock().unwrap(), request, &receives)
-        });
-    }
-
-    fn options(&self, snapshot: &Value) -> VmOptions {
-        self.snapshot("snapshot.json", snapshot)
-    }
-
-    fn snapshot(&self, name: &str, snapshot: &Value) -> VmOptions {
-        let path = self
-            .files
-            .write(name, &serde_json::to_vec(snapshot).unwrap());
-        set_mode(&path, 0o600);
-        self.base.clone().env(CONFIG, path.to_str().unwrap())
-    }
-
-    fn bound(&self, revision: i64) -> Vm {
-        Vm::start(&self.options(&json!({"revision":revision,"bindings":[self.binding]})))
-    }
-
-    fn reject(&self, options: &VmOptions) {
-        let diagnostic = Vm::try_start(options, WAIT)
-            .err()
-            .expect("startup should fail");
-        startup_refused(&diagnostic);
-    }
-
-    fn contacts(&self) -> (usize, usize) {
-        (self.front.accepted(), self.origin.requests().len())
-    }
-
-    fn updates(&self) -> usize {
-        self.receives.load(Ordering::SeqCst)
-    }
-}
-
-fn startup_refused(diagnostic: &str) {
-    private(diagnostic);
-    assert!(
-        diagnostic.contains("exited (exit status:") && !diagnostic.contains("exit status: 0)"),
-        "{diagnostic}"
-    );
-}
-
-fn private(text: &str) {
-    assert!(
-        !text.contains(FIRST) && !text.contains(SECOND),
-        "external credential disclosed"
-    );
-}
 
 fn push(machine: &Machine, dir: &Path, extra: &[&str]) -> Run {
     let mut args = vec!["push", APP, "--project", dir.to_str().unwrap(), "--json"];
     args.extend_from_slice(extra);
-    let run = machine.run_into_files(
+    machine.run_into_files(
         &args,
         &[
             ("PATH", &tool_path(machine)),
@@ -223,19 +41,18 @@ fn push(machine: &Machine, dir: &Path, extra: &[&str]) -> Run {
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ],
         DEPLOY_TIMEOUT,
-    );
-    private(&run.stdout);
-    private(&run.stderr);
-    run
+    )
 }
 
 fn approval(run: &Run) -> String {
     run.json_error(3, "source-upload-confirmation-required");
     let value = run.json();
-    assert_ne!(value["error"]["external_push_may_remain"], true);
+    assert!(
+        value["error"].get("external_push_may_remain").is_none(),
+        "{value}"
+    );
     let confirmation = value["error"]["confirmation"].as_str().unwrap();
     assert!(!confirmation.is_empty());
-    private(confirmation);
     confirmation.to_owned()
 }
 
@@ -252,17 +69,9 @@ fn denied(run: &Run) -> Value {
 
 const CREATE: &str = "/v1/applications";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SyntheticWhen {
-    Before,
-    AfterForward,
-}
-
 #[derive(Clone, Copy)]
 struct Synthetic {
     route: &'static str,
-    when: SyntheticWhen,
-    external_ref_update: Option<&'static str>,
 }
 
 struct Recovery {
@@ -275,7 +84,6 @@ struct Recovery {
 
 enum Relay {
     Static(StaticRelay),
-    CaptureVersion,
     Hosted,
     ChangeId(&'static str, Arc<std::sync::atomic::AtomicBool>),
     LoseFirstReply(&'static str),
@@ -283,16 +91,13 @@ enum Relay {
     Recovery(Recovery),
 }
 
-fn write_synthetic(client: &mut impl Write, external_ref_update: Option<&str>) {
+fn write_synthetic(client: &mut impl Write) {
     const BODY: &str = r#"{"error":{"reason":"unavailable","message":"The platform could not complete the request; try again shortly."}}"#;
     write!(
         client,
         "HTTP/1.1 503 Unavailable\r\nContent-Type: application/json\r\n"
     )
     .unwrap();
-    if let Some(value) = external_ref_update {
-        write!(client, "vibe-external-ref-update: {value}\r\n").unwrap();
-    }
     write!(
         client,
         "Connection: close\r\nContent-Length: {}\r\n\r\n",
@@ -370,15 +175,6 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
                 }
             }
         }
-        if let Relay::Recovery(recovery) = &mode
-            && let Some(synthetic) = recovery.synthetic
-            && synthetic.when == SyntheticWhen::Before
-            && method == "POST"
-            && path == synthetic.route
-        {
-            write_synthetic(&mut client, synthetic.external_ref_update);
-            return;
-        }
         let source = method == "POST" && path == SOURCE;
         if source
             && let Relay::ObserveSource {
@@ -388,6 +184,14 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
             change.send().expect_status(200);
         }
         let answer = upstream.body(&body).send();
+        assert!(
+            answer
+                .headers()
+                .iter()
+                .all(|(name, _)| { !name.eq_ignore_ascii_case("vibe-external-ref-update") }),
+            "{method} {path}: response carries an external ref header\n{}",
+            answer.describe()
+        );
         if let Relay::Static(trace) = &mode
             && trace.authorization.get().is_some()
             && (method != "GET" || path.contains("/static/"))
@@ -443,7 +247,6 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
         }
         if let Relay::Recovery(recovery) = &mode
             && let Some(synthetic) = recovery.synthetic
-            && synthetic.when == SyntheticWhen::AfterForward
             && method == "POST"
             && path == synthetic.route
         {
@@ -455,7 +258,7 @@ fn relay(vm: &Vm, mode: Relay) -> (Acceptor, Machine, Receiver<Value>) {
                 answer.status,
                 synthetic.route
             );
-            write_synthetic(&mut client, synthetic.external_ref_update);
+            write_synthetic(&mut client);
             return;
         }
         if let Relay::Recovery(recovery) = &mode
@@ -1346,444 +1149,16 @@ fn only_omitting_both_version_fields_means_legacy_unverified_source() {
     assert_eq!(owner.versions(APP)[1]["source"], legacy["source"]);
 }
 
-struct Published {
-    submission: Value,
-    source: Value,
-}
-
-impl Published {
-    fn deploy_first(site: &Installation, vm: &Vm, dir: &Path) -> Self {
-        let (_proxy, machine, captured) = relay(vm, Relay::CaptureVersion);
-        let consent = approval(&deploy(&machine, dir, &[]));
-        deploy(&machine, dir, &approved(&consent)).ok_json();
-        let submission = captured.recv_timeout(WAIT).unwrap();
-        let source = vm.api_as(&dana().in_groups(&[BUILDERS])).versions(APP)[0]["source"].clone();
-        private(&source.to_string());
-        assert_eq!(source["status"], "external");
-        assert_eq!(source["application_id"], site.binding["application_id"]);
-        assert_eq!(submission["application_id"], source["application_id"]);
-        assert_eq!(source["repository"], site.binding["repository"]);
-        assert_eq!(source["ref"], format!("refs/heads/vibe/{}", head(dir)));
-        let receipt = source["receipt"].as_str().unwrap();
-        assert!(!receipt.is_empty() && submission.to_string().contains(receipt));
-        Self { submission, source }
-    }
-
-    fn history(&self, vm: &Vm, count: usize) {
-        let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
-        let versions = api.versions(APP);
-        assert_eq!(versions.len(), count);
-        assert_eq!(versions[0]["source"], self.source);
-        assert_eq!(
-            api.get_version(APP, 1).expect_status(200).json()["source"],
-            self.source
-        );
-        private(&format!("{:?}", vm.lines()));
-    }
-
-    fn reject_write(&self, vm: &Vm) {
-        let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
-        let mut change = self.submission.clone();
-        change["migrations"] = json!([Migration::new(
-            "0000_revision",
-            &["CREATE TABLE revision_probe (id integer PRIMARY KEY);"]
-        )
-        .to_json()]);
-        for body in [&self.submission, &change] {
-            let answer = api.send_version(APP, body);
-            assert!(
-                matches!(answer.status, 400..=499 | 503),
-                "{}",
-                answer.describe()
-            );
-        }
-        assert!(
-            OwnDatabase::find(vm.platform(), APP).is_none_or(|db| !db.has_table("revision_probe"))
-        );
-        self.history(vm, 1);
-    }
-}
-
-#[test]
-fn changing_only_the_repository_invalidates_the_receipt_but_preserves_version_history() {
-    let site = Installation::new();
-    let old = site.bound(1);
-    let project = deploy_project("moved-repository", APP);
-    let dir = &project.dir;
-    let published = Published::deploy_first(&site, &old, dir);
-    let before = site.contacts();
-    drop(old);
-
-    git_ok(
-        site.files.dir(),
-        &["init", "--bare", "--template=", "-b", "main", "moved.git"],
-    );
-    let mut moved = site.binding.clone();
-    moved["repository"] = json!(format!("https://localhost:{}/moved.git", site.front.port()));
-    let current = Vm::start(&site.options(&json!({"revision":2,"bindings":[moved]})));
-    published.reject_write(&current);
-    assert_eq!(site.contacts(), before);
-
-    let machine = signed_in(&current);
-    let consent = approval(&deploy(&machine, dir, &[]));
-    deploy(&machine, dir, &approved(&consent)).ok_json();
-    published.history(&current, 2);
-    let api = current.api_as(&dana().in_groups(&[BUILDERS]));
-    let version = api.get_version(APP, 2).expect_status(200).json();
-    assert_eq!(version["source"]["repository"], moved["repository"]);
-    assert_eq!(version["source"]["ref"], published.source["ref"]);
-    assert_ne!(version["source"]["receipt"], published.source["receipt"]);
-    assert_eq!(site.updates(), 2);
-}
-
-#[test]
-fn token_rotation_invalidates_existing_receipts_before_migrations() {
-    let site = Installation::new();
-    let old = site.bound(1);
-    let project = deploy_project("rotate-receipt", APP);
-    let published = Published::deploy_first(&site, &old, &project.dir);
-    let before = site.contacts();
-    site.rotate(SECOND);
-    let current = site.bound(2);
-    published.reject_write(&current);
-    published.reject_write(&old);
-    assert_eq!(site.contacts(), before);
-}
-
-#[test]
-fn token_rotation_fences_the_live_process_and_old_approval() {
-    let site = Installation::new();
-    let old = site.bound(1);
-    let project = deploy_project("rotate-in-place", APP);
-    let dir = &project.dir;
-    let published = Published::deploy_first(&site, &old, dir);
-    let machine = signed_in(&old);
-    let sha = commit_all(dir, "not on the remote yet");
-    let stale = approval(&push(&machine, dir, &[]));
-    let before = site.contacts();
-    site.rotate(SECOND);
-    let current = site.bound(2);
-    let fresh = signed_in(&current);
-    denied(&push(&machine, dir, &approved(&stale)));
-    assert_eq!(site.contacts(), before, "stale instance contacted Git");
-    let renewed = approval(&push(&fresh, dir, &approved(&stale)));
-    assert_ne!(renewed, stale);
-    let consent = approval(&push(&fresh, dir, &[]));
-    assert_eq!(renewed, consent);
-    assert_eq!(
-        blackbox::deploy::source_target(&fresh, dir, Some(APP), &[]),
-        consent
-    );
-    denied(&push(&machine, dir, &approved(&consent)));
-    assert_eq!(site.contacts(), before);
-    // A late starter presents the entire previously valid snapshot while
-    // both instances are still serving. It must not revive the old binding.
-    site.rotate(FIRST);
-    site.reject(&site.options(&json!({"revision":1,"bindings":[site.binding]})));
-    site.rotate(SECOND);
-    assert_eq!(site.contacts(), before);
-    assert_eq!(
-        push(&fresh, dir, &approved(&consent)).ok_json()["git_commit"],
-        sha
-    );
-    assert_eq!(site.updates(), 2);
-    published.history(&old, 1);
-}
-
-#[test]
-fn simultaneous_starts_leave_only_the_highest_revision_writable() {
-    let site = Installation::new();
-    let old = site.bound(1);
-    let project = deploy_project("competing-revisions", APP);
-    let dir = &project.dir;
-    let earlier = signed_in(&old);
-    let stale = approval(&push(&earlier, dir, &[]));
-
-    // Revision 2 preserves the original binding. Its instance, if it starts,
-    // would be able to use the original approval until revision 3 commits.
-    // Neither file nor either credential changes during the race.
-    let low = site.snapshot("low.json", &json!({"revision":2,"bindings":[site.binding]}));
-    let next = site.files.write("next-bearer", SECOND.as_bytes());
-    set_mode(&next, 0o600);
-    let mut replacement = site.binding.clone();
-    replacement["credential_file"] = json!(next);
-    let high = site.snapshot("high.json", &json!({"revision":3,"bindings":[replacement]}));
-    site.require_bearer(SECOND);
-
-    // Both participants reach the gate before either starts. Every receive
-    // and both launches have deadlines; neither commit order is prescribed.
-    let (lower, higher) = std::thread::scope(|scope| {
-        let (ready, waiting) = sync_channel(1);
-        let (release, gate) = sync_channel(1);
-        let (finished, result) = sync_channel(1);
-        let options = low.clone();
-        let _starter = scope.spawn(move || {
-            ready.try_send(()).unwrap();
-            gate.recv_timeout(WAIT).unwrap();
-            assert!(finished.try_send(Vm::try_start(&options, WAIT)).is_ok());
-        });
-        waiting.recv_timeout(WAIT).unwrap();
-        release.try_send(()).unwrap();
-        let higher = Vm::try_start(&high, WAIT).unwrap();
-        (result.recv_timeout(WAIT).unwrap(), higher)
-    });
-    let winner = signed_in(&higher);
-    let fresh = approval(&push(&winner, dir, &[]));
-    denied(&push(&earlier, dir, &approved(&stale)));
-    assert_eq!(approval(&push(&winner, dir, &approved(&stale))), fresh);
-    match lower {
-        Ok(vm) => {
-            let losing = signed_in(&vm);
-            denied(&push(&losing, dir, &approved(&stale)));
-            denied(&push(&losing, dir, &approved(&fresh)));
-        }
-        Err(diagnostic) => startup_refused(&diagnostic),
-    }
-    assert_eq!(site.contacts(), (0, 0));
-    assert_eq!(
-        push(&winner, dir, &approved(&fresh)).ok_json()["git_commit"],
-        head(dir)
-    );
-    assert_eq!(site.updates(), 1);
-    drop(old);
-    drop(higher);
-    // Check the durable winner before a successful restart could repair it.
-    site.reject(&low);
-    let restarted = Vm::start(&high);
-    push(&signed_in(&restarted), dir, &approved(&fresh)).ok_json();
-    assert_eq!(site.updates(), 1);
-}
-
-#[test]
-fn missing_or_different_vault_key_cannot_replace_or_reset_an_accepted_binding() {
-    let site = Installation::new();
-    let original = site.snapshot(
-        "original.json",
-        &json!({"revision":5,"bindings":[site.binding]}),
-    );
-    let vm = Vm::start(&original);
-    let project = deploy_project("vault-recovery", APP);
-    let dir = &project.dir;
-    let consent = approval(&push(&signed_in(&vm), dir, &[]));
-    drop(vm);
-
-    let wrong = blackbox::sealed::another_key();
-    let older = site.snapshot(
-        "older.json",
-        &json!({"revision":4,"bindings":[site.binding]}),
-    );
-    let proposed = site.snapshot(
-        "proposed.json",
-        &json!({"revision":6,"bindings":[site.binding]}),
-    );
-    for (options, token) in [
-        (original.clone().without_secret_key(), FIRST),
-        (
-            original.clone().env("VIBE_SECRET_KEY", wrong.expose()),
-            FIRST,
-        ),
-        (proposed.clone().without_secret_key(), SECOND),
-        (proposed.env("VIBE_SECRET_KEY", wrong.expose()), SECOND),
-    ] {
-        // Even a higher revision cannot replace material the Vault cannot
-        // open. Reusing the same URL and path forces a credential comparison.
-        site.rotate(token);
-        let before = site.contacts();
-        match Vm::try_start(&options, WAIT) {
-            Err(diagnostic) => startup_refused(&diagnostic),
-            Ok(peer) => {
-                // A serving instance must fail closed for this Application.
-                let machine = signed_in(&peer);
-                denied(&push(&machine, dir, &approved(&consent)));
-                let error = denied(&push(&machine, dir, &[UPLOAD]));
-                if let Some(offered) = error["confirmation"].as_str() {
-                    denied(&push(&machine, dir, &approved(offered)));
-                }
-                private(&format!("{:?}", peer.lines()));
-            }
-        }
-        assert_eq!(site.contacts(), before);
-        site.rotate(FIRST);
-        site.reject(&older);
-        let restored = Vm::start(&original);
-        assert_eq!(
-            push(&signed_in(&restored), dir, &approved(&consent)).ok_json()["git_commit"],
-            head(dir)
-        );
-        assert_eq!(site.updates(), 1);
-    }
-}
-
-#[test]
-fn failed_starts_leave_the_snapshot_intact_and_unchanged_revisions_preserve_authority() {
-    let site = Installation::new();
-    let vm = site.bound(7);
-    let project = deploy_project("stable-revision", APP);
-    let dir = &project.dir;
-    let published = Published::deploy_first(&site, &vm, dir);
-    let consent = approval(&push(&signed_in(&vm), dir, &[]));
-    drop(vm);
-    let before = site.contacts();
-    site.rotate(SECOND);
-    site.reject(&site.options(&json!({"revision":7,"bindings":[site.binding]})));
-    site.rotate(FIRST);
-    let mut moved = site.binding.clone();
-    moved["repository"] = json!(format!("https://localhost:{}/other.git", site.front.port()));
-    site.reject(&site.options(&json!({"revision":7,"bindings":[moved]})));
-    let alternate = site.files.write("alternate", FIRST.as_bytes());
-    set_mode(&alternate, 0o600);
-    let mut changed_path = site.binding.clone();
-    changed_path["credential_file"] = json!(alternate);
-    site.reject(&site.options(&json!({"revision":7,"bindings":[changed_path]})));
-    site.reject(&site.options(&json!({"revision":6,"bindings":[site.binding]})));
-    site.reject(&site.options(&json!({"revision":7,"bindings":[]})));
-    site.reject(&site.options(&json!({"bindings":[site.binding]})));
-    for invalid in [
-        json!(0),
-        json!(-1),
-        json!("8"),
-        json!(1.5),
-        json!(9223372036854775808_u64),
-    ] {
-        site.reject(&site.options(&json!({"revision":invalid,"bindings":[site.binding]})));
-    }
-    let absent = site.files.dir().join("absent");
-    site.reject(&site.base.clone().env(CONFIG, absent.to_str().unwrap()));
-    assert_eq!(site.contacts(), before);
-    site.rotate(&format!("{FIRST}\n"));
-    for (revision, count) in [(7, 2), (8, 3)] {
-        let snapshot = json!({"revision":revision,"bindings":[site.binding]});
-        let options = site.options(&snapshot);
-        site.files.write(
-            "snapshot.json",
-            &serde_json::to_vec_pretty(&snapshot).unwrap(),
-        );
-        let vm = Vm::start(&options);
-        vm.api_as(&dana().in_groups(&[BUILDERS]))
-            .send_version(APP, &published.submission)
-            .expect_status(201);
-        published.history(&vm, count);
-        push(&signed_in(&vm), dir, &approved(&consent)).ok_json();
-        assert_eq!(site.updates(), 1);
-    }
-    site.reject(&site.options(&json!({"revision":7,"bindings":[site.binding]})));
-}
-
-#[test]
-fn removing_the_last_binding_keeps_the_revision_and_reenablement_needs_fresh_authority() {
-    let site = Installation::new();
-    let vm = site.bound(1);
-    let project = deploy_project("removed-revision", APP);
-    let dir = &project.dir;
-    let published = Published::deploy_first(&site, &vm, dir);
-    let old = approval(&push(&signed_in(&vm), dir, &[]));
-    drop(vm);
-    let before = site.contacts();
-    let empty = site.options(&json!({"revision":2,"bindings":[]}));
-    let removed = Vm::start(&empty).restart();
-    let machine = signed_in(&removed);
-    let refusal = denied(&push(&machine, dir, &[UPLOAD]));
-    if let Some(offered) = refusal["confirmation"].as_str() {
-        denied(&push(&machine, dir, &approved(offered)));
-    }
-    denied(&push(&machine, dir, &approved(&old)));
-    published.reject_write(&removed);
-    drop(removed);
-    for revision in [1, 2] {
-        site.reject(&site.options(&json!({"revision":revision,"bindings":[site.binding]})));
-    }
-    let enabled = site.bound(3);
-    published.reject_write(&enabled);
-    let current = signed_in(&enabled);
-    assert_ne!(approval(&push(&current, dir, &approved(&old))), old);
-    assert_eq!(site.contacts(), before);
-    let fresh = approval(&deploy(&current, dir, &[]));
-    deploy(&current, dir, &approved(&fresh)).ok_json();
-    published.history(&enabled, 2);
-    assert_eq!(site.updates(), 1);
-}
-
-#[test]
-fn an_unconfigured_peer_reads_history_without_revoking_the_current_binding() {
-    let site = Installation::new();
-    drop(site.bound(1));
-    site.rotate(SECOND);
-    let active = site.bound(2);
-    let project = deploy_project("missing-snapshot", APP);
-    let dir = &project.dir;
-    let published = Published::deploy_first(&site, &active, dir);
-    let builder = signed_in(&active);
-    commit_all(dir, "approved on the configured instance");
-    let valid = approval(&push(&builder, dir, &[]));
-    let before = site.contacts();
-    let peer = Vm::start(&site.base);
-    published.reject_write(&peer);
-    let unverified = peer
-        .api_as(&dana().in_groups(&[BUILDERS]))
-        .send_bundle(APP, &blackbox::fixture_bundle(blackbox::sharing::TRACED));
-    assert!(
-        matches!(unverified.status, 400..=499 | 503),
-        "{}",
-        unverified.describe()
-    );
-    let other = signed_in(&peer);
-    let refusal = denied(&push(&other, dir, &[UPLOAD]));
-    if let Some(offered) = refusal["confirmation"].as_str() {
-        denied(&push(&other, dir, &approved(offered)));
-    }
-    denied(&push(&other, dir, &approved(&valid)));
-    let refusal = denied(&deploy(&other, dir, &[UPLOAD]));
-    if let Some(offered) = refusal["confirmation"].as_str() {
-        denied(&deploy(&other, dir, &approved(offered)));
-    }
-    assert_eq!(site.contacts(), before);
-    active
-        .api_as(&dana().in_groups(&[BUILDERS]))
-        .send_version(APP, &published.submission)
-        .expect_status(201);
-    push(&builder, dir, &approved(&valid)).ok_json();
-    assert_eq!(site.updates(), 2);
-    published.history(&peer, 2);
-}
-
-#[test]
-fn two_current_contributors_cannot_trade_confirmations() {
-    let site = Installation::new();
-    let vm = site.bound(1);
-    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
-    contributors_ok(&owner, &vm, APP, &add(&[user("alice")]));
-    let first = signed_in(&vm);
-    let second = signed_in_as(&vm, &alice().in_groups(&[BUILDERS]));
-    let project = deploy_project("trade-confirmations", APP);
-    let dir = &project.dir;
-    let a = approval(&push(&first, dir, &[]));
-    let b = approval(&push(&second, dir, &[]));
-    assert_ne!(a, b);
-    assert_eq!(approval(&push(&first, dir, &approved(&b))), a);
-    assert_eq!(approval(&push(&second, dir, &approved(&a))), b);
-    assert_eq!(site.contacts(), (0, 0));
-    push(&first, dir, &approved(&a)).ok_json();
-    push(&second, dir, &approved(&b)).ok_json();
-    assert_eq!(site.updates(), 1);
-}
-
-#[test]
-fn direct_push_loses_the_installations_answer_and_retries_without_another_update() {
-    let site = Installation::new();
-    let vm = site.bound(1);
-    repeat_push_after_loss(&vm, Some(&site));
-}
-
 #[test]
 fn hosted_cli_retry_and_deliberate_same_tip_push_each_record_a_new_publication() {
     let vm = admin::start();
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .create_application(APP)
         .expect_status(201);
-    repeat_push_after_loss(&vm, None);
+    repeat_push_after_loss(&vm);
 }
 
-fn repeat_push_after_loss(vm: &Vm, external: Option<&Installation>) {
+fn repeat_push_after_loss(vm: &Vm) {
     let (_proxy, machine, captured) = relay(vm, Relay::LoseFirstReply(SOURCE));
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let id = owner.application(APP)["application_id"].as_i64().unwrap();
@@ -1791,7 +1166,10 @@ fn repeat_push_after_loss(vm: &Vm, external: Option<&Installation>) {
     let dir = &project.dir;
     let sha = head(dir);
     let preflight = denied(&push(&machine, &dir.join("absent"), &[UPLOAD]));
-    assert_ne!(preflight["external_push_may_remain"], true);
+    assert!(
+        preflight.get("external_push_may_remain").is_none(),
+        "{preflight}"
+    );
     let local = preflight["message"].as_str().unwrap().to_lowercase();
     assert!(!local.contains("may have changed") && !local.contains("might have changed"));
     let mut requests = BTreeSet::new();
@@ -1801,11 +1179,6 @@ fn repeat_push_after_loss(vm: &Vm, external: Option<&Installation>) {
     // Each command gets approval again. No captured body is replayed here.
     for count in 1..=3 {
         let consent = approval(&push(&machine, dir, &[]));
-        if count == 1
-            && let Some(site) = external
-        {
-            assert_eq!(site.contacts(), (0, 0));
-        }
         assert!(captured.try_recv().is_err());
         let run = push(&machine, dir, &approved(&consent));
         let exchange = captured.recv_timeout(WAIT).unwrap();
@@ -1820,7 +1193,6 @@ fn repeat_push_after_loss(vm: &Vm, external: Option<&Installation>) {
         );
         assert!(requests.insert(request.to_owned()));
         let publication = &exchange["publication"];
-        private(&publication.to_string());
         assert_eq!(publication["application"], APP);
         assert_eq!(publication["application_id"], id);
         assert_eq!(publication["git_commit"], sha);
@@ -1838,26 +1210,18 @@ fn repeat_push_after_loss(vm: &Vm, external: Option<&Installation>) {
         assert_eq!(rows.len(), count);
         assert_eq!(rows[0]["git_commit"], sha);
         assert_eq!(rows[1..], previous);
+        assert!(history.get("destination").is_none(), "{history}");
         previous = rows.clone();
         assert!(owner.versions(APP).is_empty());
-        if let Some(site) = external {
-            let bare = site.files.dir().join("board.git");
-            assert_eq!(
-                git_ok(&bare, &["rev-parse", &format!("refs/heads/vibe/{sha}")]).trim(),
-                sha
-            );
-            assert_eq!(site.updates(), 1);
-        } else {
-            let path = format!("/v1/applications/{APP}/git/{id}/info/refs?service=git-upload-pack");
-            let refs = owner.get(&path);
-            assert!(
-                refs.expect_status(200)
-                    .text()
-                    .contains(&format!("{sha} refs/heads/main"))
-            );
-        }
+        let path = format!("/v1/applications/{APP}/git/{id}/info/refs?service=git-upload-pack");
+        let refs = owner.get(&path);
+        assert!(
+            refs.expect_status(200)
+                .text()
+                .contains(&format!("{sha} refs/heads/main"))
+        );
     }
-    recovery_guidance(&lost.unwrap(), external);
+    recovery_guidance(&lost.unwrap());
 }
 
 #[test]
@@ -1875,22 +1239,10 @@ fn hosted_deploy_loss(route: &'static str) {
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .create_application(APP)
         .expect_status(201);
-    deploy_loss(&vm, None, route);
+    deploy_loss(&vm, route);
 }
 
-#[test]
-fn external_deploy_loses_source_reply() {
-    let site = Installation::new();
-    deploy_loss(&site.bound(1), Some(&site), SOURCE);
-}
-
-#[test]
-fn external_deploy_loses_version_reply() {
-    let site = Installation::new();
-    deploy_loss(&site.bound(1), Some(&site), VERSIONS);
-}
-
-fn deploy_loss(vm: &Vm, external: Option<&Installation>, route: &'static str) {
+fn deploy_loss(vm: &Vm, route: &'static str) {
     let (_proxy, machine, captured) = relay(vm, Relay::LoseFirstReply(route));
     let project = deploy_project("lost-deploy-reply", APP);
     let consent = approval(&deploy(&machine, &project.dir, &[]));
@@ -1903,23 +1255,19 @@ fn deploy_loss(vm: &Vm, external: Option<&Installation>, route: &'static str) {
     assert_eq!(history["pushes"].as_array().unwrap().len(), 1);
     assert_eq!(history["pushes"][0]["git_commit"], head(&project.dir));
     assert_eq!(owner.versions(APP).len(), usize::from(route == VERSIONS));
-    if let Some(site) = external {
-        assert_eq!(site.updates(), 1);
-    }
-    recovery_guidance(&failure, external);
+    recovery_guidance(&failure);
 }
 
-fn recovery_guidance(failure: &Value, external: Option<&Installation>) {
+fn recovery_guidance(failure: &Value) {
     let words = failure["message"].as_str().unwrap().to_lowercase();
-    if external.is_some() {
-        external_warning(failure);
-    } else {
-        assert_ne!(failure["external_push_may_remain"], true, "{words}");
-        assert!(
-            !words.contains("external") && !words.contains("remote may"),
-            "{words}"
-        );
-    }
+    assert!(
+        failure.get("external_push_may_remain").is_none(),
+        "{failure}"
+    );
+    assert!(
+        !words.contains("external") && !words.contains("remote may"),
+        "{words}"
+    );
     assert!(
         words.contains("vibe pushes") && words.contains("vibe versions"),
         "{words}"
@@ -1935,57 +1283,6 @@ fn recovery_guidance(failure: &Value, external: Option<&Installation>) {
     );
 }
 
-fn external_warning(failure: &Value) {
-    assert_eq!(failure["external_push_may_remain"], true);
-    let words = failure["message"].as_str().unwrap().to_lowercase();
-    assert!(
-        (words.contains("may") || words.contains("might"))
-            && (words.contains("remote") || words.contains("external")),
-        "{words}"
-    );
-    assert!(
-        words.contains("ref")
-            && (words.contains("check") || words.contains("verify"))
-            && words.contains("retr")
-            && (words.contains("approv") || words.contains("confirm")),
-        "{words}"
-    );
-}
-
-#[derive(Clone, Copy)]
-enum Refusal {
-    LostReplyAndReadback,
-    RemovedAfterUpdate,
-    RemovedBeforeUpload,
-}
-
-#[test]
-fn push_warns_on_platform_4xx_after_lost_git_reply_and_failed_readback() {
-    external_refusal(push, Refusal::LostReplyAndReadback);
-}
-
-#[test]
-fn deploy_warns_on_platform_4xx_after_lost_git_reply_and_failed_readback() {
-    external_refusal(deploy, Refusal::LostReplyAndReadback);
-}
-
-#[test]
-fn push_warns_when_the_final_contributor_check_refuses_after_remote_update() {
-    external_refusal(push, Refusal::RemovedAfterUpdate);
-}
-
-#[test]
-fn deploy_warns_when_the_final_contributor_check_refuses_after_remote_update() {
-    external_refusal(deploy, Refusal::RemovedAfterUpdate);
-}
-
-#[test]
-fn refusal_before_contacting_external_git_has_no_remote_warning() {
-    for command in [push, deploy] {
-        external_refusal(command, Refusal::RemovedBeforeUpload);
-    }
-}
-
 #[test]
 fn hosted_source_refusal_has_no_remote_warning() {
     for command in [push, deploy] {
@@ -1993,43 +1290,59 @@ fn hosted_source_refusal_has_no_remote_warning() {
         vm.api_as(&dana().in_groups(&[BUILDERS]))
             .create_application(APP)
             .expect_status(201);
-        source_refusal(&vm, None, command, Refusal::RemovedBeforeUpload);
+        source_refusal(&vm, command);
     }
+}
+
+#[test]
+fn hosted_pushes_have_no_destination_and_source_rejects_confirmation() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let id = owner.create_application(APP).expect_status(201).json()["application_id"].clone();
+    let project = deploy_project("hosted-no-external-destination", APP);
+    let Hosted { upload, .. } = hosted(&vm, &project.dir);
+    let history = owner.get(PUSHES).expect_status(200).json();
+    assert!(history.get("destination").is_none(), "{history}");
+    assert_eq!(history["pushes"].as_array().unwrap().len(), 1);
+    for row in history["pushes"].as_array().unwrap() {
+        assert!(row.get("destination").is_none(), "{row}");
+    }
+    let machine = signed_in(&vm);
+    let listed = machine.run(&["pushes", APP, "--json"]).ok_json();
+    assert!(listed.get("destination").is_none(), "{listed}");
+    let refs_path = format!(
+        "/v1/applications/{APP}/git/{}/info/refs?service=git-upload-pack",
+        id
+    );
+    let before_refs = owner.get(&refs_path).expect_status(200).body().to_vec();
+    let versions_before = owner.versions(APP);
+    let mut with_confirmation = upload.clone();
+    with_confirmation["confirmation"] = json!("external-git-confirmation");
+    let refused = owner.post(SOURCE, &with_confirmation);
+    blackbox::assert_api_error(&refused, 400, "malformed");
+    assert!(
+        refused.header("vibe-external-ref-update").is_none(),
+        "{}",
+        refused.describe()
+    );
+    assert!(
+        refused.json()["error"]
+            .get("external_push_may_remain")
+            .is_none(),
+        "{}",
+        refused.describe()
+    );
+    assert_eq!(owner.get(PUSHES).expect_status(200).json(), history);
+    assert_eq!(
+        owner.get(&refs_path).expect_status(200).body().to_vec(),
+        before_refs
+    );
+    assert_eq!(owner.versions(APP), versions_before);
 }
 
 type Publish = fn(&Machine, &Path, &[&str]) -> Run;
 
-fn external_refusal(command: Publish, refusal: Refusal) {
-    let site = Installation::new();
-    let vm = site.bound(1);
-    source_refusal(&vm, Some(&site), command, refusal);
-}
-
-// Git commits the ref before either failure. Lose the reply and every
-// subsequent advertisement, or let verification succeed with Dana removed.
-fn interrupt_after_update(site: &Installation, removal: Option<Request>) {
-    let root = Mutex::new(site.files.dir().to_owned());
-    let receives = Arc::clone(&site.receives);
-    site.origin.script(move |request| {
-        if request.header_all("authorization") != [format!("Bearer {FIRST}")] {
-            return Reply::new(401);
-        }
-        let root = root.lock().unwrap();
-        if removal.is_none() && receives.load(Ordering::SeqCst) > 0 {
-            return Reply::new(503);
-        }
-        let reply = rpc(&root, request, &receives);
-        if request.method == "POST" {
-            let Some(change) = &removal else {
-                return Reply::closes();
-            };
-            change.send().expect_status(200);
-        }
-        reply
-    });
-}
-
-fn source_refusal(vm: &Vm, external: Option<&Installation>, command: Publish, refusal: Refusal) {
+fn source_refusal(vm: &Vm, command: Publish) {
     // Editing the Contributor list waits for publication's Application lock.
     // Group membership can change independently while Git is answering.
     const CREW: &str = "publishers";
@@ -2046,27 +1359,13 @@ fn source_refusal(vm: &Vm, external: Option<&Installation>, command: Publish, re
             .method("POST")
             .json(&json!({"remove":[{"user":"dana"}]}))
     };
-    let before = match refusal {
-        Refusal::RemovedBeforeUpload => Some(Box::new(remove_dana())),
-        Refusal::RemovedAfterUpdate => {
-            interrupt_after_update(external.unwrap(), Some(remove_dana()));
-            None
-        }
-        Refusal::LostReplyAndReadback => {
-            interrupt_after_update(external.unwrap(), None);
-            None
-        }
-    };
+    let before = Some(Box::new(remove_dana()));
     let (_proxy, machine, captured) = relay(vm, Relay::ObserveSource { before });
     let project = deploy_project("source-refused", APP);
-    let sha = head(&project.dir);
     let consent = approval(&command(&machine, &project.dir, &[]));
     let run = command(&machine, &project.dir, &approved(&consent));
-    private(&run.stdout);
-    private(&run.stderr);
     let exchange = captured.recv_timeout(WAIT).unwrap();
     assert!(captured.try_recv().is_err());
-    private(&exchange.to_string());
     assert!(
         (400..500).contains(&exchange["status"].as_u64().unwrap()),
         "{exchange}"
@@ -2079,117 +1378,29 @@ fn source_refusal(vm: &Vm, external: Option<&Installation>, command: Publish, re
         message.contains(api["message"].as_str().unwrap()),
         "{message}"
     );
-    if !matches!(refusal, Refusal::LostReplyAndReadback) {
-        assert_eq!(api["reason"], "not-a-contributor");
-        builder.get(PUSHES).expect_status(403);
-    }
+    assert_eq!(api["reason"], "not-a-contributor");
+    builder.get(PUSHES).expect_status(403);
     assert_eq!(
         observer.get(PUSHES).expect_status(200).json()["pushes"],
         json!([])
     );
     assert!(observer.versions(APP).is_empty());
-    private(&format!("{:?}", vm.lines()));
-    if matches!(refusal, Refusal::RemovedBeforeUpload) {
-        if let Some(site) = external {
-            assert_eq!(site.contacts(), (0, 0));
-        }
-        assert_ne!(failure["external_push_may_remain"], true, "{message}");
-        let words = message.to_lowercase();
-        assert!(
-            !words.contains("remote") && !words.contains("external"),
-            "{message}"
-        );
-        return;
-    }
-    let site = external.unwrap();
-    let target = format!("refs/heads/vibe/{sha}");
-    assert_eq!(site.updates(), 1);
-    assert_eq!(
-        git_ok(
-            &site.files.dir().join("board.git"),
-            &["for-each-ref", "--format=%(objectname) %(refname)"]
-        )
-        .trim(),
-        format!("{sha} {target}")
-    );
-    let requests = site.origin.requests();
-    let received = requests.iter().position(|r| r.method == "POST").unwrap();
     assert!(
-        requests[received + 1..]
-            .iter()
-            .any(|r| r.method == "GET" && r.path() == "/board.git/info/refs")
+        failure.get("external_push_may_remain").is_none(),
+        "{message}"
     );
-    assert_eq!(failure["external_push_may_remain"], true, "{message}");
-    for detail in [&target, "vibe pushes board", "vibe versions board"] {
-        assert!(message.contains(detail), "missing {detail}: {message}");
-    }
-    recovery_guidance(&failure, external);
+    let words = message.to_lowercase();
+    assert!(
+        !words.contains("remote") && !words.contains("external"),
+        "{message}"
+    );
 }
 
-#[test]
-fn every_stored_object_and_only_those_reachable_through_both_merge_parents_arrive() {
-    let site = Installation::new();
-    let vm = site.bound(1);
-    let project = deploy_project("merge-closure", APP);
-    let dir = &project.dir;
-    git_ok(dir, &["switch", "-c", "topic"]);
-    project.write("archive/deleted.txt", "only in a merge ancestor");
-    commit_all(dir, "add an archived file");
-    let deleted = git_ok(dir, &["rev-parse", "HEAD:archive/deleted.txt"]);
-    fs::remove_file(project.path("archive/deleted.txt")).unwrap();
-    project.write("topic.txt", "second parent");
-    let topic = commit_all(dir, "remove the archive");
-    git_ok(dir, &["switch", "main"]);
-    project.write("main.txt", "first parent");
-    let main = commit_all(dir, "independent main change");
-    git_ok(dir, &["merge", "--no-ff", "-m", "join histories", "topic"]);
-    let selected = head(dir);
-    git_ok(dir, &["switch", "--orphan", "unrelated"]);
-    project.write("unrelated.txt", "never approved");
-    let other = commit_all(dir, "different project");
-    git_ok(dir, &["switch", "main"]);
-    let expected: BTreeSet<_> = git_ok(
-        dir,
-        &["rev-list", "--objects", "--no-object-names", &selected],
-    )
-    .lines()
-    .map(str::to_owned)
-    .collect();
-    for id in [main.as_str(), topic.as_str(), deleted.trim()] {
-        assert!(expected.contains(id));
-    }
-    assert!(!expected.contains(&other));
-    let bare = site.files.dir().join("board.git");
-    // Enumerate loose and packed objects even if no advertised ref names them.
-    let stored = || {
-        git_ok(
-            &bare,
-            &[
-                "cat-file",
-                "--batch-all-objects",
-                "--batch-check=%(objectname)",
-            ],
-        )
-        .lines()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
-    };
-    assert!(stored().is_empty());
-    let machine = signed_in(&vm);
-    let consent = approval(&push(&machine, dir, &[]));
-    assert_eq!(
-        push(&machine, dir, &approved(&consent)).ok_json()["git_commit"],
-        selected
-    );
-    assert_eq!(stored(), expected);
-    git_ok(&bare, &["fsck", "--strict"]);
-}
-
-#[path = "git_external_revision/recovery.rs"]
+#[path = "git_source_v2/recovery.rs"]
 mod recovery;
 
-#[path = "git_external_revision/static_reads.rs"]
+#[path = "git_source_v2/static_reads.rs"]
 mod static_reads;
 
-#[path = "git_external_revision/mapper.rs"]
+#[path = "git_source_v2/mapper.rs"]
 mod mapper;

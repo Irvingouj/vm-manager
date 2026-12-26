@@ -253,7 +253,6 @@ fn recovery_mcp_create_deploy(
         .expect("create confirmation")
         .to_owned();
     assert!(consent.starts_with("create-"), "{context}: {consent:?}");
-    private(&consent);
     let mcp_run = client.refused(
         "vibe_deploy",
         &[
@@ -265,7 +264,6 @@ fn recovery_mcp_create_deploy(
         ],
     );
     let error = mcp_run["error"].clone();
-    private(&mcp_run.to_string());
     (client, error)
 }
 
@@ -309,10 +307,9 @@ fn assert_hosted_no_external_words(message: &str, context: &str) {
 }
 
 fn assert_no_external_marker(failure: &Value, context: &str) {
-    assert_ne!(
-        failure["external_push_may_remain"],
-        json!(true),
-        "{context}: hosted error marked an external push"
+    assert!(
+        failure.get("external_push_may_remain").is_none(),
+        "{context}: hosted error carries an external push marker: {failure}"
     );
     assert_hosted_no_external_words(failure["message"].as_str().unwrap_or_default(), context);
 }
@@ -413,7 +410,7 @@ fn assert_created_version_uncertain(failure: &Value, context: &str) {
         "{context}: expected the recorded push wording in {message:?}"
     );
     assert_no_no_version(message, context);
-    recovery_guidance(failure, None);
+    recovery_guidance(failure);
 }
 
 fn failed(run: &Run) -> Value {
@@ -431,8 +428,6 @@ fn failed(run: &Run) -> Value {
 }
 
 fn assert_private_run(run: &Run, secret: &str) {
-    private(&run.stdout);
-    private(&run.stderr);
     let found = windows_in(&run.texts(), secret);
     assert!(found.is_empty(), "{found:?}");
 }
@@ -580,7 +575,6 @@ fn lost_create_reply_cli_json_and_mcp_are_not_confirmation() {
         .expect("create confirmation")
         .to_owned();
     assert!(mcp_consent.starts_with("create-"));
-    private(&mcp_consent);
     let mcp_run = client.refused(
         "vibe_deploy",
         &[
@@ -592,7 +586,6 @@ fn lost_create_reply_cli_json_and_mcp_are_not_confirmation() {
         ],
     );
     let mcp_error = mcp_run["error"].clone();
-    private(&mcp_run.to_string());
     assert_uncertain_creation(&mcp_error, "C1 MCP");
     compare_cli_and_mcp(&cli_error, &mcp_error, "C1");
     assert_lost_create_state(&mcp_fixture, &mcp_vm, "C1 MCP");
@@ -674,16 +667,8 @@ fn create_503_after_forward_is_unknown_creation_in_cli_and_mcp() {
     let project = deploy_project("recovery-c3-create-503", APP);
 
     let cli_vm = admin::start();
-    let cli_fixture = recovery_fixture(
-        &cli_vm,
-        None,
-        Some(Synthetic {
-            route: CREATE,
-            when: SyntheticWhen::AfterForward,
-            external_ref_update: None,
-        }),
-        Vec::new(),
-    );
+    let cli_fixture =
+        recovery_fixture(&cli_vm, None, Some(Synthetic { route: CREATE }), Vec::new());
     let consent = approval(&deploy(&cli_fixture.machine, &project.dir, &[]));
     assert!(consent.starts_with("create-"));
     let secret = cli_fixture.machine.kept_credential(&cli_vm);
@@ -703,11 +688,7 @@ fn create_503_after_forward_is_unknown_creation_in_cli_and_mcp() {
     let text_fixture = recovery_fixture(
         &text_vm,
         None,
-        Some(Synthetic {
-            route: CREATE,
-            when: SyntheticWhen::AfterForward,
-            external_ref_update: None,
-        }),
+        Some(Synthetic { route: CREATE }),
         Vec::new(),
     );
     let consent = approval(&deploy(&text_fixture.machine, &project.dir, &[]));
@@ -721,16 +702,8 @@ fn create_503_after_forward_is_unknown_creation_in_cli_and_mcp() {
     assert_no_push_or_version(&text_vm, "create 503 CLI text");
 
     let mcp_vm = admin::start();
-    let mcp_fixture = recovery_fixture(
-        &mcp_vm,
-        None,
-        Some(Synthetic {
-            route: CREATE,
-            when: SyntheticWhen::AfterForward,
-            external_ref_update: None,
-        }),
-        Vec::new(),
-    );
+    let mcp_fixture =
+        recovery_fixture(&mcp_vm, None, Some(Synthetic { route: CREATE }), Vec::new());
     let (mut client, mcp_error) =
         recovery_mcp_create_deploy(&mcp_fixture, &mcp_vm, &project, "create 503 MCP");
     assert_eq!(
@@ -973,7 +946,6 @@ fn lost_version_reply_cli_json_and_mcp_are_unknown_version_outcome() {
         .expect("create confirmation")
         .to_owned();
     assert!(mcp_consent.starts_with("create-"));
-    private(&mcp_consent);
     let mcp_run = client.refused(
         "vibe_deploy",
         &[
@@ -985,7 +957,6 @@ fn lost_version_reply_cli_json_and_mcp_are_unknown_version_outcome() {
         ],
     );
     let mcp_error = mcp_run["error"].clone();
-    private(&mcp_run.to_string());
     assert_created_version_uncertain(&mcp_error, "C4 MCP");
     compare_cli_and_mcp(&cli_error, &mcp_error, "C4");
     let exchange = mcp_fixture.captured.recv_timeout(WAIT).unwrap();
@@ -1008,7 +979,7 @@ fn lost_version_reply_cli_text_is_unknown_version_outcome() {
     assert_private_run(&run, &secret);
     let message = run.text_error(1);
     assert_version_uncertain_message(&message, "C4 CLI text");
-    recovery_guidance(&json!({"message": message}), None);
+    recovery_guidance(&json!({"message": message}));
     let exchange = fixture.captured.recv_timeout(WAIT).unwrap();
     assert_eq!(exchange["status"], json!(201), "{exchange}");
     assert!(fixture.captured.try_recv().is_err());
@@ -1051,16 +1022,7 @@ fn unusable_version_success_after_creation_is_unknown_version_outcome() {
 fn hosted_source_503_after_forward_keeps_recovery_guidance() {
     let vm = admin::start();
     let project = deploy_project("recovery-c6-source-503", APP);
-    let fixture = recovery_fixture(
-        &vm,
-        None,
-        Some(Synthetic {
-            route: SOURCE,
-            when: SyntheticWhen::AfterForward,
-            external_ref_update: None,
-        }),
-        Vec::new(),
-    );
+    let fixture = recovery_fixture(&vm, None, Some(Synthetic { route: SOURCE }), Vec::new());
     let consent = approval(&deploy(&fixture.machine, &project.dir, &[]));
     assert!(consent.starts_with("create-"));
     let secret = fixture.machine.kept_credential(&vm);
@@ -1069,7 +1031,7 @@ fn hosted_source_503_after_forward_keeps_recovery_guidance() {
     let failure = failed(&run);
     assert_eq!(failure["reason"], json!("unavailable"), "{failure}");
     assert_eq!(failure["created"], json!(true), "{failure}");
-    recovery_guidance(&failure, None);
+    recovery_guidance(&failure);
     let exchange = fixture.captured.recv_timeout(WAIT).unwrap();
     assert_eq!(exchange["synthetic"], json!(SOURCE));
     assert_eq!(exchange["status"], json!(201), "{exchange}");
@@ -1107,16 +1069,7 @@ fn hosted_source_503_after_forward_keeps_recovery_guidance() {
 fn hosted_version_503_after_forward_is_unknown_version_outcome() {
     let vm = admin::start();
     let project = deploy_project("recovery-c7-version-503", APP);
-    let fixture = recovery_fixture(
-        &vm,
-        None,
-        Some(Synthetic {
-            route: VERSIONS,
-            when: SyntheticWhen::AfterForward,
-            external_ref_update: None,
-        }),
-        Vec::new(),
-    );
+    let fixture = recovery_fixture(&vm, None, Some(Synthetic { route: VERSIONS }), Vec::new());
     let consent = approval(&deploy(&fixture.machine, &project.dir, &[]));
     assert!(consent.starts_with("create-"));
     let secret = fixture.machine.kept_credential(&vm);
@@ -1130,129 +1083,6 @@ fn hosted_version_503_after_forward_is_unknown_version_outcome() {
     assert_eq!(exchange["status"], json!(201), "{exchange}");
     assert!(fixture.captured.try_recv().is_err());
     assert_one_push_and_version(&vm, "C7");
-}
-
-#[derive(Clone, Copy)]
-enum ExternalWarning {
-    Cleared,
-    Kept,
-}
-
-fn external_source_503(
-    when: SyntheticWhen,
-    header: Option<&'static str>,
-    expected: ExternalWarning,
-) {
-    let label = match expected {
-        ExternalWarning::Cleared => "recovery-external-source-not-sent",
-        ExternalWarning::Kept => "recovery-external-source-unconfirmed",
-    };
-    let site = Installation::new();
-    let vm = site.bound(1);
-    let project = deploy_project(label, APP);
-    let fixture = recovery_fixture(
-        &vm,
-        None,
-        Some(Synthetic {
-            route: SOURCE,
-            when,
-            external_ref_update: header,
-        }),
-        Vec::new(),
-    );
-    let consent = approval(&deploy(&fixture.machine, &project.dir, &[]));
-    assert!(!consent.starts_with("create-"), "{consent:?}");
-    let secret = fixture.machine.kept_credential(&vm);
-    let run = deploy(&fixture.machine, &project.dir, &approved(&consent));
-    assert_private_run(&run, &secret);
-    let failure = failed(&run);
-    private(&failure.to_string());
-    assert_eq!(failure["reason"], json!("unavailable"), "{failure}");
-    assert_ne!(failure.get("created"), Some(&json!(true)), "{failure}");
-    match expected {
-        ExternalWarning::Cleared => {
-            assert_ne!(
-                failure["external_push_may_remain"],
-                json!(true),
-                "{failure}"
-            );
-            let words = lower_words(failure["message"].as_str().unwrap_or_default());
-            assert!(
-                !words.contains("remote") && !words.contains("external"),
-                "not-sent refusal still warned about the external write: {failure}"
-            );
-        }
-        ExternalWarning::Kept => {
-            external_warning(&failure);
-            recovery_guidance(&failure, Some(&site));
-        }
-    }
-    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
-    let history = owner.get(PUSHES).expect_status(200).json();
-    let requests = fixture.seen.lock().unwrap().clone();
-    match expected {
-        ExternalWarning::Cleared => {
-            assert_eq!(site.updates(), 0);
-            assert_eq!(history["pushes"], json!([]));
-            assert!(owner.versions(APP).is_empty());
-        }
-        ExternalWarning::Kept => {
-            assert_eq!(site.updates(), 1);
-            assert_eq!(history["pushes"].as_array().unwrap().len(), 1);
-            assert!(owner.versions(APP).is_empty());
-        }
-    }
-    assert!(
-        requests
-            .iter()
-            .all(|request| request != "POST /v1/applications/board/versions"),
-        "a Version was sent after a failed source: {requests:?}"
-    );
-}
-
-#[test]
-fn external_source_503_respects_the_not_sent_marker() {
-    external_source_503(
-        SyntheticWhen::Before,
-        Some("not-sent"),
-        ExternalWarning::Cleared,
-    );
-    for header in [None, Some("may-remain")] {
-        external_source_503(SyntheticWhen::AfterForward, header, ExternalWarning::Kept);
-    }
-}
-
-#[test]
-fn external_version_503_after_recorded_push_keeps_the_external_warning() {
-    let site = Installation::new();
-    let vm = site.bound(1);
-    let project = deploy_project("recovery-external-version-503", APP);
-    let fixture = recovery_fixture(
-        &vm,
-        None,
-        Some(Synthetic {
-            route: VERSIONS,
-            when: SyntheticWhen::AfterForward,
-            external_ref_update: None,
-        }),
-        Vec::new(),
-    );
-    let consent = approval(&deploy(&fixture.machine, &project.dir, &[]));
-    assert!(!consent.starts_with("create-"), "{consent:?}");
-    let secret = fixture.machine.kept_credential(&vm);
-    let run = deploy(&fixture.machine, &project.dir, &approved(&consent));
-    assert_private_run(&run, &secret);
-    let failure = failed(&run);
-    private(&failure.to_string());
-    assert_eq!(failure["reason"], json!("unavailable"), "{failure}");
-    assert_ne!(failure.get("created"), Some(&json!(true)), "{failure}");
-    assert_version_uncertain_message(failure["message"].as_str().unwrap(), "external Version 503");
-    recovery_guidance(&failure, Some(&site));
-    let exchange = fixture.captured.recv_timeout(WAIT).unwrap();
-    assert_eq!(exchange["synthetic"], json!(VERSIONS));
-    assert_eq!(exchange["status"], json!(201), "{exchange}");
-    assert_eq!(site.updates(), 1);
-    assert_one_push_and_version(&vm, "external Version 503");
 }
 
 #[test]
@@ -1274,7 +1104,6 @@ fn changed_create_identity_does_not_claim_current_application_or_adopt() {
         run.describe()
     );
     let failure = denied(&run);
-    private(&failure.to_string());
     assert_eq!(failure["created"], json!(true), "{failure}");
     let message = failure["message"].as_str().unwrap();
     assert_no_no_version(message, "changed create identity");
