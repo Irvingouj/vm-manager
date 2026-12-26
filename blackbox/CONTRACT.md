@@ -7179,15 +7179,17 @@ in the own database. Both databases are used as the signed-in User.
 - A browser navigation to `GET /` (`Accept` naming `text/html`) returns
   `200`, `text/html; charset=utf-8`, a complete page with one `<h1>` and
   the same open incidents only. Each incident names its `title` and its
-  notes, and each note shows its `body`, who last changed it from the
-  note's Change history, the changes (their kind, User and old/new body),
+  notes in a `<section data-vm-incident="<id>">`, and each note is an
+  `<article data-vm-note="<id>">` showing its `body`, who last changed it
+  as the User id in `[data-vm-note-author]`, the changes (their kind, User
+  and old/new body) in a `<details data-vm-history>` with a `<summary>`,
   and an edit form. Each incident has an add-note form. The forms use
   ordinary HTML controls with visible labels and submit buttons (no
   script is needed for the page or its forms):
-  - `POST /board/notes` with form fields `incidentId` and `body` adds a
-    note as the JSON route does;
-  - `POST /board/notes/<id>` with form field `body` updates that note as
-    the JSON route does.
+  - `form[data-vm-form="add-note"]` posts `incidentId` and `body` to
+    `POST /board/notes`, adding a note as the JSON route does;
+  - `form[data-vm-form="edit-note"]` posts `body` to
+    `POST /board/notes/<id>`, updating that note as the JSON route does.
   A valid form submission returns `303` to `/` and its write appears on
   the page and in `/incidents` and the note history. Malformed or
   unavailable notes or incidents leave data unchanged and answer `400` or
