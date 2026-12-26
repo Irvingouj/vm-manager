@@ -44,7 +44,7 @@ Do not try to evade the check by disabling triggers or using `DO`/dynamic SQL fo
 
 ### Partitioned UPDATEs that move rows
 
-An `UPDATE` of a partitioned table records one paired change per row while every changed row stays in its partition. If it would move any row into another partition, the statement is refused with SQLSTATE `VM007` and changes nothing: at run time the host answers `{ "error": { "kind": "database", "code": "VM007", "message": "..." } }` (the SDK raises `PlatformError` with code `database` and sqlstate `VM007`), and a migration fails the Version with `422 migration-failed`, `code: "VM007"`, rolling back the whole Version. The message names the table and tells the Builder what to change. A mixed statement that updates some rows in place and moves others is refused as a whole.
+An `UPDATE` of a partitioned table records one paired change per row while every changed row stays in its partition. If it would move any row into another partition, the statement is refused with SQLSTATE `VM007` and changes nothing: at run time the host answers `{ "error": { "kind": "database", "code": "VM007", "message": "..." } }` (the SDK raises `PlatformError` with code `database` and sqlstate `VM007`), and a migration fails the Version with `422 migration-failed`, `code: "VM007"`, rolling back the whole Version. If PostgreSQL refuses the move first for another constraint of the target partition (such as a unique or check constraint), that database error stands and still changes nothing and records nothing. The message names the table and tells the Builder what to change. A mixed statement that updates some rows in place and moves others is refused as a whole.
 
 To change a non-partition value, keep the partition-key columns unchanged:
 
