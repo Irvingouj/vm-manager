@@ -140,6 +140,11 @@ pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 /// every own database is brought to the new form at the next start.
 pub const FORM: i32 = 10;
 
+/// The form that added `vm.key_rotations` and the rotation functions
+/// (ADR 0053). A ready own database in an earlier form has no rotation
+/// records to drain; one in this form or later keeps the table.
+pub(super) const KEY_ROTATIONS_FORM: i32 = 10;
+
 /// The SHA-256 (hex) of `own_db_schema.sql` followed by [`vm_grants`] of two
 /// fixed names, as it was when [`FORM`] was last raised. A unit test holds
 /// the two together: it fails when the schema or the grants change, which
@@ -398,7 +403,7 @@ impl FromRow for PendingRotation {
 async fn drain_pending_key_rotations(
     application: &ApplicationName,
     client: &impl Prepared,
-) -> Result<AuditMore, Problem> {
+) -> Result<AuditMore, DbError> {
     for _ in 0..ROTATION_AUDIT_BATCHES_PER_TURN {
         let rows = client
             .query(
@@ -410,13 +415,15 @@ async fn drain_pending_key_rotations(
                 &[&ROTATION_AUDIT_BATCH],
             )
             .await
-            .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
+            .map_err(DbError::from)?;
         for row in &rows {
             let PendingRotation {
                 generation,
                 by_user,
-            } = PendingRotation::from_row(row).map_err(|_| Problem::internal(steps::KEYS))?;
-            let number = u64::try_from(generation).map_err(|_| Problem::internal(steps::KEYS))?;
+            } = PendingRotation::from_row(row)
+                .map_err(|_| DbError::unexpected("a pending rotation audit row"))?;
+            let number = u64::try_from(generation)
+                .map_err(|_| DbError::unexpected("a pending rotation generation"))?;
             log::report(&HistoryKeysRotated {
                 application: application.as_str(),
                 by: &by_user,
@@ -428,7 +435,7 @@ async fn drain_pending_key_rotations(
                     &[&generation],
                 )
                 .await
-                .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
+                .map_err(DbError::from)?;
         }
         if usize::try_from(ROTATION_AUDIT_BATCH).ok() != Some(rows.len()) {
             return Ok(AuditMore::Done);
@@ -1310,7 +1317,9 @@ impl OwnDatabases {
         let rotated = tokio::time::timeout_at(deadline, async {
             let mut connection = self.connect_platform(&names, &known).await?;
             let state = rotate_on(connection.client_mut(), by, &readers).await?;
-            let audit = drain_pending_key_rotations(application, connection.client()).await?;
+            let audit = drain_pending_key_rotations(application, connection.client())
+                .await
+                .map_err(|error| Problem::unavailable(steps::KEYS, &error))?;
             Ok::<KeysWithAudit, Problem>(KeysWithAudit { state, audit })
         })
         .await;
@@ -1368,7 +1377,9 @@ impl OwnDatabases {
             }
             prune_keys(connection.client()).await?;
             let state = read_keys(connection.client()).await?;
-            let audit = drain_pending_key_rotations(application, connection.client()).await?;
+            let audit = drain_pending_key_rotations(application, connection.client())
+                .await
+                .map_err(|error| Problem::unavailable(steps::KEYS, &error))?;
             Ok::<KeysWithAudit, Problem>(KeysWithAudit { state, audit })
         })
         .await;
