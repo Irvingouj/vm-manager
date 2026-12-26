@@ -172,9 +172,16 @@ standard account on a volume without aliases.
 
 | Boundary | Existing behavior | Not verified: required Windows evidence |
 | --- | --- | --- |
-| Acquisition | [Downloader](../../crates/vibe/src/tool/local/download.rs) pins zonky 18.6.0 SHA-256 values for Linux and macOS x64/arm64 only. It checks the extracted `bin/postgres`, `initdb` and `pg_ctl`. [Program discovery](../../crates/vibe/src/tool/local/postgres.rs) checks those same unsuffixed names even for `VIBE_LOCAL_POSTGRES_BIN`. | Validate the actual Windows archive, digest, `.exe` layout, DLLs and cold/warm starts. Verify an explicit bin directory works without a download. |
+| Acquisition | [Downloader](../../crates/vibe/src/tool/local/download.rs) pins zonky 18.6.0 SHA-256 values for Linux and macOS x64/arm64 only. Archive checks, cache checks and [program discovery](../../crates/vibe/src/tool/local/postgres.rs) now use the [target executable suffix](../../crates/vibe/src/tool/local/mod.rs) for `postgres`, `initdb` and `pg_ctl`, including with `VIBE_LOCAL_POSTGRES_BIN`. | Validate the actual Windows archive, digest, `.exe` layout, DLLs and cold/warm starts. Verify an explicit bin directory works without a download. |
 | User and scratch directories | [Settings](../../crates/vibe/src/config.rs) use XDG/HOME and `TMPDIR` or `/tmp`. [Scratch](../../crates/vibe/src/tool/project_tools.rs) owns the command's temporary files. Preserving native argument bytes fixes the Unix conversion loss. | Obtain the current user's writable location under the actual account. Exercise non-ASCII profile, project and temporary paths separately and together. Check executable, working, data and password paths as seen by Postgres. |
 | State and recovery | [`Local`](../../crates/vibe/src/tool/local/postgres.rs) keeps data under `.vibe/local/postgres`. Recovery authenticates the server and compares `SHOW data_directory` with the canonical project data directory. [Local control](../../crates/vibe/src/tool/local/control.rs) uses `flock`. | With short names unavailable, prove that a private ASCII location is available without elevation. Keep two projects isolated across restart, reset, concurrent commands and crash recovery. Verify another account cannot read credentials or substitute a directory. |
+
+**Verified by cross-compilation on Linux (2026-12-26).** Rust 1.99.1
+compiled the extracted `Programs::program` and its helper for
+`x86_64-pc-windows-msvc` with `--emit=llvm-ir,mir`. At `ae4f584e` the
+method joined bare names to the directory. At `f62d81dd` it appends
+`.exe` before joining each name. The [local Postgres test](../../blackbox/tests/local_postgres.rs)
+uses Unix shell scripts. Neither check executes a Windows program.
 
 **Not verified.** No generally writable private ASCII root has been established.
 Do not assume a drive root, a shared temporary folder, 8.3 aliases, a UTF-8
