@@ -373,6 +373,30 @@ fn pending_audit_generations(db: &OwnDatabase) -> Vec<i64> {
         .collect()
 }
 
+fn fixture_audit_mark_attempts(db: &OwnDatabase) -> i64 {
+    db.superuser()
+        .value(
+            "SELECT CASE WHEN is_called THEN last_value::text ELSE '0' END
+               FROM public.fixture_audit_mark_attempts",
+        )
+        .unwrap_or_else(|| panic!("expected the fixture's audit-mark attempt sequence to answer"))
+        .parse::<i64>()
+        .unwrap_or_else(|error| panic!("expected an integer audit-mark attempt count: {error}"))
+}
+
+fn assert_no_harness_own_database_sessions(db: &OwnDatabase, context: &str) {
+    let sessions = db.instance().value(&format!(
+        "SELECT count(*)::text FROM pg_stat_activity
+          WHERE datname = {} AND usename = current_user",
+        literal(&db.name)
+    ));
+    assert_eq!(
+        sessions.as_deref(),
+        Some("0"),
+        "{context}: the test must hold no own-database session during reservation checks"
+    );
+}
+
 fn in_open_write_transaction(
     t: &Txs,
     before: &str,
@@ -3474,4 +3498,427 @@ fn a_failed_rotation_audit_mark_keeps_the_name_reserved_until_a_retry_succeeds()
         rotated_records(&restarted_again).is_empty(),
         "every committed generation was already emitted before release"
     );
+}
+
+#[test]
+fn unguarded_expiry_drains_a_backlog_beyond_one_turn_and_retries_a_failed_mark_until_released() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let admin = administrator();
+    direct_rotate_pending_audits(&db, &admin.id, 70);
+    assert_eq!(read_keys(&db).generation, 71);
+    let initial_rows = audit_rows_of(&db);
+    assert_eq!(initial_rows.len(), 70, "{initial_rows:?}");
+    assert!(
+        initial_rows
+            .iter()
+            .all(|(generation, by, emitted)| (2..=71).contains(generation)
+                && by == &admin.id
+                && !*emitted),
+        "{initial_rows:?}"
+    );
+    assert!(
+        rotated_records(&own.vm).is_empty(),
+        "the program must not know of direct database rotations yet"
+    );
+
+    let platform_role = platform_role(&db);
+    db.superuser().batch(&format!(
+        "CREATE SEQUENCE public.fixture_audit_mark_attempts;
+         CREATE FUNCTION public.reject_audit_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF OLD.generation >= 66 THEN
+             PERFORM nextval('public.fixture_audit_mark_attempts');
+             RAISE EXCEPTION 'test blocks marking generation 66 and later emitted';
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER reject_audit_mark BEFORE UPDATE ON vm.key_rotations
+         FOR EACH ROW EXECUTE FUNCTION public.reject_audit_mark();
+         GRANT USAGE ON SCHEMA public TO {};
+         GRANT USAGE ON SEQUENCE public.fixture_audit_mark_attempts TO {};",
+        ident(&platform_role),
+        ident(&platform_role),
+    ));
+    let proof = db.superuser();
+    proof.batch(&format!("SET ROLE {}", ident(&platform_role)));
+    let proved_attempt = proof.value("SELECT nextval('public.fixture_audit_mark_attempts')::text");
+    assert_eq!(
+        proved_attempt.as_deref(),
+        Some("1"),
+        "the fixture's platform role must be able to run nextval for the trigger"
+    );
+    proof.batch(
+        "RESET ROLE;
+         ALTER SEQUENCE public.fixture_audit_mark_attempts RESTART;",
+    );
+    drop(proof);
+
+    let application_row = format!("SELECT 1 FROM applications WHERE name={}", literal(APP));
+    let old_database = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&db.name)
+    );
+    admin::delete(&own.api(), APP);
+    let vm = admin::restart_after_expiry(own.vm, APP);
+    let platform = admin::platform_sql(&vm);
+    // No guard is held: only the failed audit mark keeps the Application row,
+    // its name reservation and its own database.
+    let (rows, attempts, records) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (
+                audit_rows_of(&db),
+                fixture_audit_mark_attempts(&db),
+                rotated_records(&vm),
+            )
+        },
+        |(rows, attempts, records)| {
+            *attempts >= 1
+                && rows
+                    .iter()
+                    .filter(|(generation, _, emitted)| (2..=65).contains(generation) && *emitted)
+                    .count()
+                    == 64
+                && rows
+                    .iter()
+                    .filter(|(generation, _, emitted)| (66..=71).contains(generation) && !*emitted)
+                    .count()
+                    == 6
+                && record_generations(records).contains(&66)
+        },
+    );
+    assert!(attempts >= 1, "{attempts}");
+    assert_eq!(rows.len(), 70, "{rows:?}");
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, _, emitted)| *emitted)
+            .map(|(generation, _, _)| *generation)
+            .collect::<Vec<_>>(),
+        (2_i64..=65).collect::<Vec<_>>(),
+        "the first turn must mark the first 64 pending generations: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, _, emitted)| !*emitted)
+            .map(|(generation, _, _)| *generation)
+            .collect::<Vec<_>>(),
+        (66_i64..=71).collect::<Vec<_>>(),
+        "{rows:?}"
+    );
+    assert_eq!(
+        pending_audit_generations(&db),
+        (66_i64..=71).collect::<Vec<_>>()
+    );
+    let generations = record_generations(&records);
+    assert_eq!(
+        &generations[..64],
+        &(2_i64..=65).collect::<Vec<_>>()[..],
+        "the first 64 logged generations must be in order: {records:?}"
+    );
+    assert!(
+        generations[64..].iter().all(|generation| *generation == 66),
+        "nothing past the failed mark may be logged: {records:?}"
+    );
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_no_harness_own_database_sessions(&db, "after the first failed audit mark");
+    assert!(
+        platform.value(&application_row).is_some(),
+        "the failed audit mark released the Application row"
+    );
+    assert!(
+        platform.value(&old_database).is_some(),
+        "the failed audit mark dropped the own database"
+    );
+    assert_api_error(
+        &vm.api_as(&installer()).create_application(APP),
+        409,
+        "name-taken",
+    );
+    assert_api_error(
+        &vm.api_as(&administrator())
+            .post(&admin::restoration(APP), &json!({})),
+        404,
+        "not-found",
+    );
+
+    let attempts_before = attempts;
+    let gen66_before = generations
+        .iter()
+        .filter(|generation| **generation == 66)
+        .count();
+    let (rows, attempts, records) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (
+                audit_rows_of(&db),
+                fixture_audit_mark_attempts(&db),
+                rotated_records(&vm),
+            )
+        },
+        |(rows, attempts, records)| {
+            *attempts >= attempts_before + 1
+                && record_generations(records)
+                    .iter()
+                    .filter(|generation| **generation == 66)
+                    .count()
+                    >= gen66_before + 1
+                && rows
+                    .iter()
+                    .filter(|(generation, _, emitted)| (2..=65).contains(generation) && *emitted)
+                    .count()
+                    == 64
+        },
+    );
+    assert!(
+        attempts >= attempts_before + 1,
+        "cleanup must repeat the failed audit mark: {attempts} attempts after {attempts_before}"
+    );
+    assert_eq!(rows.len(), 70, "{rows:?}");
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, _, emitted)| *emitted)
+            .map(|(generation, _, _)| *generation)
+            .collect::<Vec<_>>(),
+        (2_i64..=65).collect::<Vec<_>>(),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, _, emitted)| !*emitted)
+            .map(|(generation, _, _)| *generation)
+            .collect::<Vec<_>>(),
+        (66_i64..=71).collect::<Vec<_>>(),
+        "{rows:?}"
+    );
+    let generations = record_generations(&records);
+    assert_eq!(
+        &generations[..64],
+        &(2_i64..=65).collect::<Vec<_>>()[..],
+        "{records:?}"
+    );
+    assert!(
+        generations[64..].iter().all(|generation| *generation == 66),
+        "{records:?}"
+    );
+    assert!(
+        generations
+            .iter()
+            .filter(|generation| **generation == 66)
+            .count()
+            >= gen66_before + 1,
+        "cleanup must repeat generation 66's audit record: {records:?}"
+    );
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_no_harness_own_database_sessions(&db, "after a repeated failed audit mark");
+    assert!(
+        platform.value(&application_row).is_some(),
+        "a repeated failed audit mark released the Application row"
+    );
+    assert!(
+        platform.value(&old_database).is_some(),
+        "a repeated failed audit mark dropped the own database"
+    );
+    assert_api_error(
+        &vm.api_as(&installer()).create_application(APP),
+        409,
+        "name-taken",
+    );
+    assert_api_error(
+        &vm.api_as(&administrator())
+            .post(&admin::restoration(APP), &json!({})),
+        404,
+        "not-found",
+    );
+
+    let failed_attempts = fixture_audit_mark_attempts(&db);
+    db.superuser().batch(
+        "DROP TRIGGER reject_audit_mark ON vm.key_rotations;
+         DROP FUNCTION public.reject_audit_mark();
+         DROP SEQUENCE public.fixture_audit_mark_attempts;",
+    );
+    assert!(
+        failed_attempts >= 2,
+        "expected at least two failed attempts before the retry, got {failed_attempts}"
+    );
+    let failed = usize::try_from(failed_attempts).unwrap();
+    let (released, records_at_release) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            let released = platform.value(&application_row).is_none()
+                && platform.value(&old_database).is_none();
+            (released, rotated_records(&vm))
+        },
+        |(released, records)| {
+            *released && {
+                let generations = record_generations(records);
+                (2_i64..=71).all(|generation| generations.contains(&generation))
+            }
+        },
+    );
+    assert!(
+        released,
+        "the expired Application's name and own database were not released after the retry"
+    );
+    let generations = record_generations(&records_at_release);
+    assert!(
+        generations.windows(2).all(|pair| pair[0] <= pair[1]),
+        "cleanup must deliver every generation in nondecreasing order: {records_at_release:?}"
+    );
+    assert_eq!(
+        generations.len(),
+        70 + failed,
+        "expected every generation once plus one repeat for each failed attempt: {records_at_release:?}"
+    );
+    for generation in (2_i64..=71).filter(|generation| *generation != 66) {
+        assert_eq!(
+            generations
+                .iter()
+                .filter(|seen| **seen == generation)
+                .count(),
+            1,
+            "generation {generation} must be delivered once: {records_at_release:?}"
+        );
+    }
+    assert_eq!(
+        generations
+            .iter()
+            .filter(|generation| **generation == 66)
+            .count(),
+        failed + 1,
+        "generation 66 must repeat for each failed attempt and once on success: {records_at_release:?}"
+    );
+    for record in &records_at_release {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    drop(platform);
+    let restarted = vm.restart();
+    assert!(
+        rotated_records(&restarted).is_empty(),
+        "every committed generation was already emitted before release"
+    );
+    admin::create_when_free(|| restarted.api_as(&installer()).create_application(APP));
+}
+
+#[test]
+fn pre_form_ten_expired_database_without_rotation_table_retires_and_frees_the_name() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    assert_form(&db, CURRENT_FORM);
+    let old_db_name = db.name.clone();
+    let platform = admin::platform_sql(&own.vm);
+    admin::delete(&own.api(), APP);
+    let stopped = admin::stop_and_expire(own.vm, APP);
+    assert_eq!(
+        platform
+            .value("UPDATE own_databases SET form = 9 WHERE ready RETURNING form")
+            .as_deref(),
+        Some("9"),
+        "the fixture must mark the expired own database as an earlier form"
+    );
+    db.superuser().batch("DROP TABLE vm.key_rotations");
+    assert_eq!(
+        db.superuser()
+            .value("SELECT to_regclass('vm.key_rotations')::text"),
+        None,
+        "the earlier database fixture must have no rotation audit table"
+    );
+    let vm = stopped.start();
+    let application_row = format!("SELECT 1 FROM applications WHERE name={}", literal(APP));
+    let old_database = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&old_db_name)
+    );
+    let (released, records) = blackbox::wait::poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            let released = platform.value(&application_row).is_none()
+                && platform.value(&old_database).is_none();
+            (released, rotated_records(&vm))
+        },
+        |(released, _)| *released,
+    );
+    assert!(
+        released,
+        "an earlier-form expired own database without rotation audit must retire and release its name"
+    );
+    assert!(
+        records.is_empty(),
+        "an earlier database has no rotation audits to report: {records:?}"
+    );
+    drop(platform);
+    let restarted = vm.restart();
+    assert!(
+        rotated_records(&restarted).is_empty(),
+        "retiring an earlier database must not report rotation audits after restart"
+    );
+    admin::create_when_free(|| restarted.api_as(&installer()).create_application(APP));
+}
+
+#[test]
+fn form_ten_expired_database_missing_rotation_table_keeps_the_name_and_database_reserved() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    assert_form(&db, CURRENT_FORM);
+    let platform = admin::platform_sql(&own.vm);
+    admin::delete(&own.api(), APP);
+    let stopped = admin::stop_and_expire(own.vm, APP);
+    db.superuser().batch("DROP TABLE vm.key_rotations");
+    assert_eq!(
+        db.superuser()
+            .value("SELECT to_regclass('vm.key_rotations')::text"),
+        None,
+        "the form 10 fixture must have no rotation audit table"
+    );
+    assert_eq!(
+        platform
+            .value("SELECT form::text FROM own_databases WHERE ready")
+            .as_deref(),
+        Some("10"),
+        "the fixture must still be a ready form 10 database"
+    );
+    let vm = stopped.start();
+    let application_row = format!("SELECT 1 FROM applications WHERE name={}", literal(APP));
+    let old_database = format!(
+        "SELECT 1 FROM pg_database WHERE datname={}",
+        literal(&db.name)
+    );
+    blackbox::wait::rounds(8, Duration::from_millis(250), |round| {
+        assert_no_harness_own_database_sessions(&db, &format!("round {round}"));
+        assert!(
+            platform.value(&application_row).is_some(),
+            "round {round}: a missing rotation audit table released the Application row"
+        );
+        assert!(
+            platform.value(&old_database).is_some(),
+            "round {round}: a missing rotation audit table dropped the own database"
+        );
+        assert_api_error(
+            &vm.api_as(&installer()).create_application(APP),
+            409,
+            "name-taken",
+        );
+        assert_api_error(
+            &vm.api_as(&administrator())
+                .post(&admin::restoration(APP), &json!({})),
+            404,
+            "not-found",
+        );
+    });
+    assert!(
+        rotated_records(&vm).is_empty(),
+        "a missing rotation audit table must not report rotation audits"
+    );
+    drop(platform);
 }
