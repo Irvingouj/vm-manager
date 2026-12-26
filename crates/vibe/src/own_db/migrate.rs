@@ -471,7 +471,7 @@ impl Statements<'_> {
         // A block can create a partition and write through the parent.
         // Its triggers already saw those rows. Only a standalone ATTACH
         // identifies incoming rows independently of a rewrite.
-        let attach = matches!(
+        let standalone = matches!(
             statement.kind,
             migration_text::StatementKind::AttachPartition
         );
@@ -480,21 +480,55 @@ impl Statements<'_> {
             .budget
             .migration(
                 migration,
-                transaction.query(REWRITE_AFTER, &[&self.token.as_parameter(), &attach]),
+                transaction.query(REWRITE_AFTER, &[&self.token.as_parameter()]),
             )
             .await?;
-        let mut read = Vec::with_capacity(rewritten.len());
-        let mut new = BTreeSet::new();
+        let mut rows = Vec::with_capacity(rewritten.len());
         for row in &rewritten {
-            let Rewritten {
-                relid,
-                table,
-                was_read,
-            } = Rewritten::from_row(row).map_err(|e| unavailable(&e))?;
-            if was_read {
-                read.push(relid);
-            } else if !remembered.is_some_and(|known| known.contains(&table)) {
-                new.insert(table);
+            rows.push(ScannedRow::from_row(row).map_err(|e| unavailable(&e))?);
+        }
+        for row in &rows {
+            let Some(audit) = &row.audit else {
+                continue;
+            };
+            if standalone {
+                continue;
+            }
+            let touched = matches!(audit.effect, PartitionEffect::Touched);
+            let populated = !touched
+                && matches!(audit.rows, PartitionRows::Maybe)
+                && self.partition_has_rows(migration, row.relid).await?;
+            if touched || populated {
+                let line = statement.description(migration);
+                let partition = format!("{}.{}", row.table.schema, row.table.name);
+                return Err(Problem::refused(
+                    migration,
+                    MigrationRule::PartitionCapture,
+                    format!(
+                        "{line} of the migration {} created or attached the partition {partition} and, in that same statement, changed its rows or brought populated rows into it before the platform had installed its capture: split the work into separate statements, making or attaching the partition in a statement that changes no row (for a populated table, a standalone ALTER TABLE ... ATTACH PARTITION), then write rows in later statements once capture is installed",
+                        migration.name
+                    ),
+                ));
+            }
+        }
+        let mut read = Vec::with_capacity(rows.len());
+        let mut new = BTreeSet::new();
+        for row in rows {
+            let Some(part) = row.rewrite else {
+                continue;
+            };
+            match part {
+                RewritePart::Read => read.push(row.relid),
+                RewritePart::Attached => {
+                    if standalone {
+                        read.push(row.relid);
+                    }
+                }
+                RewritePart::New => {
+                    if !remembered.is_some_and(|known| known.contains(&row.table)) {
+                        new.insert(row.table);
+                    }
+                }
             }
         }
         if !new.is_empty() {
@@ -530,6 +564,20 @@ impl Statements<'_> {
                 .await?;
         }
         Ok(())
+    }
+
+    async fn partition_has_rows(&self, migration: &Migration, relid: u32) -> Result<bool, Problem> {
+        let row = self
+            .session
+            .budget
+            .migration(
+                migration,
+                self.session
+                    .transaction
+                    .query_one(PARTITION_HAS_ROWS, &[&relid]),
+            )
+            .await?;
+        row.try_get("has_rows").map_err(|e| unavailable(&e))
     }
 }
 
@@ -585,10 +633,11 @@ enum Ran {
 // texts is the statement running: change them together.
 const REWRITE_BEGIN: &str = "SELECT vm.rewrite_begin($1)";
 const REWRITE_BEFORE: &str = "SELECT vm.rewrite_before($1, $2::pg_catalog.text[])";
-const REWRITE_AFTER: &str = "SELECT r.relid, r.s, r.n, coalesce(r.read, true) AS read FROM vm.rewrite_after($1) r WHERE r.read IS NOT NULL OR $2";
+const REWRITE_AFTER: &str = "SELECT r.relid, r.s, r.n, coalesce(r.read, true) AS read, r.rewrite_row, r.new_partition, r.touched, r.attached, r.maybe_rows FROM vm.rewrite_after($1) r WHERE r.rewrite_row OR r.new_partition";
 const REWRITE_RECORD_AFTER: &str = "SELECT vm.rewrite_record_after($1, $2::pg_catalog.oid[])";
 const REWRITE_DONE: &str = "SELECT vm.rewrite_done($1, false)";
 const REWRITE_END: &str = "SELECT vm.rewrite_done($1, true)";
+const PARTITION_HAS_ROWS: &str = "SELECT vm.partition_has_rows($1) AS has_rows";
 
 words! {
     /// The SQLSTATEs of the platform's own (`own_db_schema.sql`) that a
@@ -685,25 +734,91 @@ impl FromRow for CaptureRow {
     }
 }
 
-/// A table (`relid`, `s`, `n`) ready for the after reading (`read`):
-/// either the before image exists or a standalone attachment needs none.
-struct Rewritten {
-    relid: u32,
-    table: TableName,
-    was_read: bool,
+/// What one row of `vm.rewrite_after($1)` asks of the host for a rewrite.
+enum RewritePart {
+    /// Read after the statement: a before image exists.
+    Read,
+    /// A new leaf a standalone `ATTACH PARTITION` brought in; its rows are
+    /// read after the statement alone.
+    Attached,
+    /// A table whose before reading an earlier run learnt; this run learns
+    /// it.
+    New,
 }
 
-impl FromRow for Rewritten {
+/// Whether the statement changed rows of a new partition, observed by the
+/// partition's row-touch trigger.
+enum PartitionEffect {
+    Touched,
+    Untouched,
+}
+
+/// Whether a new partition has a nonempty heap that may hold rows.
+enum PartitionRows {
+    Maybe,
+    None,
+}
+
+/// The effect of the statement on one newly created or attached partition.
+struct PartitionAudit {
+    effect: PartitionEffect,
+    rows: PartitionRows,
+}
+
+/// A row of `vm.rewrite_after($1)`: a rewrite root or attached leaf, and
+/// a newly created or attached partition whose effect the host audits.
+struct ScannedRow {
+    relid: u32,
+    table: TableName,
+    rewrite: Option<RewritePart>,
+    audit: Option<PartitionAudit>,
+}
+
+impl FromRow for ScannedRow {
     type Error = tokio_postgres::Error;
 
     fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        let rewrite_row: bool = row.try_get("rewrite_row")?;
+        let was_read: bool = row.try_get("read")?;
+        let attached: bool = row.try_get("attached")?;
+        let rewrite = if rewrite_row {
+            Some(if attached {
+                RewritePart::Attached
+            } else if was_read {
+                RewritePart::Read
+            } else {
+                RewritePart::New
+            })
+        } else {
+            None
+        };
+        let new_partition: bool = row.try_get("new_partition")?;
+        let audit = if new_partition {
+            let touched: bool = row.try_get("touched")?;
+            let maybe_rows: bool = row.try_get("maybe_rows")?;
+            Some(PartitionAudit {
+                effect: if touched {
+                    PartitionEffect::Touched
+                } else {
+                    PartitionEffect::Untouched
+                },
+                rows: if maybe_rows {
+                    PartitionRows::Maybe
+                } else {
+                    PartitionRows::None
+                },
+            })
+        } else {
+            None
+        };
         Ok(Self {
             relid: row.try_get("relid")?,
             table: TableName {
                 schema: row.try_get("s")?,
                 name: row.try_get("n")?,
             },
-            was_read: row.try_get("read")?,
+            rewrite,
+            audit,
         })
     }
 }
@@ -774,6 +889,11 @@ async fn capture_state(
 /// The first table, by name, whose capture triggers are not the very rows
 /// they were `before`, among those that still exist `after` (a table
 /// dropped takes its triggers with it; that is a change of structure).
+/// A partition-touch trigger is added to a table attached as a partition
+/// and removed when it is detached; the other triggers must be unchanged,
+/// and every touch trigger that was there before must still be there as
+/// it was (a changed, dropped or replaced one is caught; the missing
+/// touch trigger of a partition is `capture_problems`').
 pub(super) fn changed<'a>(before: &'a CaptureState, after: &CaptureState) -> Option<&'a str> {
     let now: HashMap<u32, &str> = after
         .iter()
@@ -782,10 +902,41 @@ pub(super) fn changed<'a>(before: &'a CaptureState, after: &CaptureState) -> Opt
     before
         .iter()
         .find(|r| {
-            now.get(&r.table_oid)
-                .is_some_and(|t| *t != r.triggers.as_str())
+            let Some(after) = now.get(&r.table_oid) else {
+                return false;
+            };
+            let before = capture_parts(&r.triggers);
+            let after = capture_parts(after);
+            before.fixed != after.fixed
+                || (!after.touch.is_empty()
+                    && before
+                        .touch
+                        .iter()
+                        .any(|touch| !after.touch.contains(touch)))
         })
         .map(|r| r.table_name.as_str())
+}
+
+/// The fixed capture triggers and the partition-touch triggers of one
+/// `vm.capture_state()` row's `triggers` text.
+struct CaptureParts<'a> {
+    fixed: Vec<&'a str>,
+    touch: Vec<&'a str>,
+}
+
+fn capture_parts(triggers: &str) -> CaptureParts<'_> {
+    let mut parts = CaptureParts {
+        fixed: Vec::new(),
+        touch: Vec::new(),
+    };
+    for entry in triggers.split(';').filter(|entry| !entry.is_empty()) {
+        if entry.starts_with("vm_capture_touch_") {
+            parts.touch.push(entry);
+        } else {
+            parts.fixed.push(entry);
+        }
+    }
+    parts
 }
 
 /// Only an on-time reply counts. Drain cancellation for bounded cleanup:
