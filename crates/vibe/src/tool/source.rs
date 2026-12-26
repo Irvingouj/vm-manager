@@ -276,6 +276,64 @@ async fn require_git(own: &Path) -> Result<(), Ending> {
     }
 }
 
+struct Discovered {
+    root: PathBuf,
+    index: PathBuf,
+    objects: PathBuf,
+    tip: String,
+}
+
+#[cfg(unix)]
+fn parse_discovery(output: &[u8]) -> Option<Discovered> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let body = output.strip_suffix(b"\n")?;
+    let mut records = body.split(|&byte| byte == b'\n');
+    let root = records.next()?;
+    let index = records.next()?;
+    let objects = records.next()?;
+    let commit = records.next()?;
+    if records.next().is_some() {
+        return None;
+    }
+    let path = |bytes: &[u8]| -> Option<PathBuf> {
+        if bytes.contains(&0) {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+    };
+    let tip = std::str::from_utf8(commit).ok()?;
+    if !git::commit(tip) {
+        return None;
+    }
+    Some(Discovered {
+        root: path(root)?,
+        index: path(index)?,
+        objects: path(objects)?,
+        tip: tip.to_owned(),
+    })
+}
+
+#[cfg(not(unix))]
+fn parse_discovery(output: &[u8]) -> Option<Discovered> {
+    let text = std::str::from_utf8(output).ok()?;
+    let mut lines = text.lines();
+    let root = PathBuf::from(lines.next()?);
+    let index = PathBuf::from(lines.next()?);
+    let objects = PathBuf::from(lines.next()?);
+    let tip = lines.next().filter(|s| git::commit(s))?.to_owned();
+    if lines.next().is_some() {
+        return None;
+    }
+    Some(Discovered {
+        root,
+        index,
+        objects,
+        tip,
+    })
+}
+
 impl Repository {
     pub(super) async fn open(project: &Path, own: &Path) -> Result<Self, Ending> {
         require_git(own).await?;
@@ -300,21 +358,14 @@ impl Repository {
         )
         .await
         .map_err(|_| no_commit())?;
-        let text = std::str::from_utf8(&output).map_err(|_| no_commit())?;
-        let mut lines = text.lines();
-        let root = PathBuf::from(lines.next().ok_or_else(no_commit)?);
-        let index = PathBuf::from(lines.next().ok_or_else(no_commit)?);
-        let objects = PathBuf::from(lines.next().ok_or_else(no_commit)?);
-        let tip = lines
-            .next()
-            .filter(|s| git::commit(s))
-            .ok_or_else(no_commit)?
-            .to_owned();
-        if lines.next().is_some()
-            || !root.is_absolute()
-            || !index.is_absolute()
-            || !objects.is_absolute()
-        {
+        let discovered = parse_discovery(&output).ok_or_else(no_commit)?;
+        let Discovered {
+            root,
+            index,
+            objects,
+            tip,
+        } = discovered;
+        if !root.is_absolute() || !index.is_absolute() || !objects.is_absolute() {
             return Err(no_commit());
         }
         // A work-tree root Git reports must resolve to a directory; a
