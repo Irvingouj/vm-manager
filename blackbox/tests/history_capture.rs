@@ -910,6 +910,20 @@ END $$;"#,
         ),
         "update after creating the empty multi-level partitions",
     );
+    let residual_touch = db.superuser().value(
+        "WITH RECURSIVE tree(oid) AS (
+           SELECT 'public.parts'::regclass::oid
+           UNION
+           SELECT i.inhrelid FROM pg_inherits i JOIN tree ON i.inhparent = tree.oid
+         )
+         SELECT count(*)::text FROM pg_trigger t JOIN tree ON t.tgrelid = tree.oid
+          WHERE NOT t.tgisinternal AND t.tgfoid = 'vm.capture_touch()'::regprocedure",
+    );
+    assert_eq!(
+        residual_touch.as_deref(),
+        Some("0"),
+        "expected no persistent vm.capture_touch trigger on parts or its partitions after the migration"
+    );
 }
 
 #[test]

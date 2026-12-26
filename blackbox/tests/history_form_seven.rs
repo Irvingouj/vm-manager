@@ -217,8 +217,8 @@ fn form_six_database_upgrades_to_current_form_with_include_payload() {
     });
 }
 
-// Form 7 -> current form startup upgrade: existing partitions gain the touch
-// trigger, and the strict partition audit is enabled.
+// Form 7 -> current form startup upgrade: the strict partition audit is
+// enabled, with no persistent touch trigger left outside a migration.
 
 #[test]
 fn form_seven_database_upgrades_to_current_form_with_partition_audit() {
@@ -269,15 +269,14 @@ fn form_seven_database_upgrades_to_current_form_with_partition_audit() {
         );
         assert!(
             outside_reports(&current, APP).is_empty(),
-            "installing the partition-touch trigger must not be reported as an outside change"
+            "the upgrade must not be reported as an outside change"
         );
         let triggers = capture_triggers(&db);
         assert!(
-            triggers.iter().any(|t| {
-                t.function.starts_with("vm.capture_touch")
-                    && (t.table == "parts" || t.table == "low")
-            }),
-            "expected the upgrade to install the platform partition-touch trigger on parts or its partition; got {triggers:#?}"
+            triggers
+                .iter()
+                .all(|t| !t.function.starts_with("vm.capture_touch")),
+            "expected no persistent partition-touch trigger after the upgrade; got {triggers:#?}"
         );
 
         let migration = "0001_create_and_write";
@@ -305,6 +304,13 @@ END $$;"#;
             "the refused Version must leave the database unchanged"
         );
         assert_eq!(history(&db), history_after_upgrade);
+        let triggers = capture_triggers(&db);
+        assert!(
+            triggers
+                .iter()
+                .all(|t| !t.function.starts_with("vm.capture_touch")),
+            "expected no partition-touch trigger left after the refused Version; got {triggers:#?}"
+        );
         assert_eq!(current.version_numbers(APP), vec![1]);
         assert_eq!(current.serving(&alice(), APP), 1);
     });
