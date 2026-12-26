@@ -248,7 +248,9 @@ CREATE INDEX IF NOT EXISTS update_pairs_statement ON vm.update_pairs (xid, depth
 -- current migration statement, staged by `vm.capture_touch()` and read by
 -- `vm.rewrite_after()` (blackbox/CONTRACT.md, rule `partition-capture`).
 CREATE UNLOGGED TABLE IF NOT EXISTS vm.partition_touches (
-    relid oid PRIMARY KEY
+    relid oid PRIMARY KEY,
+    schema_name text NOT NULL,
+    table_name text NOT NULL
 );
 
 -- Records that a row of the partition being changed was touched during a
@@ -266,8 +268,10 @@ BEGIN
     SELECT pg_catalog.pg_get_userbyid(c.relowner) INTO v_owner
       FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID;
     IF v_owner = SESSION_USER THEN
-        INSERT INTO vm.partition_touches (relid) VALUES (TG_RELID)
-        ON CONFLICT (relid) DO NOTHING;
+        INSERT INTO vm.partition_touches (relid, schema_name, table_name)
+        VALUES (TG_RELID, TG_TABLE_SCHEMA, TG_TABLE_NAME)
+        ON CONFLICT (relid) DO UPDATE
+        SET schema_name = excluded.schema_name, table_name = excluded.table_name;
     END IF;
     RETURN NULL;
 END
@@ -1653,8 +1657,10 @@ BEGIN
                                           WHERE m.inherits OPERATOR(pg_catalog.=) k.n) END
               FROM (SELECT vm.rewrite_inherits() AS n) k)
       INTO v_seen;
-    IF NOT v_seen THEN
-        DELETE FROM vm.partition_touches;
+    -- Touches are audited after every statement that wrote a partition,
+    -- even when the final catalog is as it was before the statement.
+    IF EXISTS (SELECT FROM vm.partition_touches) THEN
+        v_seen := true;
     END IF;
     RETURN v_seen;
 END
@@ -1695,6 +1701,7 @@ DECLARE
     v_new oid[] := '{}';
     v_attached oid[] := '{}';
     v_added_parts oid[] := '{}';
+    v_known_before oid[] := '{}';
     v_tops oid[] := '{}';
     v_table oid;
     v_child oid;
@@ -1710,6 +1717,14 @@ DECLARE
     v_stamp text;
 BEGIN
     PERFORM vm.rewrite_who(p_token);
+    -- Partitions that were already children before this statement: a
+    -- touch of one of them is an ordinary write to captured history. A
+    -- touch of any other partition is a partition the statement created
+    -- or attached, even if it detached or dropped it again before ending.
+    SELECT coalesce(pg_catalog.array_agg(DISTINCT k), '{}')
+      INTO v_known_before
+      FROM vm.rewrite_nodes r
+      CROSS JOIN LATERAL pg_catalog.unnest(r.kids) k;
     -- The tables with storage gone, as in `vm.rewrite_begin`; the
     -- partitioned ones below.
     DELETE FROM vm.rewrite_nodes r
@@ -1857,6 +1872,14 @@ BEGIN
             AND vm.partition_history(t.relid) <> ALL (v_tops))
         OR t.relid = ANY (v_added_parts)
      ORDER BY t.s, t.n;
+    RETURN QUERY
+    SELECT p.relid, p.schema_name, p.table_name, NULL::boolean AS read,
+           false AS rewrite_row, true AS new_partition, true AS touched,
+           false AS attached, false AS maybe_rows
+      FROM vm.partition_touches p
+     WHERE NOT p.relid = ANY (v_known_before)
+       AND NOT p.relid = ANY (v_added_parts)
+     ORDER BY p.schema_name, p.table_name;
     DELETE FROM vm.partition_touches;
     RETURN;
 END

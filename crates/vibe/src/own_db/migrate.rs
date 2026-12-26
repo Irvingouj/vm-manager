@@ -491,24 +491,22 @@ impl Statements<'_> {
             let Some(audit) = &row.audit else {
                 continue;
             };
+            // A touched partition is a statement that changed rows before
+            // capture was installed: even a standalone ATTACH is refused
+            // then. Only an untouched populated partition is exempt for a
+            // standalone ALTER TABLE ... ATTACH PARTITION that changes no
+            // row.
+            let touched = matches!(audit.effect, PartitionEffect::Touched);
+            if touched {
+                return Err(self.partition_capture(migration, statement, &row.table));
+            }
             if standalone {
                 continue;
             }
-            let touched = matches!(audit.effect, PartitionEffect::Touched);
-            let populated = !touched
-                && matches!(audit.rows, PartitionRows::Maybe)
+            let populated = matches!(audit.rows, PartitionRows::Maybe)
                 && self.partition_has_rows(migration, row.relid).await?;
-            if touched || populated {
-                let line = statement.description(migration);
-                let partition = format!("{}.{}", row.table.schema, row.table.name);
-                return Err(Problem::refused(
-                    migration,
-                    MigrationRule::PartitionCapture,
-                    format!(
-                        "{line} of the migration {} created or attached the partition {partition} and, in that same statement, changed its rows or brought populated rows into it before the platform had installed its capture: split the work into separate statements, making or attaching the partition in a statement that changes no row (for a populated table, a standalone ALTER TABLE ... ATTACH PARTITION), then write rows in later statements once capture is installed",
-                        migration.name
-                    ),
-                ));
+            if populated {
+                return Err(self.partition_capture(migration, statement, &row.table));
             }
         }
         let mut read = Vec::with_capacity(rows.len());
@@ -564,6 +562,24 @@ impl Statements<'_> {
                 .await?;
         }
         Ok(())
+    }
+
+    fn partition_capture(
+        &self,
+        migration: &Migration,
+        statement: &Statement<'_>,
+        partition: &TableName,
+    ) -> Problem {
+        let line = statement.description(migration);
+        let partition = format!("{}.{}", partition.schema, partition.name);
+        Problem::refused(
+            migration,
+            MigrationRule::PartitionCapture,
+            format!(
+                "{line} of the migration {} created or attached the partition {partition} and, in that same statement, changed its rows or brought populated rows into it before the platform had installed its capture: split the work into separate statements, making or attaching the partition in a statement that changes no row (for a populated table, a standalone ALTER TABLE ... ATTACH PARTITION), then write rows in later statements once capture is installed",
+                migration.name
+            ),
+        )
     }
 
     async fn partition_has_rows(&self, migration: &Migration, relid: u32) -> Result<bool, Problem> {
