@@ -11,6 +11,9 @@
 //! Change history. Hedy, in `staff` only, is refused at the platform before
 //! the Application page runs.
 
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
 use blackbox::Response;
 use blackbox::browser::Browser as HarnessBrowser;
 use blackbox::dashboard::form_body;
@@ -119,6 +122,53 @@ fn incident_notes(listed: &Value, incident_id: u64, context: &str) -> Vec<Value>
             panic!("{context}: expected incident {incident_id}'s notes an array, got {incident}")
         })
         .clone()
+}
+
+fn post_application_json(
+    site: &Site,
+    browser: &mut HarnessBrowser,
+    path: &str,
+    body: &Value,
+    expected_status: u16,
+    context: &str,
+) -> Value {
+    let url = application_url(site, path);
+    let request = browser
+        .request("POST", &url)
+        .header("accept", "application/json")
+        .json(body);
+    let response = browser.send(&url, &request);
+    assert_http_json_response(&response, expected_status, context);
+    response.json()
+}
+
+struct SeededNote {
+    incident: u64,
+    id: u64,
+    body: String,
+}
+
+fn create_seeded_note(
+    site: &Site,
+    browser: &mut HarnessBrowser,
+    incident: u64,
+    body: &str,
+    context: &str,
+) -> SeededNote {
+    let answer = post_application_json(
+        site,
+        browser,
+        "/notes",
+        &json!({ "incidentId": incident, "body": body }),
+        201,
+        context,
+    );
+    let id = reference::assert_returned_note(&answer, body, context);
+    SeededNote {
+        incident,
+        id,
+        body: body.to_owned(),
+    }
 }
 
 fn deploy_reference_application() -> Setup {
@@ -1025,5 +1075,605 @@ fn duplicate_form_fields_are_refused_before_writing() {
             history, before_history,
             "{context}: expected the refused form to change no note history"
         );
+    }
+}
+
+#[test]
+fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
+    firefox::required();
+    let setup = deploy_reference_application();
+
+    // Seed through the Application's real JSON routes with an OIDC-signed
+    // browser. Incident 3's notes are created first, so note id order alone
+    // would put them ahead of incident 1's; the page must order incident
+    // then note id.
+    let seed_started = Instant::now();
+    let mut seeder = setup.site.at.browser_as(GRACE);
+    let landing = seeder.navigate(&application_url(&setup.site, "/incidents"));
+    let landed = landing
+        .last()
+        .unwrap_or_else(|| panic!("expected the seeding browser to land on /incidents"));
+    assert_eq!(
+        landed.url,
+        application_url(&setup.site, "/incidents"),
+        "expected the seeding browser to sign in and land on /incidents\n{}",
+        landed.response.describe()
+    );
+    assert_http_json_response(
+        &landed.response,
+        200,
+        "the seeding browser's sign-in to incident-board",
+    );
+
+    let seed_token = token();
+    let mut seeded: Vec<SeededNote> = Vec::with_capacity(101);
+    for index in 0..50 {
+        let body = format!("incident 3 note {index:02} {seed_token}");
+        let note = create_seeded_note(
+            &setup.site,
+            &mut seeder,
+            3,
+            &body,
+            "creating an incident 3 note",
+        );
+        seeded.push(note);
+    }
+    for index in 0..51 {
+        let body = format!("incident 1 note {index:02} {seed_token}");
+        let note = create_seeded_note(
+            &setup.site,
+            &mut seeder,
+            1,
+            &body,
+            "creating an incident 1 note",
+        );
+        seeded.push(note);
+    }
+    assert_eq!(seeded.len(), 101, "expected 101 seeded notes");
+    assert_eq!(
+        seeded.iter().filter(|note| note.incident == 1).count(),
+        51,
+        "expected 51 seeded notes on incident 1"
+    );
+    assert_eq!(
+        seeded.iter().filter(|note| note.incident == 3).count(),
+        50,
+        "expected 50 seeded notes on incident 3"
+    );
+
+    let history_note_id = seeded
+        .iter()
+        .find(|note| note.incident == 1)
+        .unwrap_or_else(|| panic!("expected an incident 1 note to hold the long history"))
+        .id;
+    let initial_history_body = seeded
+        .iter()
+        .find(|note| note.id == history_note_id)
+        .unwrap_or_else(|| panic!("expected the history note among the seeded notes"))
+        .body
+        .clone();
+    let mut history_bodies = vec![initial_history_body];
+    for step in 1..=11 {
+        let body = format!("incident 1 note history edit {step:02} {seed_token}");
+        let updated = post_application_json(
+            &setup.site,
+            &mut seeder,
+            &format!("/notes/{history_note_id}"),
+            &json!({ "body": body.as_str() }),
+            200,
+            "updating the note with more than ten changes",
+        );
+        assert_eq!(
+            updated["id"],
+            json!(history_note_id),
+            "expected the updated note to keep its id, got {updated}"
+        );
+        assert_eq!(
+            updated["body"],
+            json!(body),
+            "expected the updated note body, got {updated}"
+        );
+        history_bodies.push(body.clone());
+        let note = seeded
+            .iter_mut()
+            .find(|note| note.id == history_note_id)
+            .unwrap_or_else(|| panic!("expected the history note among the seeded notes"));
+        note.body = body;
+    }
+    assert_eq!(
+        history_bodies.len(),
+        12,
+        "expected the history note to have an insert and eleven updates"
+    );
+    let seed_duration = seed_started.elapsed();
+    eprintln!(
+        "reference-board bounds seed: 101 notes (51 incident 1, 50 incident 3) and 11 updates in {seed_duration:?}"
+    );
+
+    let mut ordered: Vec<&SeededNote> = seeded.iter().collect();
+    ordered.sort_by_key(|note| (note.incident, note.id));
+    assert_eq!(ordered.len(), 101, "expected 101 notes in page order");
+    let displayed = &ordered[..100];
+    let omitted = ordered[100];
+    assert_eq!(
+        omitted.incident, 3,
+        "expected the omitted 101st note to be incident 3's last note"
+    );
+
+    // Load the real rendered board as Grace in Firefox.
+    let page_started = Instant::now();
+    let mut browser = setup.site.browser(&[reference::APPLICATION]);
+    browser.navigate(&setup.site.application(reference::APPLICATION, "/"));
+    choose_at_provider(&mut browser, setup.site.provider(), GRACE);
+    let landed = browser.wait_for_page("incident-board's page after Grace signs in", |url| {
+        on_site(url, &setup.site, reference::APPLICATION)
+    });
+    assert_eq!(
+        landed,
+        setup.site.application(reference::APPLICATION, "/"),
+        "expected Grace to land on incident-board's `/`\n{}",
+        browser.describe()
+    );
+    assert_eq!(
+        browser.status(),
+        Some(200),
+        "expected the bounded board with `200`\n{}",
+        browser.describe()
+    );
+    assert_eq!(
+        browser.script("return document.contentType;", &[]),
+        json!("text/html"),
+        "expected the bounded board to be an HTML page\n{}",
+        browser.describe()
+    );
+
+    // Identify this page request from the program's `request` record.
+    let page_record =
+        setup
+            .site
+            .at
+            .vm
+            .wait_for_record("the incident-board page request record", |record| {
+                record["event"] == "request"
+                    && record["application"] == json!(reference::APPLICATION)
+                    && record["method"] == json!("GET")
+                    && record["path"] == json!("/")
+                    && record["user"] == json!(GRACE)
+                    && record["status"] == json!(200)
+            });
+    let page_request_id = page_record["request"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected the page request id in {page_record}"))
+        .to_owned();
+    let page_duration = page_started.elapsed();
+    eprintln!("reference-board bounds page: loaded request {page_request_id} in {page_duration:?}");
+
+    // Exactly 100 notes shown, in incident then note id order; the 101st is omitted.
+    let shown = browser.script(
+        r#"return Array.from(document.querySelectorAll('[data-vm-note]')).map((note) => {
+            const section = note.closest('[data-vm-incident]');
+            return {
+                incident: section ? Number(section.getAttribute('data-vm-incident')) : null,
+                id: Number(note.getAttribute('data-vm-note')),
+                text: note.innerText
+            };
+        });"#,
+        &[],
+    );
+    let shown = shown
+        .as_array()
+        .unwrap_or_else(|| panic!("expected the page's shown notes as an array, got {shown}"));
+    assert_eq!(
+        shown.len(),
+        100,
+        "expected exactly 100 displayed notes, got {}\n{}",
+        shown.len(),
+        browser.describe()
+    );
+    for (index, expected) in displayed.iter().enumerate() {
+        let item = shown
+            .get(index)
+            .unwrap_or_else(|| panic!("expected a displayed note at index {index}"));
+        assert_eq!(
+            item["incident"].as_u64(),
+            Some(expected.incident),
+            "expected note {index} to be on incident {}, got {item}",
+            expected.incident
+        );
+        assert_eq!(
+            item["id"].as_u64(),
+            Some(expected.id),
+            "expected note {index} to be note {}, got {item}",
+            expected.id
+        );
+        let visible = item["text"].as_str().unwrap_or_default();
+        assert!(
+            visible.contains(&expected.body),
+            "expected displayed note {} on incident {} to show its body {:?}, got {visible:?}",
+            expected.id,
+            expected.incident,
+            expected.body
+        );
+    }
+    assert_eq!(
+        browser
+            .find_all(&format!("{INCIDENT_ONE} [data-vm-note]"))
+            .len(),
+        51,
+        "expected all 51 incident 1 notes shown\n{}",
+        browser.describe()
+    );
+    assert_eq!(
+        browser
+            .find_all(&format!("{INCIDENT_THREE} [data-vm-note]"))
+            .len(),
+        49,
+        "expected 49 of incident 3's 50 notes shown\n{}",
+        browser.describe()
+    );
+    let omitted_selector = format!("[data-vm-note=\"{}\"]", omitted.id);
+    assert!(
+        browser.find(&omitted_selector).is_none(),
+        "expected the omitted 101st note {} absent from the DOM\n{}",
+        omitted.id,
+        browser.describe()
+    );
+    let page_text = browser.text();
+    assert!(
+        !page_text.contains(&omitted.body),
+        "expected the omitted 101st note's body absent from the rendered page\n{}",
+        browser.describe()
+    );
+    assert!(
+        !browser.source().contains(&omitted.body),
+        "expected the omitted 101st note not to reach the page source"
+    );
+    assert!(
+        page_text
+            .to_lowercase()
+            .contains("further notes are omitted"),
+        "expected the rendered page to disclose that further notes are omitted\n--- page text ---\n{page_text}"
+    );
+
+    // The long note shows its 10 newest changes newest first, discloses
+    // older changes omitted, and attributes its author to Grace.
+    let history_note_css = note_selector(&history_note_id.to_string());
+    let author = browser.the(&format!("{history_note_css} [data-vm-note-author]"));
+    let author_text = browser.text_of(&author);
+    assert_eq!(
+        author_text.trim(),
+        GRACE,
+        "expected the edited note's author to be Grace\n{}",
+        browser.describe()
+    );
+    assert_ne!(
+        author_text.trim(),
+        "Unknown",
+        "expected the edited note's author not to be Unknown\n{}",
+        browser.describe()
+    );
+    let history_note = browser.the(&history_note_css);
+    assert!(
+        browser.text_of(&history_note).contains(
+            history_bodies
+                .last()
+                .unwrap_or_else(|| panic!("expected a newest history body"))
+        ),
+        "expected the edited note to show its newest body\n{}",
+        browser.describe()
+    );
+    let details_selector = format!("{history_note_css} details[data-vm-history]");
+    let details = browser.the(&details_selector);
+    let summaries = browser.find_within(&details, "summary");
+    assert_eq!(
+        summaries.len(),
+        1,
+        "expected the note history details to have one summary\n{}",
+        browser.describe()
+    );
+    if browser.attribute(&details, "open").is_none() {
+        browser.click(&summaries[0]);
+    }
+    browser.wait_for("the note history details to open", Duration::from_secs(10), |browser| {
+        browser
+            .script(
+                "const d = document.querySelector(arguments[0]); return d ? d.open === true : false;",
+                &[json!(details_selector)],
+            )
+            .as_bool()
+            .filter(|open| *open)
+    });
+    let history_items = browser.script(
+        "const d = document.querySelector(arguments[0]); return d ? Array.from(d.querySelectorAll('li')).map((item) => item.innerText) : null;",
+        &[json!(details_selector)],
+    );
+    let history_items = history_items
+        .as_array()
+        .unwrap_or_else(|| panic!("expected the opened note history items, got {history_items}"));
+    assert_eq!(
+        history_items.len(),
+        10,
+        "expected at most the 10 newest changes rendered for the long note, got {}\n{}",
+        history_items.len(),
+        browser.describe()
+    );
+    for (index, item) in history_items.iter().enumerate() {
+        let text = item.as_str().unwrap_or_default();
+        let newest = &history_bodies[11 - index];
+        let previous = &history_bodies[10 - index];
+        assert!(
+            text.contains(newest),
+            "expected history item {index} to show the new body {newest:?}, got {text:?}"
+        );
+        assert!(
+            text.contains(previous),
+            "expected history item {index} to show the previous body {previous:?}, got {text:?}"
+        );
+    }
+    let history_text = history_items
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !history_text.to_lowercase().contains("insert"),
+        "expected the oldest insert change to be omitted from the rendered history, got {history_text:?}"
+    );
+    assert!(
+        !history_text.contains(&history_bodies[0]),
+        "expected the oldest body only in an omitted change not to show in the rendered history, got {history_text:?}"
+    );
+    let open_text = browser.text();
+    assert!(
+        open_text
+            .to_lowercase()
+            .contains("older changes are omitted"),
+        "expected the opened history to disclose that older changes are omitted\n--- page text ---\n{open_text}"
+    );
+    assert!(
+        !open_text.contains(&history_bodies[0]),
+        "expected the omitted oldest change's body absent from the rendered page, got it in\n{open_text}"
+    );
+
+    // The Operation log attributes exactly 100 own-database `history` reads
+    // to this page request: one per displayed note, one row each except
+    // the long note's sentinel-bounded 11 rows; none for the omitted note.
+    let admin = setup.site.credential_for(ADA);
+    let log_response = bearer(
+        &setup.site.at.vm,
+        &format!(
+            "/v1/operation-log?application={}&limit=1000",
+            reference::APPLICATION
+        ),
+        &admin,
+    )
+    .send();
+    assert_eq!(
+        log_response.status,
+        200,
+        "expected Ada to read the Operation log with `200`\n{}",
+        log_response.describe()
+    );
+    let log = log_response.json();
+    assert!(
+        log["earlier"].is_null(),
+        "expected one Operation log page to hold the whole incident-board log: {log}"
+    );
+    let entries = log["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected Operation log entries an array, got {log}"));
+    let page_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["request"].as_str() == Some(page_request_id.as_str()))
+        .collect();
+    assert_eq!(
+        page_entries.len(),
+        102,
+        "expected the page request to log one shared read, one own notes read and 100 history reads, got {}:\n{}",
+        page_entries.len(),
+        page_entries
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let history_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["operation"].as_str() == Some("history"))
+        .collect();
+    assert_eq!(
+        history_entries.len(),
+        100,
+        "expected exactly 100 history operations in the whole Operation log, got {}:\n{}",
+        history_entries.len(),
+        history_entries
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for entry in &history_entries {
+        assert_eq!(
+            entry["request"].as_str(),
+            Some(page_request_id.as_str()),
+            "expected the history read attributed to the page request {page_request_id:?}, got {entry}"
+        );
+        assert_eq!(
+            entry["operation"],
+            json!("history"),
+            "expected operation `history`, got {entry}"
+        );
+        assert!(
+            entry["resource"].is_null(),
+            "expected `resource` null for an own-database read, got {entry}"
+        );
+        assert_eq!(
+            entry["own_database"],
+            json!(true),
+            "expected `own_database` true, got {entry}"
+        );
+        assert_eq!(
+            entry["actor"],
+            json!("user"),
+            "expected `actor` user, got {entry}"
+        );
+        assert_eq!(
+            entry["user"],
+            json!(GRACE),
+            "expected the read attributed to Grace, got {entry}"
+        );
+        assert_eq!(
+            entry["application"],
+            json!(reference::APPLICATION),
+            "expected the read attributed to incident-board, got {entry}"
+        );
+        assert_eq!(
+            entry["outcome"],
+            json!("allowed"),
+            "expected an allowed history read, got {entry}"
+        );
+        assert!(
+            entry["reason"].is_null() && entry["error"].is_null(),
+            "expected no refusal reason or error on an allowed history read, got {entry}"
+        );
+        assert_eq!(
+            entry["statement"],
+            json!("history \"public\".\"notes\""),
+            "expected the history statement of the notes table, got {entry}"
+        );
+    }
+    let mut rows: Vec<u64> = history_entries
+        .iter()
+        .map(|entry| {
+            entry["rows"].as_u64().unwrap_or_else(|| {
+                panic!("expected the history read's number of rows, got {entry}")
+            })
+        })
+        .collect();
+    rows.sort_unstable();
+    let mut expected_rows = vec![1_u64; 99];
+    expected_rows.push(11);
+    assert_eq!(
+        rows, expected_rows,
+        "expected one row for each of the 99 single-change notes and 11 rows (10 + sentinel) for the long note, proving the omitted 101st note got no history read"
+    );
+
+    // The JSON routes remain unbounded: all 101 notes and all 12 changes.
+    let listed = get_application_json(
+        &setup.site,
+        &mut seeder,
+        "/incidents",
+        "GET /incidents after seeding 101 notes",
+    );
+    let incidents =
+        reference::assert_incidents_body(&listed, "GET /incidents after seeding 101 notes");
+    let ids: Vec<u64> = incidents
+        .iter()
+        .filter_map(|incident| incident["id"].as_u64())
+        .collect();
+    assert_eq!(
+        ids,
+        [1, 3],
+        "expected the two open incidents in JSON order, got {listed}"
+    );
+    let incident_one_notes = incident_notes(&listed, 1, "GET /incidents after seeding");
+    let incident_three_notes = incident_notes(&listed, 3, "GET /incidents after seeding");
+    assert_eq!(
+        incident_one_notes.len(),
+        51,
+        "expected JSON /incidents to list all 51 incident 1 notes, got {listed}"
+    );
+    assert_eq!(
+        incident_three_notes.len(),
+        50,
+        "expected JSON /incidents to list all 50 incident 3 notes, got {listed}"
+    );
+    for (incident, notes) in [(1, &incident_one_notes), (3, &incident_three_notes)] {
+        let mut listed_notes = BTreeMap::new();
+        for note in notes {
+            reference::assert_note(note, "GET /incidents after seeding");
+            let id = note["id"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("expected a note id in {note}"));
+            let body = note["body"]
+                .as_str()
+                .unwrap_or_else(|| panic!("expected a note body in {note}"))
+                .to_owned();
+            assert!(
+                listed_notes.insert(id, body).is_none(),
+                "expected note id {id} once on incident {incident}, got {listed}"
+            );
+        }
+        let expected: BTreeMap<u64, String> = seeded
+            .iter()
+            .filter(|note| note.incident == incident)
+            .map(|note| (note.id, note.body.clone()))
+            .collect();
+        assert_eq!(
+            listed_notes, expected,
+            "expected JSON /incidents to hold every incident {incident} note and body, got {listed}"
+        );
+    }
+
+    let history = get_application_json(
+        &setup.site,
+        &mut seeder,
+        &format!("/notes/{history_note_id}/history"),
+        "GET /notes/<id>/history for the long note",
+    );
+    let changes = history
+        .as_array()
+        .unwrap_or_else(|| panic!("expected the note history as an array, got {history}"));
+    assert_eq!(
+        changes.len(),
+        12,
+        "expected JSON note history to keep all 12 changes, got {changes:#?}"
+    );
+    for (index, change) in changes.iter().enumerate() {
+        let chronological = 11 - index;
+        let kind = if chronological == 0 {
+            "insert"
+        } else {
+            "update"
+        };
+        assert_eq!(
+            change["kind"],
+            json!(kind),
+            "expected change {index} to be {kind}, got {change}"
+        );
+        assert_eq!(
+            change["userId"],
+            json!(GRACE),
+            "expected change {index} attributed to Grace, got {change}"
+        );
+        assert_eq!(
+            change["application"],
+            json!(reference::APPLICATION),
+            "expected change {index} of incident-board, got {change}"
+        );
+        assert_eq!(
+            change["actor"],
+            json!("user"),
+            "expected change {index} made by the user actor, got {change}"
+        );
+        assert_eq!(
+            change["new"]["body"],
+            json!(history_bodies[chronological]),
+            "expected change {index} to record new body {:?}, got {change}",
+            history_bodies[chronological]
+        );
+        if chronological == 0 {
+            assert!(
+                change["old"].is_null(),
+                "expected the insert change to have no old row, got {change}"
+            );
+        } else {
+            assert_eq!(
+                change["old"]["body"],
+                json!(history_bodies[chronological - 1]),
+                "expected change {index} to record old body {:?}, got {change}",
+                history_bodies[chronological - 1]
+            );
+        }
     }
 }
