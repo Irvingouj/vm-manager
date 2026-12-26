@@ -1,4 +1,4 @@
-> **Follow-up (2026-12-26):** [history-session-reset.md](../history-session-reset.md) replaces the product's `DISCARD ALL` reset with the same session cleanup without `DISCARD PLANS`. In a same-host comparison the first `vm.attached` on a reused backend fell from 95.5/112.5 to 41.2/56.4 µs (0/24 holders); the measurements below are the earlier study at c85fde1e, still above the 30 µs budget.
+> **Follow-up (2026-12-26):** [history-session-reset.md](../history-session-reset.md) keeps `DISCARD ALL` on shared Resource pools and uses the same session cleanup without `DISCARD PLANS` only on own-database runtime pools. In the earlier same-host function-call comparison the first `vm.attached` on a reused backend fell from 95.5/112.5 to 41.2/56.4 µs (0/24 holders); the new end-to-end comparison, including reset and server work, keeps the selective reset only where own-database plans measured a benefit. The measurements below are the earlier study at c85fde1e, still above the 30 µs budget.
 >
 # Session and plan-cache costs for single-row Change history updates
 
