@@ -22,7 +22,8 @@
 //! `GetThreadTimes`. That clock advances in scheduler ticks (about 15.6 ms by
 //! default), so a turn overshoots by one tick plus one watchdog tick at most.
 //!
-//! Elsewhere such a turn runs until the wall clock stops it.
+//! Elsewhere the thread CPU clock is unavailable, so a configured nonzero
+//! budget starts terminated and the request is refused before running code.
 //!
 //! Wall-clock time alone does not catch a worker that computes without
 //! waiting on I/O: crypto mining, an expensive regex, a tight loop.
@@ -56,31 +57,62 @@ pub struct CpuEnforcer {
     turn_started: Cell<Option<Duration>>,
     terminated: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
-    timer: linux::Timer,
+    timer: Option<linux::Timer>,
     #[cfg(any(target_os = "macos", windows))]
-    target: watchdog::Target,
+    target: Option<watchdog::Target>,
 }
 
 impl CpuEnforcer {
     /// The CPU budget of `request` on the isolate of `turn`. None when
-    /// `timeout_ms` is 0, or when the platform has no thread CPU clock.
+    /// `timeout_ms` is 0, which disables the limit. With a nonzero budget, a
+    /// clock or Linux timer that cannot be set up starts terminated, so every
+    /// caller refuses before evaluating Application code
+    /// (blackbox/CONTRACT.md, "Initial CPU guard setup failures").
     pub fn new(turn: Arc<Turn>, request: u64, timeout_ms: u64) -> Option<Self> {
         if timeout_ms == 0 {
             return None;
         }
 
-        get_thread_cpu_time()?;
+        let clock_readable = get_thread_cpu_time().is_some();
+        if !clock_readable {
+            tracing::error!(
+                "CPU limit unavailable for request #{request}: the thread CPU clock could not be read; the request stops"
+            );
+        }
 
         let terminated = Arc::new(AtomicBool::new(false));
 
         #[cfg(target_os = "linux")]
-        let timer = linux::Timer::new(turn, request, Arc::clone(&terminated))?;
+        let timer = if clock_readable {
+            linux::Timer::new(turn, request, Arc::clone(&terminated))
+        } else {
+            None
+        };
 
         #[cfg(any(target_os = "macos", windows))]
-        let target = watchdog::Target::new(turn, request, Arc::clone(&terminated));
+        let target = if clock_readable {
+            Some(watchdog::Target::new(
+                turn,
+                request,
+                Arc::clone(&terminated),
+            ))
+        } else {
+            None
+        };
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = (turn, request);
+
+        #[cfg(target_os = "linux")]
+        let ready = timer.is_some();
+        #[cfg(any(target_os = "macos", windows))]
+        let ready = target.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let ready = clock_readable;
+
+        if !ready {
+            terminated.store(true, Ordering::SeqCst);
+        }
 
         let budget = Duration::from_millis(timeout_ms);
 
@@ -101,21 +133,27 @@ impl CpuEnforcer {
         self.turn_started.set(get_thread_cpu_time());
 
         #[cfg(target_os = "linux")]
-        self.timer.arm(self.remaining.get());
+        if let Some(timer) = &self.timer {
+            timer.arm(self.remaining.get());
+        }
 
         #[cfg(any(target_os = "macos", windows))]
-        if let Some(started) = self.turn_started.get() {
-            watchdog::arm(&self.target, started, self.remaining.get());
+        if let (Some(target), Some(started)) = (self.target.as_ref(), self.turn_started.get()) {
+            watchdog::arm(target, started, self.remaining.get());
         }
     }
 
     /// Takes the CPU time of the turn from the budget.
     pub fn end_turn(&self) {
         #[cfg(target_os = "linux")]
-        self.timer.disarm();
+        if let Some(timer) = &self.timer {
+            timer.disarm();
+        }
 
         #[cfg(any(target_os = "macos", windows))]
-        watchdog::disarm();
+        if self.target.is_some() {
+            watchdog::disarm();
+        }
 
         let (Some(started), Some(now)) = (self.turn_started.take(), get_thread_cpu_time()) else {
             return;

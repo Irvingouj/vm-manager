@@ -931,3 +931,21 @@ interval (`GIVE_BACK_EVERY`, chosen by the agent) at each dispatch. Its
 running when another trim is due, the task retries at the next tick.
 `blackbox/tests/limits_calls_waiting_hostile.rs` checks resident memory after
 repeated bursts of calls.
+
+### Patch 65: a CPU limit whose guard cannot be set up refuses before code runs
+
+CONTRACT.md, "Initial CPU guard setup failures (chosen by the agent)": a
+configured nonzero CPU limit requires the runtime to establish its CPU guard
+before evaluating Application code, and an unreadable initial thread CPU clock
+(on any platform) or a Linux `timer_create` failure refuses the attempt as
+`CpuTimeLimit` before any Application code runs. Before, `CpuEnforcer::new`
+answered `None` when `get_thread_cpu_time()` returned `None` or Linux
+`timer_create` failed, the same as a zero budget, so the request ran with no
+CPU limit. An unavailable watchdog on macOS and Windows already started
+terminated.
+
+| File | Change |
+|---|---|
+| `src/security/cpu_enforcer.rs` (`CpuEnforcer::new`, `begin_turn`, `end_turn`, fields `timer` and `target`) | Only `timeout_ms == 0` returns `None`; it still returns before any clock or timer setup, so a zero budget remains disabled and is never turned into `CpuTimeLimit`. With a nonzero budget, the initial thread CPU clock is read first: if it cannot be read, or Linux cannot create the POSIX CPU timer, the enforcer is returned terminated (with no timer or watchdog target) and logs the failure. Every consumer checks `was_terminated()` and refuses as `TerminationReason::CpuTimeLimit` before evaluating Application code, both for ordinary requests and Version loads. When setup succeeds, normal CPU accounting is unchanged. Mid-turn sampling and read failures are out of scope and unchanged. |
+
+Held by `blackbox/tests/cpu_guard_setup.rs`.
