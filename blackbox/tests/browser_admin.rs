@@ -85,7 +85,7 @@ fn graces_board(site: &Site, resource: &str, access: &str) -> String {
             .send()
     };
     post("/v1/applications", &json!({ "name": APP })).expect_status(201);
-    let body = blackbox::source::attach_bearer(
+    let body = blackbox::source::verified_version_body_bearer(
         &site.at.vm,
         &credential,
         APP,
@@ -1153,7 +1153,7 @@ fn a_platform_administrator_makes_a_group_of_the_platform_and_its_members_come_a
     )
     .expect_status(201);
     post("/v1/applications", &json!({ "name": GROUP_APP })).expect_status(201);
-    let body = blackbox::source::attach_bearer(
+    let body = blackbox::source::verified_version_body_bearer(
         &site.at.vm,
         admin,
         GROUP_APP,

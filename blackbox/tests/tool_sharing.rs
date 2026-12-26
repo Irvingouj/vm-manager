@@ -486,7 +486,7 @@ fn with_oidc_an_email_shows_as_the_person_and_an_id_never_seen_is_said_so() {
         .json(&json!({ "name": APP }))
         .send()
         .expect_status(201);
-    let body = blackbox::source::attach_bearer(
+    let body = blackbox::source::verified_version_body_bearer(
         &at.vm,
         &ada_credential,
         APP,

@@ -275,7 +275,7 @@ fn application_commands_link_to_the_application_and_keep_json_hostnames() {
     let host = format!("board.{DOMAIN}");
     let api = vm.api_as(&alice());
     assert_eq!(api.application("board")["address"], host);
-    api.send_bundle("board", &marked_bundle("two"))
+    api.send_bundle_verified("board", &marked_bundle("two"))
         .expect_status(201);
     for command in ["show", "versions"] {
         let json = through_the_front(&machine, &behind, &[command, "board", "--json"]);

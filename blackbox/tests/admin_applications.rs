@@ -26,7 +26,7 @@ fn create(vm: &Vm, name: &str, version: bool) {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application(name).expect_status(201);
     if version {
-        api.send_bundle(name, &fixture_bundle("honest.js"))
+        api.send_bundle_verified(name, &fixture_bundle("honest.js"))
             .expect_status(201);
     }
 }
@@ -112,12 +112,12 @@ fn each_member_says_what_the_contract_says() {
         &json!({ "name": "board", "description": "Where incidents are triaged" }),
     )
     .expect_status(201);
-    api.send_version(
+    api.send_version_verified(
         "board",
         &version_body_declaring(&marked_bundle("v1"), &[("devops", "read")]),
     )
     .expect_status(201);
-    api.send_version(
+    api.send_version_verified(
         "board",
         &version_body_declaring(&marked_bundle("v2"), &[("devops", "write"), ("hr", "read")]),
     )
@@ -181,7 +181,7 @@ fn at_most_200_declared_resources_are_listed_and_declared_more_counts_the_rest()
     api.create_application("wide").expect_status(201);
     let names: Vec<String> = (0..203).rev().map(|i| format!("r{i:03}")).collect();
     let declared: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "read")).collect();
-    api.send_version(
+    api.send_version_verified(
         "wide",
         &version_body_declaring(&fixture_bundle("honest.js"), &declared),
     )

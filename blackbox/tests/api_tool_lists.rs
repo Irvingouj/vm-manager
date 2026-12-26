@@ -168,13 +168,13 @@ fn get_applications_lists_those_the_user_contributes_to_by_name() {
         .expect_status(201);
     as_alice.create_application("alpha-tool").expect_status(201);
     as_alice
-        .send_bundle(
+        .send_bundle_verified(
             "zeta-board",
             "globalThis.default = { fetch() { return new Response(\"ok\"); } };",
         )
         .expect_status(201);
     as_alice
-        .send_bundle(
+        .send_bundle_verified(
             "zeta-board",
             "globalThis.default = { fetch() { return new Response(\"ok\"); } };",
         )

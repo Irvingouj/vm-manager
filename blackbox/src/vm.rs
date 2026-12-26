@@ -544,7 +544,11 @@ impl Vm {
         if !crate::history_earlier::earlier_program_chosen() {
             api.share_with_everyone(name);
         }
-        let sent = api.send_version(name, &version_body(bundle));
+        let sent = if crate::history_earlier::earlier_program_chosen() {
+            api.send_version_raw(name, &version_body(bundle))
+        } else {
+            api.send_version_verified(name, &version_body(bundle))
+        };
         if sent.status != 201 {
             self.fail(&format!(
                 "expected `201` sending the fixture Application {name:?}'s bundle as a Version, got\n{}",

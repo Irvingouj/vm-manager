@@ -325,7 +325,7 @@ pub fn records_holding(vm: &Vm, text: &str) -> Vec<String> {
 /// `history`, ...) and [`history_standard`]; returns its own database.
 pub fn install_transactions(own: &Own, name: &str) -> OwnDatabase {
     own.create(name);
-    let sent = own.send_body(
+    let sent = own.send_body_verified(
         name,
         &version_body_with_migrations(
             &fixture_bundle(crate::transactions::FIXTURE),

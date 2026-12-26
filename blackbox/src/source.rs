@@ -1,11 +1,13 @@
 //! Verified hosted Git source for Version fixtures (CONTRACT.md, "Every new
 //! Version requires verified source", product decision #202).
 //!
-//! An ordinary test submits Versions through [`crate::Api::send_version`] with
-//! a body that names a bundle, Declared access and a commit. Since #202 every
-//! new Version also needs the Application's id and a receipt from a recorded
-//! built-in Git push for that Application, commit and signed-in User. This
-//! module supplies that source honestly, through the real source API:
+//! An ordinary test submits Versions through the explicit
+//! [`crate::Api::send_version_verified`] (or an explicit verified body built
+//! by [`verified_version_body`]) with a body that names a bundle, Declared
+//! access and a fixture commit. Since #202 every new Version also needs the
+//! Application's id and a receipt from a recorded built-in Git push for that
+//! Application, commit and signed-in User. This module supplies that source
+//! honestly, through the real source API:
 //!
 //! - [`FIXTURE_COMMITS`] are fifteen real commits in one linear history,
 //!   carried by the precomputed per-commit reachable-history packs in
@@ -14,19 +16,22 @@
 //!   posts that commit's pack and commit to
 //!   `POST /v1/applications/<name>/source` with a fresh request id, and
 //!   returns the server's receipt;
-//! - a receipt is cached per (platform database, Application name and id,
-//!   User, commit), because a receipt stays valid for further Version
-//!   submissions with the same facts. A deleted and recreated Application has
-//!   a new id, so the key misses and the fixture publishes to the new
-//!   repository.
+//! - a receipt is cached on the rig [`crate::Platform`] (shared by its Vm
+//!   restarts, gone when the platform is dropped), keyed by (Application name
+//!   and immutable id, User, commit), because a receipt stays valid for
+//!   further Version submissions with the same facts. A deleted and recreated
+//!   Application has a new id, so the key misses and the fixture publishes to
+//!   the new repository.
 //!
 //! Tests whose subject is a malformed, legacy or mismatched submission use
-//! [`crate::Api::send_version_raw`] (or `post_raw`) and never reach this
-//! module.
+//! [`crate::Api::send_version_raw`], `Own::send_body_raw` or `post_raw` and
+//! never reach this module. The verified helpers require an ordinary fixture
+//! body and fail loudly on a malformed one instead of guessing.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -91,26 +96,94 @@ fn fixture_pack(commit: &str) -> &'static str {
     pack
 }
 
-/// A cached server receipt for one Application identity, User and commit.
-#[derive(Clone)]
-struct CachedReceipt {
-    application_id: i64,
-    receipt: String,
+/// A receipt cached for one Application identity, User and commit.
+fn cache_key(application: &str, application_id: i64, user_key: &str, commit: &str) -> CacheKey {
+    CacheKey {
+        application: application.to_owned(),
+        application_id,
+        user: user_key.to_owned(),
+        commit: commit.to_owned(),
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
-    platform: String,
+struct CacheKey {
     application: String,
     application_id: i64,
     user: String,
     commit: String,
 }
 
-/// A process-wide serialization and cache of fixture source publications.
-fn cache() -> &'static Mutex<HashMap<Key, CachedReceipt>> {
-    static CACHE: OnceLock<Mutex<HashMap<Key, CachedReceipt>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// The receipt cache belongs to one rig platform and vanishes with it.
+///
+/// The receipt map holds at most [`MAX_SOURCE_RECEIPTS`] entries. Once full,
+/// existing entries keep being reused; a new key's receipt is returned to its
+/// caller but not cached, so that key publishes again next time. The per-key
+/// lock table keeps only live locks (pruned when no caller holds one) and at
+/// most [`MAX_SOURCE_KEY_LOCKS`] live keys; further concurrent keys share the
+/// overflow lock so same-key callers still serialize.
+pub struct SourceCache {
+    receipts: Mutex<HashMap<CacheKey, String>>,
+    key_locks: Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>,
+    overflow_lock: Arc<Mutex<()>>,
+}
+
+/// Most receipts kept for one platform. A capacity-bound test fixture uses
+/// a handful of keys per Application; excess keys simply are not cached.
+const MAX_SOURCE_RECEIPTS: usize = 256;
+
+/// Most live per-key publication locks for one platform. Concurrent test
+/// workers normally number well below this; excess keys serialize through
+/// one shared lock.
+const MAX_SOURCE_KEY_LOCKS: usize = 128;
+
+/// How long a fixture source publication waits out the installation's
+/// bounded Git-worker busy refusal (`503 unavailable`).
+const SOURCE_PUBLICATION_WAIT: Duration = Duration::from_secs(20);
+
+impl SourceCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            receipts: Mutex::new(HashMap::new()),
+            key_locks: Mutex::new(HashMap::new()),
+            overflow_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn receipt(&self, key: &CacheKey) -> Option<String> {
+        self.receipts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    fn store_receipt(&self, key: CacheKey, receipt: String) {
+        let mut receipts = self
+            .receipts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if receipts.contains_key(&key) || receipts.len() < MAX_SOURCE_RECEIPTS {
+            receipts.insert(key, receipt);
+        }
+    }
+
+    fn key_lock(&self, key: &CacheKey) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if locks.len() >= MAX_SOURCE_KEY_LOCKS {
+            return Arc::clone(&self.overflow_lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
+    }
 }
 
 /// A fresh request id (32 lower-case hex digits) for each fixture publication.
@@ -120,13 +193,71 @@ fn next_request_id() -> String {
     format!("{n:032x}")
 }
 
+/// The fixture body fields an ordinary verified submission may carry. A test
+/// that wants to send any other shape (malformed, legacy, field a client does
+/// not own) uses a raw submission API.
+const FIXTURE_BODY_FIELDS: [&str; 6] = [
+    "bundle",
+    "declared_access",
+    "git_commit",
+    "migrations",
+    "structures",
+    "static",
+];
+
+/// Checks that `body` is an ordinary fixture body and returns its real fixture
+/// commit. Panics on anything else: verified fixture helpers are only for
+/// positive fixture submissions, never for malformed or negative tests.
+fn fixture_commit_of(body: &Value) -> &str {
+    let object = body.as_object().unwrap_or_else(|| {
+        panic!(
+            "verified Version fixture body must be a JSON object; use an explicit raw submission for negative tests"
+        )
+    });
+    for source_field in ["application_id", "hosted_receipt"] {
+        assert!(
+            !object.contains_key(source_field),
+            "verified Version fixture body already carries {source_field:?}; use send_version_raw for an explicit body"
+        );
+    }
+    if let Some(unexpected) = object
+        .keys()
+        .find(|key| !FIXTURE_BODY_FIELDS.contains(&key.as_str()))
+    {
+        panic!(
+            "verified Version fixture body has unexpected member {unexpected:?}; use a raw submission for malformed or negative bodies"
+        );
+    }
+    assert!(
+        object.get("bundle").is_some_and(Value::is_string),
+        "verified Version fixture body needs a string `bundle`; use a raw submission for malformed bodies"
+    );
+    assert!(
+        object.get("declared_access").is_some_and(Value::is_object),
+        "verified Version fixture body needs an object `declared_access`; use a raw submission for malformed bodies"
+    );
+    let commit = object
+        .get("git_commit")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "verified Version fixture body needs a string `git_commit`; use a raw submission for malformed bodies"
+            )
+        });
+    assert!(
+        is_fixture_commit(commit),
+        "verified Version fixture body commit {commit:?} is not a real fixture commit; use commit_of(1..=15) or a raw explicit body"
+    );
+    commit
+}
+
 /// Retrieves (or publishes, if needed) a verified source receipt for
 /// `commit` of `application`, as the signed-in User `user_key`, through the
-/// given signed-in API accessors. Panics with a useful message if the fixture
-/// setup itself is refused; negative tests must use `send_version_raw`
-/// instead of reaching this helper.
+/// given signed-in API accessors and the platform's receipt cache. Panics with
+/// a useful message if the fixture setup itself is refused; negative tests
+/// must use explicit raw submissions instead.
 pub fn publish_with(
-    platform: &str,
+    platform: &crate::postgres::Platform,
     user_key: &str,
     get: impl Fn(&str) -> crate::http::Response,
     post: impl Fn(&str, &Value) -> crate::http::Response,
@@ -155,18 +286,19 @@ pub fn publish_with(
                 app.json()
             )
         });
-    let key = Key {
-        platform: platform.to_owned(),
-        application: application.to_owned(),
-        application_id,
-        user: user_key.to_owned(),
-        commit: commit.to_owned(),
-    };
-    let mut cache = cache()
+    let cache = platform.source_cache();
+    let key = cache_key(application, application_id, user_key, commit);
+    if let Some(receipt) = cache.receipt(&key) {
+        return (application_id, receipt);
+    }
+    // Only callers for this exact key wait for this publication. No cache
+    // mutex is held across the HTTP requests below.
+    let key_lock = cache.key_lock(&key);
+    let _guard = key_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = cache.get(&key) {
-        return (cached.application_id, cached.receipt.clone());
+    if let Some(receipt) = cache.receipt(&key) {
+        return (application_id, receipt);
     }
     let pushes = get(&format!("/v1/applications/{application}/pushes"));
     assert!(
@@ -186,7 +318,18 @@ pub fn publish_with(
         "pack": fixture_pack(commit),
         "request_id": next_request_id(),
     });
-    let answer = post(&format!("/v1/applications/{application}/source"), &body);
+    // The installation admits a bounded number of Git workers at once and
+    // refuses excess source publications at once with `503 unavailable`.
+    // Concurrent fixture setup across unrelated Applications therefore
+    // retries the same idempotent publication (same request id and body)
+    // within a bounded time.
+    let source_url = format!("/v1/applications/{application}/source");
+    let answer = crate::wait::poll_until(
+        SOURCE_PUBLICATION_WAIT,
+        Duration::from_millis(100),
+        || post(&source_url, &body),
+        |answer| !(answer.status == 503 && answer.json()["error"]["reason"] == "unavailable"),
+    );
     assert!(
         answer.status == 201,
         "verified-source fixture: expected `201` publishing commit {commit} for {application:?} as {user_key:?}, got\n{}",
@@ -210,13 +353,7 @@ pub fn publish_with(
             panic!("verified-source fixture: publication carried no receipt: {published}")
         })
         .to_owned();
-    cache.insert(
-        key,
-        CachedReceipt {
-            application_id,
-            receipt: receipt.clone(),
-        },
-    );
+    cache.store_receipt(key, receipt.clone());
     (application_id, receipt)
 }
 
@@ -224,7 +361,7 @@ pub fn publish_with(
 /// harness [`Api`]).
 pub fn publish(api: &crate::api::Api<'_>, application: &str, commit: &str) -> (i64, String) {
     publish_with(
-        api.platform_name(),
+        api.platform(),
         &api.user().id,
         |target| api.get(target),
         |target, body| api.post(target, body),
@@ -233,34 +370,23 @@ pub fn publish(api: &crate::api::Api<'_>, application: &str, commit: &str) -> (i
     )
 }
 
-/// The body a Version fixture needs for verified source, added to `body`
-/// only when it is one of the ordinary fixture bodies (a string `bundle`, an
-/// object `declared_access`, a real fixture `git_commit` and no source
-/// member of its own). A body that already carries `application_id` or
-/// `hosted_receipt`, or is malformed, is left exactly as given.
-pub fn attach_with(
-    platform: &str,
+/// The verified body for an ordinary fixture Version: checks that `body` is
+/// an ordinary fixture body, publishes its source through the real API and
+/// adds `application_id` and `hosted_receipt`. Panics when `body` is not a
+/// fixture body, so malformed and negative tests cannot be silently filled.
+pub fn verified_version_body_with(
+    platform: &crate::postgres::Platform,
     user_key: &str,
     get: impl Fn(&str) -> crate::http::Response,
     post: impl Fn(&str, &Value) -> crate::http::Response,
     application: &str,
     body: &Value,
 ) -> Value {
-    let Some(object) = body.as_object() else {
-        return body.clone();
-    };
-    if object.contains_key("application_id") || object.contains_key("hosted_receipt") {
-        return body.clone();
-    }
-    let Some(commit) = object.get("git_commit").and_then(Value::as_str) else {
-        return body.clone();
-    };
-    if !object.get("bundle").is_some_and(Value::is_string)
-        || !object.get("declared_access").is_some_and(Value::is_object)
-        || !is_fixture_commit(commit)
-    {
-        return body.clone();
-    }
+    assert!(
+        !crate::history_earlier::earlier_program_chosen(),
+        "an earlier program predates verified source; send its legacy raw Version body instead"
+    );
+    let commit = fixture_commit_of(body);
     let (application_id, receipt) =
         publish_with(platform, user_key, get, post, application, commit);
     let mut verified = body.clone();
@@ -269,10 +395,10 @@ pub fn attach_with(
     verified
 }
 
-/// [`attach_with`] through `api`.
-pub fn attach(api: &crate::api::Api<'_>, application: &str, body: &Value) -> Value {
-    attach_with(
-        api.platform_name(),
+/// [`verified_version_body_with`] through `api`.
+pub fn verified_version_body(api: &crate::api::Api<'_>, application: &str, body: &Value) -> Value {
+    verified_version_body_with(
+        api.platform(),
         &api.user().id,
         |target| api.get(target),
         |target, body| api.post(target, body),
@@ -281,17 +407,17 @@ pub fn attach(api: &crate::api::Api<'_>, application: &str, body: &Value) -> Val
     )
 }
 
-/// [`attach_with`] for requests signed with a tool credential (the bearer
-/// bearer is never part of the cache key).
-pub fn attach_bearer(
+/// [`verified_version_body_with`] for requests signed with a tool credential
+/// (the credential itself is never part of the cache key).
+pub fn verified_version_body_bearer(
     vm: &crate::vm::Vm,
     credential: &str,
     application: &str,
     body: &Value,
 ) -> Value {
     let user_key = crate::static_files::sha256_hex(credential.as_bytes());
-    attach_with(
-        vm.platform().name(),
+    verified_version_body_with(
+        vm.platform(),
         &user_key,
         |target| crate::tool::bearer(vm, target, credential).send(),
         |target, body| {

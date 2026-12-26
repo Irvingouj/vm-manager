@@ -115,7 +115,7 @@ fn a_pending_contributor_sends_a_version_once_they_sign_in() {
     let pending = keys(&body["contributors"]);
     assert!(pending.contains(&format!("email:{HEDY_EMAIL}")), "{body}");
     let hedy = at.tool_credential_for(HEDY);
-    let sent = blackbox::sessions::send_tool_version(
+    let sent = blackbox::sessions::send_tool_version_verified(
         &at,
         &hedy,
         APP,

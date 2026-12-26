@@ -36,7 +36,8 @@ fn body(structures: Option<Value>) -> Value {
 fn board(vm: &Vm) -> Api<'_> {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
-    api.send_version("board", &body(None)).expect_status(201);
+    api.send_version_verified("board", &body(None))
+        .expect_status(201);
     api
 }
 
@@ -46,7 +47,7 @@ fn structures_are_recorded_as_sent_and_answered_for_ever() {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let structures = json!({ "devops": fp('a'), "inventory": fp('0') });
-    let sent = api.send_version("board", &body(Some(structures.clone())));
+    let sent = api.send_version_verified("board", &body(Some(structures.clone())));
     sent.expect_status(201);
     assert_eq!(
         sent.json()["structures"],
@@ -60,7 +61,7 @@ fn structures_are_recorded_as_sent_and_answered_for_ever() {
 
     // A later Version, which leaves it out: an empty object, and the first
     // is as it was.
-    let later = api.send_version("board", &body(None));
+    let later = api.send_version_verified("board", &body(None));
     later.expect_status(201);
     assert_eq!(
         later.json()["structures"],
@@ -96,12 +97,12 @@ fn some_of_the_declared_resources_or_none_and_an_empty_object_are_taken() {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     for structures in [json!({ "devops": fp('f') }), json!({})] {
-        let sent = api.send_version("board", &body(Some(structures.clone())));
+        let sent = api.send_version_verified("board", &body(Some(structures.clone())));
         sent.expect_status(201);
         assert_eq!(sent.json()["structures"], structures);
     }
     // `null` is taken as an empty object.
-    let sent = api.send_version("board", &body(Some(Value::Null)));
+    let sent = api.send_version_verified("board", &body(Some(Value::Null)));
     sent.expect_status(201);
     assert_eq!(
         sent.json()["structures"],
@@ -116,7 +117,8 @@ fn some_of_the_declared_resources_or_none_and_an_empty_object_are_taken() {
     // A Resource declared at `structure` may have its fingerprint too.
     let mut at_structure = version_body_declaring(&marked_bundle("s"), &[("catalog", "structure")]);
     at_structure["structures"] = json!({ "catalog": fp('9') });
-    api.send_version("board", &at_structure).expect_status(201);
+    api.send_version_verified("board", &at_structure)
+        .expect_status(201);
 }
 
 /// Bodies whose `structures` is malformed, each with what is wrong.
@@ -223,7 +225,7 @@ fn malformed_structures_come_before_migrations_diverged() {
     let first = Migration::new("0000_first", &["CREATE TABLE first_table (id integer);"]);
     let mut v1 = body(None);
     v1["migrations"] = migrations_json(std::slice::from_ref(&first));
-    api.send_version("board", &v1).expect_status(201);
+    api.send_version_verified("board", &v1).expect_status(201);
 
     // Migrations that do not continue Version 1's, and malformed
     // `structures`: malformed first.

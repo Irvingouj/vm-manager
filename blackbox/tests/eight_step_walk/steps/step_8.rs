@@ -43,7 +43,7 @@ fn install_fixture(
         "expected `201` creating fixture Application {name}\n{}",
         created.describe()
     );
-    let sent = sessions::send_tool_version(
+    let sent = sessions::send_tool_version_verified(
         &world.at,
         credential,
         name,

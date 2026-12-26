@@ -131,7 +131,7 @@ fn api_requests_have_request_records_with_application_and_version_null() {
             "POST",
             "/v1/applications/board/versions",
             201,
-            api.send_bundle("board", &marked_bundle("one")),
+            api.send_bundle_verified("board", &marked_bundle("one")),
         ),
         (
             "GET",

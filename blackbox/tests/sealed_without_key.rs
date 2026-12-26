@@ -217,7 +217,7 @@ fn without_the_key_a_first_version_is_409_no_secret_key_and_nothing_of_it_is_kep
     let without = version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[]);
     for (name, body) in [("with-migrations", &with_migrations), ("without", &without)] {
         api.create_application(name).expect_status(201);
-        let sent = api.send_version(name, body);
+        let sent = api.send_version_verified(name, body);
         assert_api_error(&sent, 409, "no-secret-key");
         let listed = api.list_versions(name);
         listed.expect_status(200);
@@ -231,7 +231,7 @@ fn without_the_key_a_first_version_is_409_no_secret_key_and_nothing_of_it_is_kep
     let s = s.restarted_with(&VmOptions::new());
     let api = s.vm.api_as(&installer());
     for (name, body) in [("with-migrations", &with_migrations), ("without", &without)] {
-        let sent = api.send_version(name, body);
+        let sent = api.send_version_verified(name, body);
         assert_eq!(sent.status, 201, "{name}: {}", sent.describe());
     }
 }
@@ -288,7 +288,7 @@ fn a_request_that_needs_the_own_database_fails_unavailable_and_so_does_a_version
     );
     let body =
         version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[first_tables(), helpers()]);
-    let sent = s.vm.api_as(&installer()).send_version(SHOP, &body);
+    let sent = s.vm.api_as(&installer()).send_version_verified(SHOP, &body);
     assert_api_error(&sent, 503, "unavailable");
 }
 
@@ -326,7 +326,7 @@ fn assert_a_second_version_is_refused(migrations: &[blackbox::own_database::Migr
     let s = s.restarted_with(&VmOptions::new().without_secret_key());
     let api = s.vm.api_as(&installer());
     let body = version_body_with_migrations(&fixture_bundle(FIXTURE), &[], migrations);
-    let sent = api.send_version(SHOP, &body);
+    let sent = api.send_version_verified(SHOP, &body);
     assert_api_error(&sent, 503, "unavailable");
     assert_eq!(
         api.versions(SHOP).len(),

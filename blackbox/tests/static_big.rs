@@ -54,7 +54,7 @@ fn a_file_of_25_mib_is_answered_whole_and_by_range_with_memory_that_does_not_gro
     let page = File::new("index.html", "home");
     put_file(&api, APP, &page.bytes).expect_status(201);
     let files = [big.clone(), page];
-    api.send_version(
+    api.send_version_verified(
         APP,
         &version_with(
             &blackbox::api::marked_bundle("one"),

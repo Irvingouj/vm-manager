@@ -37,6 +37,76 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(60);
 pub fn volume_root(platform: &Platform) -> PathBuf {
     platform.data_home().join("vibe/git")
 }
+/// A path of the Git store moved aside, and put back when this guard is
+/// dropped or [`Self::restore`]ed. Used by tests that make one repository
+/// file or directory unavailable while the program stays up.
+pub struct DisplacedPath {
+    original: PathBuf,
+    saved: PathBuf,
+}
+
+impl DisplacedPath {
+    /// Moves `original` to `saved`; the caller must restore it before relying
+    /// on the store again. Panics if `original` is absent or `saved` exists.
+    pub fn move_aside(original: &Path, saved: &Path) -> Self {
+        assert!(
+            fs::symlink_metadata(original).is_ok(),
+            "cannot move absent hosted Git path {}",
+            original.display()
+        );
+        assert!(
+            fs::symlink_metadata(saved).is_err(),
+            "the saved path already exists: {}",
+            saved.display()
+        );
+        if let Some(parent) = saved.parent() {
+            fs::create_dir_all(parent)
+                .unwrap_or_else(|e| panic!("cannot create {}: {e}", parent.display()));
+        }
+        fs::rename(original, saved).unwrap_or_else(|e| {
+            panic!(
+                "cannot move {} aside to {}: {e}",
+                original.display(),
+                saved.display()
+            )
+        });
+        Self {
+            original: original.to_path_buf(),
+            saved: saved.to_path_buf(),
+        }
+    }
+
+    /// Puts the moved path back now, removing anything a broken program may
+    /// have recreated at the original path.
+    pub fn restore(mut self) {
+        if let Err(error) = self.put_back() {
+            panic!(
+                "cannot restore {} from {}: {error}",
+                self.original.display(),
+                self.saved.display()
+            );
+        }
+    }
+
+    fn put_back(&mut self) -> std::io::Result<()> {
+        if fs::symlink_metadata(&self.saved).is_err() {
+            return Ok(());
+        }
+        match fs::symlink_metadata(&self.original) {
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&self.original)?,
+            Ok(_) => fs::remove_file(&self.original)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(&self.saved, &self.original)
+    }
+}
+
+impl Drop for DisplacedPath {
+    fn drop(&mut self) {
+        let _restored = self.put_back();
+    }
+}
 
 /// One entry of a store snapshot: every directory (including empty ones),
 /// every regular file's mode and exact bytes. Hidden installation markers are

@@ -134,10 +134,10 @@ fn a_contributor_removes_people_and_groups_and_they_can_no_longer_deploy() {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("bob"), group("finance")]));
     vm.api_as(&bob())
-        .send_bundle(APP, &marked_bundle("by-bob"))
+        .send_bundle_verified(APP, &marked_bundle("by-bob"))
         .expect_status(201);
     vm.api_as(&carol().in_groups(&["finance"]))
-        .send_bundle(APP, &marked_bundle("by-carol"))
+        .send_bundle_verified(APP, &marked_bundle("by-carol"))
         .expect_status(201);
     let after = contributors_ok(&vm.api_as(&bob()), &vm, APP, &remove(&[group("finance")]));
     assert_eq!(
@@ -180,7 +180,7 @@ fn a_contributor_by_a_group_deploys_goes_back_and_reads_logs() {
         &add(&[group("finance")]),
     );
     let carols = vm.api_as(&carol().in_groups(&["finance"]));
-    let sent = carols.send_bundle(APP, &marked_bundle("carols"));
+    let sent = carols.send_bundle_verified(APP, &marked_bundle("carols"));
     sent.expect_status(201);
     assert_eq!(sent.json()["number"], 2, "{}", sent.describe());
     assert_eq!(sent.json()["created_by"], "carol");
@@ -232,7 +232,7 @@ fn a_contributor_by_a_group_stops_being_one_when_their_groups_no_longer_hold_it(
     );
     let still = carol().in_groups(&["finance"]);
     vm.api_as(&still)
-        .send_bundle(APP, &marked_bundle("in-finance"))
+        .send_bundle_verified(APP, &marked_bundle("in-finance"))
         .expect_status(201);
     // The stand-in states the Groups at each request: the same person
     // without the Group is no Contributor.
@@ -557,7 +557,7 @@ fn a_version_sent_by_a_contributor_added_later_serves() {
     );
     let sent = vm
         .api_as(&bob())
-        .send_version(APP, &version_body(&marked_bundle("bobs")));
+        .send_version_verified(APP, &version_body(&marked_bundle("bobs")));
     sent.expect_status(201);
     blackbox::api::assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "bobs", 2);
 }

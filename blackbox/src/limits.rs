@@ -254,7 +254,7 @@ impl Limited {
             &[],
             &migrations,
         );
-        let sent = own.send_body(APP, &body);
+        let sent = own.send_body_verified(APP, &body);
         if sent.status != 201 {
             own.vm.fail(&format!(
                 "expected `201` sending limits.js as a Version of {APP:?}, got\n{}",

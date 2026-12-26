@@ -45,7 +45,7 @@ fn a_restart_keeps_applications_contributors_versions_and_the_serving_version() 
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let api = vm.api_as(&alice());
     api.create_with_bundle("board", &marked_bundle("board-1"));
-    api.send_bundle("board", &marked_bundle("board-2"))
+    api.send_bundle_verified("board", &marked_bundle("board-2"))
         .expect_status(201);
     vm.api_as(&bob())
         .create_with_bundle("ledger", &marked_bundle("ledger-1"));
@@ -91,7 +91,7 @@ fn a_restart_keeps_applications_contributors_versions_and_the_serving_version() 
     );
     let third = vm
         .api_as(&alice())
-        .send_bundle("board", &marked_bundle("board-3"));
+        .send_bundle_verified("board", &marked_bundle("board-3"));
     third.expect_status(201);
     assert_eq!(
         third.json()["number"],

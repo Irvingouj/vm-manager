@@ -203,7 +203,7 @@ fn a_tool_credential_signs_in_to_every_request_of_the_api() {
         .send();
     created.expect_status(201);
     assert_eq!(created.json()["created_by"], "alice");
-    let body = blackbox::source::attach_bearer(
+    let body = blackbox::source::verified_version_body_bearer(
         &s.vm,
         &credential,
         "board",

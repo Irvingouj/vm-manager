@@ -43,7 +43,10 @@ fn publish(s: &Scenario, app: &str, built: &Value, number: u64) {
     }
     let mut body = version_body_declaring(&marked_bundle(app), &[(RESOURCE, "read")]);
     body["structures"] = json!({"devops":built});
-    let version = owner.send_version(app, &body).expect_status(201).json();
+    let version = owner
+        .send_version_verified(app, &body)
+        .expect_status(201)
+        .json();
     assert_eq!(version["number"], number);
 }
 
@@ -842,7 +845,9 @@ fn pages_continue_inside_one_application_and_skip_equal_fingerprints() {
     }
     let owner = s.vm.api_as(&alice());
     owner.create_application("shop").expect_status(201);
-    owner.send_version("shop", &body).expect_status(201);
+    owner
+        .send_version_verified("shop", &body)
+        .expect_status(201);
     s.db.superuser()
         .batch("ALTER TABLE incidents ADD COLUMN region text");
     for name in &names {

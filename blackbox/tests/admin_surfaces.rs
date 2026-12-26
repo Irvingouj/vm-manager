@@ -141,7 +141,7 @@ fn vm_go_back_on_an_application_that_is_not_disabled_has_disabled_null_and_no_wa
     let vm = admin::start();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("v1"));
-    api.send_version("board", &version_body(&marked_bundle("v2")))
+    api.send_version_verified("board", &version_body(&marked_bundle("v2")))
         .expect_status(201);
     let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     let run = machine.run(&["go-back", "board", "--json"]);
@@ -162,7 +162,7 @@ fn vm_go_back_on_a_disabled_application_is_made_and_warns() {
     let vm = admin::start();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("v1"));
-    api.send_version("board", &version_body(&marked_bundle("v2")))
+    api.send_version_verified("board", &version_body(&marked_bundle("v2")))
         .expect_status(201);
     let disabled = disable_ok(&vm, "board")["disabled"].clone();
     let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
@@ -186,7 +186,7 @@ fn vm_go_back_on_a_disabled_application_is_made_and_warns() {
         "a go-back does not enable"
     );
     // In words, the same; exit code 0.
-    api.send_version("board", &version_body(&marked_bundle("v3")))
+    api.send_version_verified("board", &version_body(&marked_bundle("v3")))
         .expect_status(201);
     let words = machine.run(&["go-back", "board"]).ok_text();
     let lower = squashed(&words).to_lowercase();

@@ -87,12 +87,12 @@ fn only_the_serving_version_counts_and_with_its_number_and_level() {
     s.install("second", "operations.js", &[(RESOURCE, "read")]);
     s.install("moved-on", "operations.js", &[(RESOURCE, "read")]);
     let api = s.vm.api_as(&installer());
-    api.send_version(
+    api.send_version_verified(
         "second",
         &version_body_declaring(&fixture_bundle("operations.js"), &[(RESOURCE, "write")]),
     )
     .expect_status(201);
-    api.send_version(
+    api.send_version_verified(
         "moved-on",
         &version_body_declaring(&fixture_bundle("operations.js"), &[]),
     )

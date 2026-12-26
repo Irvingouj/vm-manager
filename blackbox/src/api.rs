@@ -99,42 +99,39 @@ impl<'a> Api<'a> {
         &self.user
     }
 
-    /// The platform database name of the program (stable across restart).
-    pub(crate) fn platform_name(&self) -> &str {
-        self.vm.platform().name()
+    /// The program this client talks to.
+    pub(crate) fn platform(&self) -> &'a crate::postgres::Platform {
+        self.vm.platform()
     }
 
-    /// The ordinary fixture body with verified hosted Git source attached
-    /// when it lacks source fields (CONTRACT.md, product decision #202).
-    /// A body that already carries `application_id` or `hosted_receipt`, or
-    /// that is malformed, is left exactly as given.
+    /// Builds the verified body for an ordinary fixture Version: checks that
+    /// the body is a fixture body (and panics otherwise), publishes its real
+    /// commit through the source API, and returns it with `application_id`
+    /// and `hosted_receipt`. Negative, malformed and legacy tests use
+    /// [`Self::send_version_raw`] instead.
     pub fn verified_version_body(&self, application: &str, body: &Value) -> Value {
-        crate::source::attach(self, application, body)
+        crate::source::verified_version_body(self, application, body)
     }
 
     /// `POST /v1/applications/<application>/versions` with an ordinary
-    /// fixture body, attaching verified source for its real commit when the
-    /// body does not already carry source fields. Negative, malformed and
-    /// legacy submissions use [`Self::send_version_raw`].
-    pub fn send_version(&self, application: &str, body: &Value) -> Response {
+    /// fixture body, attaching verified hosted Git source for its real commit.
+    /// Fails loudly if the body is malformed or not a fixture body.
+    pub fn send_version_verified(&self, application: &str, body: &Value) -> Response {
         let verified = self.verified_version_body(application, body);
-        self.post(
-            &format!("/v1/applications/{application}/versions"),
-            &verified,
-        )
+        self.send_version_raw(application, &verified)
     }
 
     /// `POST /v1/applications/<application>/versions` with `body` exactly
-    /// as given: no verified source is attached. For tests of refusals,
-    /// malformed bodies, legacy omissions and source mismatch.
+    /// as given: no verified source is attached or guessed. For explicit
+    /// bodies, refusals, malformed bodies, legacy omissions and mismatches.
     pub fn send_version_raw(&self, application: &str, body: &Value) -> Response {
         self.post(&format!("/v1/applications/{application}/versions"), body)
     }
 
-    /// Sends `bundle` as a Version of `application` (see [`version_body`]),
-    /// with verified source attached by [`Self::send_version`].
-    pub fn send_bundle(&self, application: &str, bundle: &str) -> Response {
-        self.send_version(application, &version_body(bundle))
+    /// Sends `bundle` as an ordinary fixture Version of `application` (see
+    /// [`version_body`]), with verified hosted Git source attached.
+    pub fn send_bundle_verified(&self, application: &str, bundle: &str) -> Response {
+        self.send_version_verified(application, &version_body(bundle))
     }
 
     /// `GET /v1/applications/<name>`.
@@ -285,7 +282,9 @@ impl<'a> Api<'a> {
     pub fn create_with_bundle(&self, name: &str, bundle: &str) -> Value {
         self.create_application(name).expect_status(201);
         self.share_with_everyone(name);
-        self.send_bundle(name, bundle).expect_status(201).json()
+        self.send_bundle_verified(name, bundle)
+            .expect_status(201)
+            .json()
     }
 
     /// The Application's record, which must be there (`200`).

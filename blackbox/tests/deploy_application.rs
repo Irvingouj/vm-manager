@@ -132,7 +132,7 @@ fn a_name_taken_by_an_application_not_shared_with_the_user_is_refused_naming_no_
     // dana `not-shared`).
     erins.create_application("taken-board").expect_status(201);
     erins
-        .send_bundle("taken-board", &marked_bundle("erin's"))
+        .send_bundle_verified("taken-board", &marked_bundle("erin's"))
         .expect_status(201);
     erins.create_application("bare-board").expect_status(201);
     for name in ["taken-board", "bare-board"] {
@@ -154,7 +154,7 @@ fn a_name_taken_by_an_application_shared_with_the_user_is_refused_naming_its_con
     let erins = vm.api_as(&erin().in_groups(&["elsewhere"]));
     erins.create_application("taken-board").expect_status(201);
     erins
-        .send_bundle("taken-board", &marked_bundle("erin's"))
+        .send_bundle_verified("taken-board", &marked_bundle("erin's"))
         .expect_status(201);
     blackbox::sharing::share_ok(
         &erins,

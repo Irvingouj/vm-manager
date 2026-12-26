@@ -199,7 +199,9 @@ fn the_manifest_and_server_check_the_names_independently() {
     assert_eq!(run.json().unwrap()["declared_access"]["jobs"], valid);
     let mut version = version_body_of(fixture());
     version["declared_access"]["jobs"] = valid;
-    owner.send_version(APP, &version).expect_status(201);
+    owner
+        .send_version_verified(APP, &version)
+        .expect_status(201);
 }
 
 #[test]
@@ -396,7 +398,7 @@ fn no_anonymous_or_caller_selected_authority_and_only_the_owner_controls_work() 
     owner.create_application("other").expect_status(201);
     owner.share_with_everyone("other");
     owner
-        .send_version("other", &version_body_of(fixture()))
+        .send_version_verified("other", &version_body_of(fixture()))
         .expect_status(201);
     let elsewhere = format!("/v1/applications/other/jobs/{}", id(&schedule));
     assert_api_error(&api.post(&elsewhere, &pause), 404, "not-found");
@@ -623,7 +625,7 @@ fn enqueue_requires_a_request_a_current_declaration_and_room_for_the_payload() {
     let mut v = version_body_of(fixture());
     v["declared_access"]["jobs"] = json!(["digest"]);
     vm.api_as(&installer())
-        .send_version(APP, &v)
+        .send_version_verified(APP, &v)
         .expect_status(201);
     enqueue(&vm, &alice(), &Value::Null).expect_status(403);
     assert_eq!(jobs(&api).len(), 2);
@@ -638,7 +640,7 @@ fn a_load_has_no_foreground_authority_even_for_a_declared_job() {
         r#"invoke("enqueue", {name: "digest", payload: null})"#,
     ));
     vm.api_as(&installer())
-        .send_version(APP, &version)
+        .send_version_verified(APP, &version)
         .expect_status(201);
     let answer = vm.get_as(&alice(), APP, "/").expect_status(200).json();
     blackbox::expect::assert_refused(
@@ -687,7 +689,7 @@ fn retry_after_restart_keeps_the_occurrence_and_user_but_gets_a_fresh_request_an
     assert_eq!(pending["last_run"]["id"], before[0]["id"]);
     assert_eq!(pending["last_run"]["attempt"], 2);
     vm.api_as(&installer())
-        .send_version(APP, &version_body_of(fixture()))
+        .send_version_verified(APP, &version_body_of(fixture()))
         .expect_status(201);
     let vm = vm.restart();
     let api = vm.api_as(&user);
@@ -1479,7 +1481,7 @@ fn recurring_work_stops_when_disabled_or_no_longer_declared_and_does_not_resume_
     let mut version = version_body_of(fixture());
     version["declared_access"]["jobs"] = json!(["transcribe"]);
     vm.api_as(&installer())
-        .send_version(APP, &version)
+        .send_version_verified(APP, &version)
         .expect_status(201);
     state(&api, job, "blocked");
     assert_eq!(observe(&db).len(), 2);
@@ -1852,8 +1854,13 @@ fn connected() -> (Installation, OwnDatabase) {
 
 fn install_jobs(at: &Installation, credential: &str) -> OwnDatabase {
     post_as_tool(at, credential, "/v1/applications", &json!({"name":APP})).expect_status(201);
-    blackbox::sessions::send_tool_version(at, credential, APP, &version_body_of(fixture()))
-        .expect_status(201);
+    blackbox::sessions::send_tool_version_verified(
+        at,
+        credential,
+        APP,
+        &version_body_of(fixture()),
+    )
+    .expect_status(201);
     own(&at.vm, APP)
 }
 
@@ -2161,11 +2168,11 @@ fn change_during_start(change: ChangeAtStart) {
         ChangeAtStart::DeclarationRemoved => {
             let mut version = version_body_of(fixture());
             version["declared_access"]["jobs"] = json!(["retry"]);
-            Some(blackbox::source::attach_bearer(
+            Some(blackbox::source::verified_version_body_bearer(
                 &at.vm, &owner, APP, &version,
             ))
         }
-        ChangeAtStart::VersionReplaced => Some(blackbox::source::attach_bearer(
+        ChangeAtStart::VersionReplaced => Some(blackbox::source::verified_version_body_bearer(
             &at.vm,
             &owner,
             APP,

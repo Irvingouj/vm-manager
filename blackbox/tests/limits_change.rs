@@ -218,12 +218,13 @@ fn a_load_at_a_deploy_runs_under_the_limits_as_set() {
     api.create_application("spinner").expect_status(201);
     set(h.vm(), "request-cpu", 50);
     let error = assert_refused(
-        &api.send_bundle("spinner", SPINS_AT_LOAD),
+        &api.send_bundle_verified("spinner", SPINS_AT_LOAD),
         "load-not-finished",
     );
     assert_eq!(error["limit"], "cpu", "{error}");
     put_back(h.vm(), "request-cpu");
-    api.send_bundle("spinner", SPINS_AT_LOAD).expect_status(201);
+    api.send_bundle_verified("spinner", SPINS_AT_LOAD)
+        .expect_status(201);
     // A refusal that is not the load's stays as it was.
     assert_api_error(
         &api.send_version_raw("no-such-app", &blackbox::api::version_body(SPINS_AT_LOAD)),

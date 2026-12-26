@@ -78,7 +78,7 @@ fn interrupted(fault: Fault, finish: Finish) {
         let sql = Sql::connect(&pg.url(platform.name())).unwrap();
         let api = vm.api_as(&alice());
         api.create_application("control").expect_status(201);
-        api.send_version("control", &deployment("normal"))
+        api.send_version_verified("control", &deployment("normal"))
             .expect_status(201);
         api.create_application("board").expect_status(201);
         match fault {
@@ -98,7 +98,7 @@ fn interrupted(fault: Fault, finish: Finish) {
                 );
             }
         }
-        let answer = api.send_version("board", &deployment("original"));
+        let answer = api.send_version_verified("board", &deployment("original"));
         match fault {
             Fault::CreateReply => assert!(!armed.load(Ordering::SeqCst), "no CREATE reply"),
             Fault::Publish => {
@@ -217,7 +217,7 @@ fn retry(vm: Vm, pg: &PrivatePostgres, sql: &Sql, original: &Catalog, fault: Fau
 
 fn deploy_board(vm: &Vm, pg: &PrivatePostgres, sql: &Sql, marker: &str) -> Catalog {
     let api = vm.api_as(&alice());
-    api.send_version("board", &deployment(marker))
+    api.send_version_verified("board", &deployment(marker))
         .expect_status(201);
     assert_eq!(api.versions("board").len(), 1);
     let response = vm.get_as(&alice(), "board", "/");

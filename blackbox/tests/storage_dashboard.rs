@@ -36,7 +36,7 @@ fn start() -> Storage {
 /// fails the test unless it is `201`.
 fn deploy(vm: &Vm, who: &User, name: &str, declared: &[(&str, &str, &str)]) {
     create(vm, who, name, None);
-    let answer = vm.api_as(who).send_version(
+    let answer = vm.api_as(who).send_version_verified(
         name,
         &blackbox::storage::version_body_with_kinds(&fixture_bundle(TRACED), declared),
     );

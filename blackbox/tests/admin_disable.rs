@@ -383,7 +383,7 @@ fn enabling_serves_by_the_version_that_serves_now_and_deploying_going_back_and_s
 
     // A Version sent while disabled becomes the serving Version, and is
     // not served.
-    let sent = api.send_version(APP, &version_body(&marked_bundle("v2")));
+    let sent = api.send_version_verified(APP, &version_body(&marked_bundle("v2")));
     sent.expect_status(201);
     assert_eq!(
         read(&vm, &alice().in_groups(&["staff"]))["serving_version"],

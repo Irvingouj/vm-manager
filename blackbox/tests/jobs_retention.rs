@@ -39,7 +39,9 @@ fn install(vm: &Vm) -> OwnDatabase {
     version["declared_access"]["jobs"] = json!(["digest"]);
     let owner = vm.api_as(&alice());
     owner.create_application("board").expect_status(201);
-    owner.send_version("board", &version).expect_status(201);
+    owner
+        .send_version_verified("board", &version)
+        .expect_status(201);
     OwnDatabase::find(vm.platform(), "board").unwrap()
 }
 

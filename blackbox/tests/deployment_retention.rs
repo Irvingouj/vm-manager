@@ -201,7 +201,7 @@ fn delayed_inventory_lookup(inventory: Inventory) -> blackbox::Response {
     // using its control file and starting its own migration history at zero.
     let fresh = Migration::new("0000_fresh", &["CREATE TABLE fresh (id integer);"]);
     let body = static_version("fresh", std::slice::from_ref(&fresh), &control);
-    api.send_version("board", &body).expect_status(201);
+    api.send_version_verified("board", &body).expect_status(201);
     let db = OwnDatabase::find(vm.platform(), "board").unwrap();
     assert!(db.has_table("fresh"));
     assert!(!db.has_table("stale"));
@@ -310,7 +310,7 @@ fn delayed_migration(replacement: Option<&[Migration]>) {
         assert!(owners().is_empty());
     }
     if !base.is_empty() {
-        api.send_version("board", &version("original", base))
+        api.send_version_verified("board", &version("original", base))
             .expect_status(201);
     }
     let file = File::new("old.txt", "only the delayed deployment lists this file");
@@ -349,7 +349,7 @@ fn delayed_migration(replacement: Option<&[Migration]>) {
         api.create_application("board").expect_status(201);
         stage();
         if let Some(migrations) = replacement {
-            api.send_version("board", &version("replacement", migrations))
+            api.send_version_verified("board", &version("replacement", migrations))
                 .expect_status(201);
             served(&vm, "replacement", 1);
         }
@@ -393,7 +393,7 @@ fn delayed_migration(replacement: Option<&[Migration]>) {
     });
     let mut next = base.to_vec();
     next.push(Migration::new(fresh, &["CREATE TABLE fresh (id integer);"]));
-    api.send_version("board", &version("fresh", &next))
+    api.send_version_verified("board", &version("fresh", &next))
         .expect_status(201);
     let db = OwnDatabase::find(vm.platform(), "board").unwrap();
     assert!(db.has_table("fresh"));
@@ -443,7 +443,7 @@ fn late_commit(replacement: Replacement, reply: Reply) {
     let proxy = Replies::start(reply);
     let vm = start(proxy.address);
     let api = vm.api_as(&alice());
-    api.send_bundle("board", &marked_bundle("original"))
+    api.send_bundle_verified("board", &marked_bundle("original"))
         .expect_status(201);
     let sql = platform_sql(&vm);
     sql.batch(
@@ -506,7 +506,7 @@ fn late_commit(replacement: Replacement, reply: Reply) {
             Reply::Lose => blackbox::assert_api_error(&answer, 503, "unavailable"),
         }
     });
-    api.send_bundle("board", &marked_bundle("fresh"))
+    api.send_bundle_verified("board", &marked_bundle("fresh"))
         .expect_status(201);
     let number = match replacement {
         Replacement::Serving => 2,
@@ -637,7 +637,7 @@ fn registry_change(change: Change, reply: Reply, identity: Identity) {
     let sql = platform_sql(&vm);
     if !matches!(change, Change::Create) {
         api.create_application("board").expect_status(201);
-        api.send_bundle("board", &marked_bundle("original"))
+        api.send_bundle_verified("board", &marked_bundle("original"))
             .expect_status(201);
         // The replacement also commits a list change before read-back.
         // Advance the original list twice without leaving an extra member.
@@ -715,7 +715,7 @@ fn registry_change(change: Change, reply: Reply, identity: Identity) {
             fresh.create_application("board").expect_status(201);
             assert_ne!(id(), old);
             fresh
-                .send_bundle("board", &blackbox::fixture_bundle(admin::WAITS))
+                .send_bundle_verified("board", &blackbox::fixture_bundle(admin::WAITS))
                 .expect_status(201);
             if matches!(identity, Identity::Unknown) {
                 // Lose the replacement's own successful commit on another
@@ -795,7 +795,7 @@ fn registry_change(change: Change, reply: Reply, identity: Identity) {
                 Change::Create => {
                     assert_eq!(api.application("board")["contributor"], true);
                     assert_eq!(id(), old);
-                    api.send_bundle("board", &marked_bundle("fresh"))
+                    api.send_bundle_verified("board", &marked_bundle("fresh"))
                         .expect_status(201);
                     served(&vm, "fresh", 1);
                 }
@@ -811,7 +811,7 @@ fn registry_change(change: Change, reply: Reply, identity: Identity) {
                 fresh.create_application("board").expect_status(201);
                 assert_ne!(id(), old);
                 fresh
-                    .send_bundle("board", &marked_bundle("carol"))
+                    .send_bundle_verified("board", &marked_bundle("carol"))
                     .expect_status(201);
                 let response = vm.get_as(&carol(), "board", "/");
                 assert_served_by(&vm, &response, "board", "carol", 1);
@@ -988,7 +988,7 @@ fn deletion_reply(reply: Reply, state: AfterDeletion) {
     let proxy = Replies::start(reply);
     let vm = start(proxy.address);
     let api = vm.api_as(&alice());
-    api.send_bundle("board", &blackbox::fixture_bundle(admin::WAITS))
+    api.send_bundle_verified("board", &blackbox::fixture_bundle(admin::WAITS))
         .expect_status(201);
     if matches!(state, AfterDeletion::RestoredDisabled) {
         admin::disable_ok(&vm, "board");
@@ -1257,7 +1257,7 @@ fn committed_board(api: &blackbox::Api<'_>, marker: &str, file: &File) {
         &marked_bundle(marker),
         &static_member("handler", std::slice::from_ref(file)),
     );
-    api.send_version("board", &body).expect_status(201);
+    api.send_version_verified("board", &body).expect_status(201);
 }
 
 fn stale_version_read(route: VersionRead) {

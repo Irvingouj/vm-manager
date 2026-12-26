@@ -74,12 +74,12 @@ pub fn verified_tool_body(
     application: &str,
     body: &Value,
 ) -> Value {
-    crate::source::attach_bearer(&at.vm, credential, application, body)
+    crate::source::verified_version_body_bearer(&at.vm, credential, application, body)
 }
 
-/// Sends a Version with a tool credential, attaching verified source to an
-/// ordinary fixture body when it lacks source fields.
-pub fn send_tool_version(
+/// Sends an ordinary fixture Version with a tool credential, attaching
+/// verified hosted Git source. Fails loudly on a malformed body.
+pub fn send_tool_version_verified(
     at: &Installation,
     credential: &str,
     application: &str,
@@ -118,7 +118,7 @@ pub fn application_of_tool(at: &Installation, credential: &str, name: &str) {
         &serde_json::json!({ "name": name }),
     );
     assert_eq!(made.status, 201, "creating {name:?}\n{}", made.describe());
-    let sent = send_tool_version(
+    let sent = send_tool_version_verified(
         at,
         credential,
         name,

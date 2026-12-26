@@ -501,14 +501,14 @@ fn recreated_project_has_a_distinct_upload_target_and_no_previous_receipts() {
     assert!(body["hosted_receipt"].is_string());
     admin::delete(&owner, APP);
     admin::restore(&vm, APP);
-    owner.send_version(APP, &body).expect_status(201);
+    owner.send_version_raw(APP, &body).expect_status(201);
     admin::delete(&owner, APP);
     let vm = admin::restart_after_expiry(vm, APP);
     let current = vm.api_as(&dana().in_groups(&[BUILDERS]));
     admin::create_when_free(|| current.create_application(APP));
     let new_empty = target(&vm);
     let check = || {
-        assert!((400..500).contains(&current.send_version(APP, &body).status));
+        assert!((400..500).contains(&current.send_version_raw(APP, &body).status));
         assert!(current.versions(APP).is_empty());
     };
     check();

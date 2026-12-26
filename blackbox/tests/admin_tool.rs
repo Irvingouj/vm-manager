@@ -29,7 +29,7 @@ fn with_board() -> (Vm, Machine) {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application_with(&json!({ "name": "board", "description": "Incidents" }))
         .expect_status(201);
-    api.send_version(
+    api.send_version_verified(
         "board",
         &version_body_declaring(
             &fixture_bundle(TRACED),

@@ -542,7 +542,7 @@ fn create_with_versions(vm: &Vm, application: &str, versions: u64) {
     api.create_application(application).expect_status(201);
     api.share_with_everyone(application);
     for number in 1..=versions {
-        let sent = api.send_version(
+        let sent = api.send_version_verified(
             application,
             &version_body(&marked_bundle(&version_marker(application, number))),
         );
@@ -654,7 +654,9 @@ fn a_go_back_after_disconnect_uses_the_older_declaration_on_the_first_request() 
         &blackbox::fixture_bundle("operations.js"),
         &[(UNCHANGED, "read")],
     );
-    owner.send_version("board", &second).expect_status(201);
+    owner
+        .send_version_verified("board", &second)
+        .expect_status(201);
     let user = visitor().in_groups(&[CREW]);
     let query = op("query", &select_one(UNCHANGED));
     let (before, answer) = s.one(&user, "board", &query);

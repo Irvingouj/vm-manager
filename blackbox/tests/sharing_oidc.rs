@@ -53,7 +53,7 @@ fn get(at: &Installation, credential: &str, target: &str) -> Response {
 /// `fixtures/honest.js` as its first Version, shared with nobody.
 fn create(at: &Installation, credential: &str, name: &str) {
     post_as_tool(at, credential, "/v1/applications", &json!({ "name": name })).expect_status(201);
-    blackbox::sessions::send_tool_version(
+    blackbox::sessions::send_tool_version_verified(
         at,
         credential,
         name,
@@ -448,7 +448,7 @@ fn a_person_taken_out_of_a_group_at_the_provider_stops_being_a_contributor_at_th
     contributors(&at, &ada_credential, &add(&[group("devops")])).expect_status(200);
     let grace_credential = at.tool_credential_for(GRACE);
     let versions = format!("/v1/applications/{APP}/versions");
-    blackbox::sessions::send_tool_version(
+    blackbox::sessions::send_tool_version_verified(
         &at,
         &grace_credential,
         APP,

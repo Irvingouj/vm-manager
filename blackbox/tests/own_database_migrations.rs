@@ -243,7 +243,7 @@ fn a_list_that_does_not_continue_the_earlier_one_is_409_migrations_diverged_and_
     // The field left out means an empty list: diverged too.
     let sent = own
         .api()
-        .send_bundle("board", &blackbox::vm::fixture_bundle("operations.js"));
+        .send_bundle_verified("board", &blackbox::vm::fixture_bundle("operations.js"));
     assert_api_error(&sent, 409, "migrations-diverged");
     assert_eq!(
         db.fingerprint(),

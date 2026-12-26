@@ -54,7 +54,7 @@ impl Calls {
     fn on(own: Own) -> Self {
         own.create(APP);
         let body = version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[first_tables()]);
-        let sent = own.send_body(APP, &body);
+        let sent = own.send_body_verified(APP, &body);
         if sent.status != 201 {
             own.vm.fail(&format!(
                 "expected `201` sending {FIXTURE} as a Version of {APP:?}, got\n{}",
@@ -73,7 +73,7 @@ impl Calls {
             h.own.create(name);
             let body =
                 version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[first_tables()]);
-            let sent = h.own.send_body(name, &body);
+            let sent = h.own.send_body_verified(name, &body);
             if sent.status != 201 {
                 h.own.vm.fail(&format!(
                     "expected `201` sending {FIXTURE} as a Version of {name:?}, got\n{}",

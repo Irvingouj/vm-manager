@@ -40,7 +40,9 @@ fn neither_private_scope_accepts_an_old_cursor_for_the_same_user_and_prefix() {
     let deploy_and_page = |generation: &str| {
         owner.create_application("board").expect_status(201);
         owner.share_with_everyone("board");
-        owner.send_version("board", &version).expect_status(201);
+        owner
+            .send_version_verified("board", &version)
+            .expect_status(201);
         ["application", "user"].map(|scope| {
             let last = format!("docs/z-{scope}-{generation}");
             for key in ["before", "docs/a", &last] {

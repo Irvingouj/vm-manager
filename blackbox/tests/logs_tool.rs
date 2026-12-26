@@ -243,7 +243,7 @@ fn vm_logs_in_words_says_no_entries_and_says_an_entry_was_cut() {
         "expected the words `no entries` with no entry yet, got\n{none}"
     );
     let api = own.vm.api_as(&installer());
-    api.send_bundle("board", &prints_bundle("v2", 1))
+    api.send_bundle_verified("board", &prints_bundle("v2", 1))
         .expect_status(201);
     let long = post_to(
         &own.vm,

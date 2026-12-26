@@ -21,7 +21,7 @@ fn the_refusal_holds_the_lines_printed_with_their_levels_and_the_log_says_it() {
     let vm = Vm::with_stand_in(&[]);
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("kept"));
-    let answer = api.send_bundle("board", PRINTS_THEN_THROWS);
+    let answer = api.send_bundle_verified("board", PRINTS_THEN_THROWS);
     let error = assert_refused(&answer, "load-threw");
     let printed: Vec<(Value, Value)> = error["printed"]
         .as_array()
@@ -79,13 +79,13 @@ fn printed_is_bounded_to_200_lines_and_a_line_to_8192_bytes() {
     api.create_application("board").expect_status(201);
     let many =
         "for (let i = 0; i < 201; i++) console.log(\"line \" + i);\nthrow new Error(\"MANY\");\n";
-    let error = assert_refused(&api.send_bundle("board", many), "load-threw");
+    let error = assert_refused(&api.send_bundle_verified("board", many), "load-threw");
     let printed = error["printed"].as_array().cloned().unwrap_or_default();
     assert_eq!(printed.len(), 200, "201 lines give 200");
     assert_eq!(printed[0]["message"], "line 0");
     assert_eq!(printed[199]["message"], "line 199");
     let long = "console.log(\"x\".repeat(9000));\nthrow new Error(\"LONG\");\n";
-    let error = assert_refused(&api.send_bundle("board", long), "load-threw");
+    let error = assert_refused(&api.send_bundle_verified("board", long), "load-threw");
     let kept = error["printed"][0]["message"].as_str().unwrap_or_default();
     assert!(
         (8191..=8192).contains(&kept.len()) && kept.chars().all(|c| c == 'x'),
@@ -101,7 +101,7 @@ fn a_load_not_finished_says_its_limit_in_the_log() {
     api.create_application("board").expect_status(201);
     // Worst case while red: `201` at once.
     let error = assert_refused(
-        &api.send_bundle("board", "for (;;) {}\n"),
+        &api.send_bundle_verified("board", "for (;;) {}\n"),
         "load-not-finished",
     );
     let record = vm.wait_for_record("a `version-not-loaded` record", |r| {

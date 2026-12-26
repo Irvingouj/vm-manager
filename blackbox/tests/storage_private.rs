@@ -28,7 +28,7 @@ fn install_private(s: &Storage, app: &str) {
     let api = s.vm.api_as(&installer());
     api.create_application(app).expect_status(201);
     api.share_with_everyone(app);
-    api.send_version(app, &version_body_with_kinds(&built(APP).bundle, &[]))
+    api.send_version_verified(app, &version_body_with_kinds(&built(APP).bundle, &[]))
         .expect_status(201);
 }
 
@@ -310,7 +310,7 @@ fn same_key_across_users_applications_versions_and_shared_storage() {
         "not-declared"
     );
     let second = version_body_of(&project);
-    api.send_version(APP, &second).expect_status(201);
+    api.send_version_verified(APP, &second).expect_status(201);
     assert_eq!(upload(shared(&writer, "put"), b"shared").json()["size"], 6);
     check_bytes(
         request(&s, APP, &writer, "/user/serve"),

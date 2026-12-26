@@ -1117,18 +1117,19 @@ fn expiry_removes_the_hosted_directory_without_following_links_to_external_git()
 #[test]
 fn repeated_restarts_finish_one_expiry_across_version_file_and_push_batches() {
     let vm = with_application(admin::start());
-    let (_client, sha) = seeded(&vm);
-    let repo = repository(vm.platform());
     let db = admin::platform_sql(&vm);
     let owner = vm.api_as(&dana());
     let file = File::new("handler.txt", "handler\n");
     put_file(&owner, APP, &file.bytes).expect_status(201);
-    let mut version = version_with(
+    let version = version_with(
         &blackbox::api::marked_bundle("old"),
         &static_member("handler", std::slice::from_ref(&file)),
     );
-    version["git_commit"] = Value::String(sha);
-    owner.send_version(APP, &version).expect_status(201);
+    // The verified fixture publishes one real push and makes the repository.
+    owner
+        .send_version_verified(APP, &version)
+        .expect_status(201);
+    let repo = repository(vm.platform());
     assert_eq!(
         db.value("SELECT count(*) FROM version_static_files")
             .as_deref(),

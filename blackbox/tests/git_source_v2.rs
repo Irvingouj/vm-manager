@@ -949,7 +949,7 @@ fn tool_after_reuse(base: Option<&str>) {
     assert!((200..300).contains(&retry.status));
     assert_eq!(retry.json()["receipt"], publication["receipt"]);
     assert_eq!(owner.get(PUSHES).expect_status(200).json(), prior);
-    owner.send_version(APP, &version).expect_status(201);
+    owner.send_version_raw(APP, &version).expect_status(201);
     admin::delete(&owner, APP);
     let vm = admin::restart_after_expiry(vm, APP);
     let current = vm.api_as(&dana().in_groups(&[BUILDERS]));
@@ -972,9 +972,9 @@ fn tool_after_reuse(base: Option<&str>) {
         current.get(&path).expect_status(200).body().to_vec()
     };
     let advertised = refs();
-    assert!((400..500).contains(&current.send_version(APP, &version).status));
+    assert!((400..500).contains(&current.send_version_raw(APP, &version).status));
     let source = current.post(SOURCE, &upload);
-    let submission = current.send_version(APP, &version);
+    let submission = current.send_version_raw(APP, &version);
     let pushes = history();
     assert_eq!(
         (
@@ -1042,13 +1042,36 @@ fn hosted_publication_retries_return_the_server_receipt_even_after_restart() {
         assert_eq!(api.get(PUSHES).expect_status(200).json(), history);
     };
     retry(&vm);
+    {
+        let repo = blackbox::git_backup::repository(vm.platform());
+        let saved = vm
+            .platform()
+            .data_home()
+            .join("retry-source-unavailable-repository");
+        let displaced = blackbox::git_backup::DisplacedPath::move_aside(&repo, &saved);
+        assert!(!repo.try_exists().unwrap());
+        let before_saved = blackbox::git_backup::snapshot(&saved);
+        retry(&vm);
+        assert!(
+            !repo.try_exists().unwrap(),
+            "a committed-publication retry recreated or touched the unavailable repository"
+        );
+        assert_eq!(
+            blackbox::git_backup::snapshot(&saved),
+            before_saved,
+            "a committed-publication retry changed the unavailable repository"
+        );
+        displaced.restore();
+        assert!(repo.is_dir());
+    }
+    retry(&vm);
     let vm = vm.restart();
     retry(&vm);
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let members = [user("alice")];
     contributors_ok(&owner, &vm, APP, &add(&members));
     let other = vm.api_as(&alice());
-    assert!((400..500).contains(&other.send_version(APP, &version).status));
+    assert!((400..500).contains(&other.send_version_raw(APP, &version).status));
     assert!((400..500).contains(&other.post(SOURCE, &upload).status));
     contributors_ok(&owner, &vm, APP, &remove(&members));
     assert!((400..500).contains(&other.post(SOURCE, &upload).status));

@@ -33,7 +33,7 @@ fn board() -> Vm {
     owner.create_application(BOARD).expect_status(201);
     for marker in ["first", "second"] {
         owner
-            .send_bundle(BOARD, &marked_bundle(marker))
+            .send_bundle_verified(BOARD, &marked_bundle(marker))
             .expect_status(201);
     }
     vm
@@ -181,12 +181,12 @@ fn direct_removal(change: Change) {
         let db = OwnDatabase::find(vm.platform(), BOARD).unwrap();
         assert_eq!(db.column("SELECT label FROM seeded"), ["seeded by 0000"]);
         assert_api_error(
-            &owner.send_bundle(BOARD, &marked_bundle("short")),
+            &owner.send_bundle_verified(BOARD, &marked_bundle("short")),
             409,
             "migrations-diverged",
         );
         owner
-            .send_version(BOARD, &extended_version())
+            .send_version_verified(BOARD, &extended_version())
             .expect_status(201);
         assert_eq!(db.column("SELECT label FROM seeded"), ["seeded by 0000"]);
         assert_served_by(&vm, &vm.get_as(&alice(), BOARD, "/"), BOARD, "third", 3);
@@ -345,7 +345,7 @@ fn recording_checks_the_latest_migrations_after_the_lock_wait() {
     // the exact database representation of an accepted list in this rig.
     owner.create_application("source").expect_status(201);
     owner
-        .send_version("source", &extended_version())
+        .send_version_verified("source", &extended_version())
         .expect_status(201);
     let short =
         owner.verified_version_body(BOARD, &blackbox::api::version_body(&marked_bundle("short")));

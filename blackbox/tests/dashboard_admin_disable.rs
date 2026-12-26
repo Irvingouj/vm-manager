@@ -343,7 +343,7 @@ fn enabling_by_its_button_serves_it_again_by_the_version_that_serves_now() {
         "disabled",
         "disable",
     );
-    api.send_version(APP, &version_body(&marked_bundle("v2")))
+    api.send_version_verified(APP, &version_body(&marked_bundle("v2")))
         .expect_status(201);
     let answer = press_enable(&dashboard, APP);
     assert_changed(

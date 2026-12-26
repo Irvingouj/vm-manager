@@ -28,7 +28,7 @@ fn a_contributor_sends_a_version_and_gets_201_with_its_record() {
     api.create_application("board").expect_status(201);
     let bundle = marked_bundle("first");
     let declared_access = json!({ "resources": {} });
-    let response = api.send_version(
+    let response = api.send_version_verified(
         "board",
         &json!({
             "bundle": bundle,
@@ -83,7 +83,7 @@ fn declared_access_is_kept_as_sent_for_each_kind_of_access() {
         }
     });
     let commit = blackbox::source::commit_of(2);
-    let response = api.send_version(
+    let response = api.send_version_verified(
         "board",
         &json!({
             "bundle": marked_bundle("access"),
@@ -129,7 +129,7 @@ fn versions_are_numbered_1_2_3_in_the_order_they_were_sent() {
     api.create_application("board").expect_status(201);
     let mut sent = Vec::new();
     for n in 1..=3_u64 {
-        let response = api.send_bundle("board", &marked_bundle(&format!("v{n}")));
+        let response = api.send_bundle_verified("board", &marked_bundle(&format!("v{n}")));
         response.expect_status(201);
         let version = response.json();
         assert_eq!(

@@ -43,7 +43,7 @@ fn start() -> Leaver {
     own.create(APP);
     let body =
         version_body_with_migrations(&fixture_bundle("client-leaves.js"), &[], &[first_tables()]);
-    let sent = own.send_body(APP, &body);
+    let sent = own.send_body_verified(APP, &body);
     if sent.status != 201 {
         own.vm.fail(&format!(
             "expected `201` sending client-leaves.js as a Version of {APP:?}, got\n{}",

@@ -126,7 +126,7 @@ fn sign_in_sharing_and_not_there_are_answered_as_that_whatever_length_is_stated_
     let alice = alice();
     let api = vm.api_as(&alice);
     api.create_application("body-private").expect_status(201);
-    api.send_bundle("body-private", &fixture_bundle("body-request.js"))
+    api.send_bundle_verified("body-private", &fixture_bundle("body-request.js"))
         .expect_status(201);
     let bob = bob().in_groups(&["staff"]);
     let cases: [(&str, String, Option<&User>, u16); 3] = [

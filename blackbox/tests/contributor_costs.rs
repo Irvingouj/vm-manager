@@ -15,7 +15,7 @@ fn time_accepted_contributor_writes() {
     let vm = vm();
     let api = vm.api_as(&alice());
     api.create_application(BOARD).expect_status(201);
-    api.send_bundle(BOARD, &marked_bundle("first"))
+    api.send_bundle_verified(BOARD, &marked_bundle("first"))
         .expect_status(201);
     let next = version_body(&marked_bundle("later"));
     let share = add(&[user(&bob().id)]);
@@ -33,7 +33,7 @@ fn time_accepted_contributor_writes() {
         assert_eq!(shared.json()[changed][0]["user"], bob().id);
 
         let start = Instant::now();
-        let sent = api.send_version(BOARD, &next);
+        let sent = api.send_version_verified(BOARD, &next);
         let version_us = start.elapsed().as_micros();
         sent.expect_status(201);
         let number = sample + 2;

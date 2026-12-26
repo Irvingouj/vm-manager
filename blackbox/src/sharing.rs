@@ -324,7 +324,7 @@ pub fn create_unshared(vm: &Vm, creator: &User, name: &str, file: &str) {
             created.describe()
         ));
     }
-    let sent = api.send_version(name, &version_body(&fixture_bundle(file)));
+    let sent = api.send_version_verified(name, &version_body(&fixture_bundle(file)));
     if sent.status != 201 {
         vm.fail(&format!(
             "expected `201` sending {file} as the first Version of {name:?}, got\n{}",

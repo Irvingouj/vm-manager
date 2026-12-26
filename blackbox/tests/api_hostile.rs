@@ -227,7 +227,7 @@ fn fields_the_platform_sets_are_refused_when_sending_a_version() {
     // The request without them is taken, and the platform sets the rest.
     let response = vm
         .api_as(&mallory())
-        .send_version("mine", &version_body(&bundle));
+        .send_version_verified("mine", &version_body(&bundle));
     assert!(
         response.status == 201,
         "expected the request with the members it has to be taken (201), got\n{}",

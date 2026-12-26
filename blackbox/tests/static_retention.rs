@@ -31,7 +31,7 @@ fn upload(api: &Api<'_>, file: &File, status: u16) {
 }
 
 fn list_in_version(api: &Api<'_>, files: &[File]) -> Response {
-    api.send_version(
+    api.send_version_verified(
         APP,
         &version_with(&marked_bundle("files"), &static_member("handler", files)),
     )
@@ -486,7 +486,7 @@ fn expiry_removes_only_the_retiring_applications_static_files_and_pieces() {
     owner.create_application("neighbour").expect_status(201);
     put_file(&owner, "neighbour", &neighbour.bytes).expect_status(201);
     owner
-        .send_version(
+        .send_version_verified(
             "neighbour",
             &version_with(
                 &marked_bundle("neighbour"),

@@ -191,7 +191,7 @@ fn restart_keeps_the_reservation_deadline_versions_files_and_access_lists() {
     )
     .expect_status(201);
     owner
-        .send_bundle(APP, &marked_bundle("second"))
+        .send_bundle_verified(APP, &marked_bundle("second"))
         .expect_status(201);
     let before = state_of(&owner, APP);
     let deleted = delete(&owner, APP);
@@ -275,7 +275,7 @@ fn an_old_application_cookie_cannot_sign_the_same_contributor_into_a_replacement
     at.vm = expire_and_restart(at.vm, APP);
     browser.reach(at.vm.address());
     create_when_free(|| post_as_tool(&at, &tool, "/v1/applications", &json!({"name":APP})));
-    blackbox::sessions::send_tool_version(
+    blackbox::sessions::send_tool_version_verified(
         &at,
         &tool,
         APP,
@@ -715,7 +715,7 @@ fn failed_retirement_shipment_preserves_the_outbox_and_retries_in_bounded_batche
     );
     own.vm
         .api_as(&carol())
-        .send_version(APP, &version)
+        .send_version_verified(APP, &version)
         .expect_status(201);
     let history = history_call("user", "public", "things", &json!({}));
     assert!(changes_of(&own.one(&carol(), APP, &history).1).is_empty());
@@ -932,7 +932,7 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
     );
     version["declared_access"]["jobs"] = json!(["digest"]);
     for number in 2..=35 {
-        let sent = own.api().send_version(APP, &version);
+        let sent = own.api().send_version_verified(APP, &version);
         assert_eq!(sent.expect_status(201).json()["number"], number);
     }
     own.vm
@@ -1061,7 +1061,9 @@ fn interrupted_batches_preserve_the_reservation_and_leave_the_replacement_alone(
         &[],
         &history::history_standard(),
     );
-    owner.send_version(APP, &version).expect_status(201);
+    owner
+        .send_version_verified(APP, &version)
+        .expect_status(201);
     let own = Own { vm };
     let fresh = own.own_database(APP);
     let oid = fresh
@@ -1167,7 +1169,7 @@ fn data_and_history_restore_then_expire_while_the_operation_log_survives_reuse()
     );
     let version =
         version_body_with_migrations(&marked_bundle("fresh"), &[], &history::history_standard());
-    new.send_version(APP, &version).expect_status(201);
+    new.send_version_verified(APP, &version).expect_status(201);
     let fresh = OwnDatabase::find(vm.platform(), APP).unwrap();
     assert!(fresh.column("SELECT title FROM things").is_empty());
     assert_served_by(&vm, &vm.get_as(&carol(), APP, "/"), APP, "fresh", 1);
@@ -1199,7 +1201,9 @@ fn check_private_namespaces(namespace: Namespace) {
     let owner = storage.vm.api_as(&alice());
     owner.create_application(APP).expect_status(201);
     owner.share_with_everyone(APP);
-    owner.send_version(APP, &version).expect_status(201);
+    owner
+        .send_version_verified(APP, &version)
+        .expect_status(201);
     let sql = platform_sql(&storage.vm);
     if matches!(namespace, Namespace::Legacy) {
         let stopped = kill(storage.vm);
@@ -1251,7 +1255,7 @@ fn check_private_namespaces(namespace: Namespace) {
     replace(&storage.vm, APP);
     let new = storage.vm.api_as(&carol());
     new.share_with_everyone(APP);
-    new.send_version(APP, &version).expect_status(201);
+    new.send_version_verified(APP, &version).expect_status(201);
     for (scope, _) in files {
         storage
             .vm
@@ -1313,7 +1317,7 @@ fn recurring_work_stops_and_cannot_replay_on_restore_or_follow_the_name() {
     replace(&vm, NAME);
     let new = vm.api_as(&carol());
     new.share_with_everyone(NAME);
-    new.send_version(NAME, &sdk::version_body_of(&built))
+    new.send_version_verified(NAME, &sdk::version_body_of(&built))
         .expect_status(201);
     assert_eq!(
         vm.api_as(&bob()).get(JOBS).expect_status(200).json()["jobs"],

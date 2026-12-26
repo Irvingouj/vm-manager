@@ -421,7 +421,7 @@ fn the_share_is_the_applications_whatever_version_its_requests_run() {
     let s = two_applications();
     let a_holders = holders(&s, A, 8, 14_000);
     assert_open(&s, 0, 128);
-    let sent = s.vm.api_as(&installer()).send_version(
+    let sent = s.vm.api_as(&installer()).send_version_verified(
         A,
         &blackbox::storage::version_body_with_kinds(
             &blackbox::vm::fixture_bundle("storage-stream-read.js"),

@@ -26,7 +26,9 @@ fn the_same_secret_and_host_require_a_fresh_binding_after_name_reuse() {
     let deploy = || {
         owner.create_application("board").expect_status(201);
         owner.share_with_everyone("board");
-        owner.send_version("board", &version).expect_status(201);
+        owner
+            .send_version_verified("board", &version)
+            .expect_status(201);
     };
     let origin = outbound.origin();
     origin.always(Reply::new(200));

@@ -270,7 +270,7 @@ pub fn send_site(
             sent.describe()
         );
     }
-    api.send_version(
+    api.send_version_verified(
         application,
         &version_with(&marked_bundle(marker), &static_member(not_found, files)),
     )

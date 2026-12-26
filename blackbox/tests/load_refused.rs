@@ -76,7 +76,7 @@ fn each_reason_is_422_with_its_members_and_nothing_changes() {
     let before = state_of(&api, "board");
     let mut failed = Vec::new();
     for (what, bundle, reason) in cases() {
-        let answer = api.send_bundle("board", &bundle);
+        let answer = api.send_bundle_verified("board", &bundle);
         if answer.status != 422 || answer.json()["error"]["reason"] != reason {
             failed.push(format!(
                 "{what}: expected `422` `{reason}`, got\n{}",
@@ -130,7 +130,7 @@ fn each_reason_is_422_with_its_members_and_nothing_changes() {
         );
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    let next = api.send_bundle("board", &marked_bundle("next"));
+    let next = api.send_bundle_verified("board", &marked_bundle("next"));
     next.expect_status(201);
     assert_eq!(next.json()["number"], 2, "no number used up");
 }
@@ -143,7 +143,7 @@ fn a_top_level_that_never_ends_is_load_not_finished_at_the_cpu_limit() {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("kept"));
     let before = state_of(&api, "board");
-    let answer = api.send_bundle("board", "for (;;) {}\n");
+    let answer = api.send_bundle_verified("board", "for (;;) {}\n");
     let error = assert_refused(&answer, "load-not-finished");
     assert_eq!(error["limit"], "cpu", "{error}");
     assert_eq!(state_of(&api, "board"), before, "nothing changed");
@@ -154,7 +154,7 @@ fn a_first_version_that_does_not_load_makes_no_own_database_and_applies_no_migra
     let own = Own::start();
     own.create("fresh");
     let migration = Migration::new("0000_first", &["CREATE TABLE \"kept\" (\"id\" integer);"]);
-    let refused = own.send_body(
+    let refused = own.send_body_verified(
         "fresh",
         &version_body_with_migrations(NAMED_THROW, &[], std::slice::from_ref(&migration)),
     );
@@ -184,7 +184,10 @@ fn a_name_longer_than_256_bytes_is_null_and_one_of_256_is_given() {
     for (length, expected) in [(256, Value::from("x".repeat(256))), (257, Value::Null)] {
         let bundle =
             format!("throw new ReferenceError(\"x\".repeat({length}) + \" is not defined\");\n");
-        let error = assert_refused(&api.send_bundle("board", &bundle), "load-not-defined");
+        let error = assert_refused(
+            &api.send_bundle_verified("board", &bundle),
+            "load-not-defined",
+        );
         assert_eq!(error["name"], expected, "a name of {length} bytes: {error}");
     }
 }
@@ -199,7 +202,7 @@ fn a_one_line_bundle_that_throws_says_the_bundle_s_column_in_column_and_in_the_f
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let bundle = "const n = 1; throw new Error(\"ONE-LINE-TOP\");";
-    let error = assert_refused(&api.send_bundle("board", bundle), "load-threw");
+    let error = assert_refused(&api.send_bundle_verified("board", bundle), "load-threw");
     let column = column_of(bundle, 1, "new Error");
     assert_eq!(error["line"], 1, "{error}");
     assert_eq!(error["column"], column, "{error}");

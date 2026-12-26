@@ -52,7 +52,7 @@ fn install(vm: &Vm, app: &str) {
     let owner = vm.api_as(&installer());
     owner.share_with_everyone(app);
     owner
-        .send_version(app, &version_body_of(fixture()))
+        .send_version_verified(app, &version_body_of(fixture()))
         .expect_status(201);
 }
 
@@ -155,7 +155,7 @@ fn omit_speech(vm: &Vm) {
     let mut undeclared = version_body_of(fixture());
     undeclared["declared_access"]["secrets"] = json!(["backup"]);
     vm.api_as(&installer())
-        .send_version(APP, &undeclared)
+        .send_version_verified(APP, &undeclared)
         .expect_status(201);
 }
 
@@ -230,7 +230,7 @@ fn a_job_rechecks_the_secret_declaration_as_its_owner_on_each_attempt() {
     assert_eq!(origin.the_request().target, "/hold");
     // Only the retry may use Version 3's newly declared Secret.
     o.vm.api_as(&installer())
-        .send_version(APP, &version_body_of(fixture()))
+        .send_version_verified(APP, &version_body_of(fixture()))
         .expect_status(201);
     release();
     let listed = wait::poll_until(
@@ -393,7 +393,9 @@ fn the_same_bundle_cannot_borrow_another_applications_name_or_a_previous_declara
     let owner = vm.api_as(&installer());
     omit_speech(vm);
     refused(&call(vm, &origin), "secret-unavailable");
-    owner.send_bundle(APP, &fixture().bundle).expect_status(201);
+    owner
+        .send_bundle_verified(APP, &fixture().bundle)
+        .expect_status(201);
     let current = Dummy::fresh();
     current.set(vm, APP, NAME, &origin.host(), "bearer");
     refused(&call(vm, &origin), "secret-unavailable");

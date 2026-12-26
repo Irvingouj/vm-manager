@@ -448,7 +448,7 @@ impl Storage {
             ));
         }
         api.share_with_everyone(name);
-        let sent = api.send_version(
+        let sent = api.send_version_verified(
             name,
             &version_body_with_kinds(&fixture_bundle(file), declared),
         );
