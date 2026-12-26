@@ -1,0 +1,449 @@
+holders,position,scope,check,expected,observed,pass
+0,1,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,1,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,1,function,attached_unchanged,definition unchanged,unchanged,true
+0,1,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,1,block,variant,BASE,BASE,true
+0,1,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,1,probe,tracking_none_all_calls,120,120,true
+0,1,probe,same_backend,one pid across 90 transactions,pid=2977677,true
+0,1,probe,distinct_xids,90,90,true
+0,1,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,1,probe,wrapper_calls,120,120,true
+0,1,probe,timed_rows,81,81,true
+0,1,probe,elapsed_valid,120,120,true
+0,1,probe,seen_measured_xids,81,81,true
+0,1,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,1,history,final_value,40,40,true
+0,1,history,row_count,40,40,true
+0,1,history,attribution,every row board/alice/user with request,all match,true
+0,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,1,history,sequence,values 1..40,last=40,true
+0,1,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,1,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=375.000; tracking=all,true
+0,1,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,1,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2925.000; tracking=all,true
+0,1,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,1,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+0,1,calibration,row_unchanged,40,40,true
+0,2,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,2,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,2,function,attached_unchanged,definition unchanged,unchanged,true
+0,2,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,2,block,variant,PLPGSQL,PLPGSQL,true
+0,2,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,2,probe,tracking_none_all_calls,120,120,true
+0,2,probe,same_backend,one pid across 90 transactions,pid=2977913,true
+0,2,probe,distinct_xids,90,90,true
+0,2,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,2,probe,wrapper_calls,120,120,true
+0,2,probe,timed_rows,81,81,true
+0,2,probe,elapsed_valid,120,120,true
+0,2,probe,seen_measured_xids,81,81,true
+0,2,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,2,history,final_value,40,40,true
+0,2,history,row_count,40,40,true
+0,2,history,attribution,every row board/alice/user with request,all match,true
+0,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,2,history,sequence,values 1..40,last=40,true
+0,2,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,2,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=302.000; tracking=all,true
+0,2,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,2,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2675.000; tracking=all,true
+0,2,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,2,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+0,2,calibration,row_unchanged,40,40,true
+0,3,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,3,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,3,function,attached_unchanged,definition unchanged,unchanged,true
+0,3,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,3,block,variant,PLPGSQL,PLPGSQL,true
+0,3,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,3,probe,tracking_none_all_calls,120,120,true
+0,3,probe,same_backend,one pid across 90 transactions,pid=2978143,true
+0,3,probe,distinct_xids,90,90,true
+0,3,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,3,probe,wrapper_calls,120,120,true
+0,3,probe,timed_rows,81,81,true
+0,3,probe,elapsed_valid,120,120,true
+0,3,probe,seen_measured_xids,81,81,true
+0,3,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,3,history,final_value,40,40,true
+0,3,history,row_count,40,40,true
+0,3,history,attribution,every row board/alice/user with request,all match,true
+0,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,3,history,sequence,values 1..40,last=40,true
+0,3,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,3,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=287.000; tracking=all,true
+0,3,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,3,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2760.000; tracking=all,true
+0,3,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,3,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+0,3,calibration,row_unchanged,40,40,true
+0,4,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,4,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,4,function,attached_unchanged,definition unchanged,unchanged,true
+0,4,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,4,block,variant,BASE,BASE,true
+0,4,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,4,probe,tracking_none_all_calls,120,120,true
+0,4,probe,same_backend,one pid across 90 transactions,pid=2978374,true
+0,4,probe,distinct_xids,90,90,true
+0,4,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,4,probe,wrapper_calls,120,120,true
+0,4,probe,timed_rows,81,81,true
+0,4,probe,elapsed_valid,120,120,true
+0,4,probe,seen_measured_xids,81,81,true
+0,4,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,4,history,final_value,40,40,true
+0,4,history,row_count,40,40,true
+0,4,history,attribution,every row board/alice/user with request,all match,true
+0,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,4,history,sequence,values 1..40,last=40,true
+0,4,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,4,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=303.000; tracking=all,true
+0,4,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,4,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2801.000; tracking=all,true
+0,4,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,4,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+0,4,calibration,row_unchanged,40,40,true
+0,5,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,5,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,5,function,attached_unchanged,definition unchanged,unchanged,true
+0,5,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,5,block,variant,PLPGSQL,PLPGSQL,true
+0,5,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,5,probe,tracking_none_all_calls,120,120,true
+0,5,probe,same_backend,one pid across 90 transactions,pid=2978706,true
+0,5,probe,distinct_xids,90,90,true
+0,5,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,5,probe,wrapper_calls,120,120,true
+0,5,probe,timed_rows,81,81,true
+0,5,probe,elapsed_valid,120,120,true
+0,5,probe,seen_measured_xids,81,81,true
+0,5,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,5,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,5,history,final_value,40,40,true
+0,5,history,row_count,40,40,true
+0,5,history,attribution,every row board/alice/user with request,all match,true
+0,5,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,5,history,sequence,values 1..40,last=40,true
+0,5,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,5,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=310.000; tracking=all,true
+0,5,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,5,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2770.000; tracking=all,true
+0,5,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,5,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+0,5,calibration,row_unchanged,40,40,true
+0,6,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,6,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,6,function,attached_unchanged,definition unchanged,unchanged,true
+0,6,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,6,block,variant,BASE,BASE,true
+0,6,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,6,probe,tracking_none_all_calls,120,120,true
+0,6,probe,same_backend,one pid across 90 transactions,pid=2978947,true
+0,6,probe,distinct_xids,90,90,true
+0,6,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,6,probe,wrapper_calls,120,120,true
+0,6,probe,timed_rows,81,81,true
+0,6,probe,elapsed_valid,120,120,true
+0,6,probe,seen_measured_xids,81,81,true
+0,6,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,6,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,6,history,final_value,40,40,true
+0,6,history,row_count,40,40,true
+0,6,history,attribution,every row board/alice/user with request,all match,true
+0,6,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,6,history,sequence,values 1..40,last=40,true
+0,6,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,6,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=293.000; tracking=all,true
+0,6,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,6,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2803.000; tracking=all,true
+0,6,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,6,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+0,6,calibration,row_unchanged,40,40,true
+0,7,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,7,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,7,function,attached_unchanged,definition unchanged,unchanged,true
+0,7,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,7,block,variant,BASE,BASE,true
+0,7,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,7,probe,tracking_none_all_calls,120,120,true
+0,7,probe,same_backend,one pid across 90 transactions,pid=2979165,true
+0,7,probe,distinct_xids,90,90,true
+0,7,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,7,probe,wrapper_calls,120,120,true
+0,7,probe,timed_rows,81,81,true
+0,7,probe,elapsed_valid,120,120,true
+0,7,probe,seen_measured_xids,81,81,true
+0,7,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,7,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,7,history,final_value,40,40,true
+0,7,history,row_count,40,40,true
+0,7,history,attribution,every row board/alice/user with request,all match,true
+0,7,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,7,history,sequence,values 1..40,last=40,true
+0,7,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,7,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=305.000; tracking=all,true
+0,7,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,7,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2825.000; tracking=all,true
+0,7,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,7,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+0,7,calibration,row_unchanged,40,40,true
+0,8,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+0,8,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+0,8,function,attached_unchanged,definition unchanged,unchanged,true
+0,8,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+0,8,block,variant,PLPGSQL,PLPGSQL,true
+0,8,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,8,probe,tracking_none_all_calls,120,120,true
+0,8,probe,same_backend,one pid across 90 transactions,pid=2979412,true
+0,8,probe,distinct_xids,90,90,true
+0,8,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+0,8,probe,wrapper_calls,120,120,true
+0,8,probe,timed_rows,81,81,true
+0,8,probe,elapsed_valid,120,120,true
+0,8,probe,seen_measured_xids,81,81,true
+0,8,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+0,8,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+0,8,history,final_value,40,40,true
+0,8,history,row_count,40,40,true
+0,8,history,attribution,every row board/alice/user with request,all match,true
+0,8,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+0,8,history,sequence,values 1..40,last=40,true
+0,8,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+0,8,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=313.000; tracking=all,true
+0,8,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+0,8,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2883.000; tracking=all,true
+0,8,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+0,8,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+0,8,calibration,row_unchanged,40,40,true
+24,1,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,1,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,1,function,attached_unchanged,definition unchanged,unchanged,true
+24,1,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,1,block,variant,BASE,BASE,true
+24,1,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,1,probe,tracking_none_all_calls,120,120,true
+24,1,probe,same_backend,one pid across 90 transactions,pid=2979664,true
+24,1,probe,distinct_xids,90,90,true
+24,1,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,1,probe,wrapper_calls,120,120,true
+24,1,probe,timed_rows,81,81,true
+24,1,probe,elapsed_valid,120,120,true
+24,1,probe,seen_measured_xids,81,81,true
+24,1,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,1,history,final_value,40,40,true
+24,1,history,row_count,40,40,true
+24,1,history,attribution,every row board/alice/user with request,all match,true
+24,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,1,history,sequence,values 1..40,last=40,true
+24,1,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,1,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=314.000; tracking=all,true
+24,1,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,1,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=3205.000; tracking=all,true
+24,1,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,1,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+24,1,calibration,row_unchanged,40,40,true
+24,2,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,2,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,2,function,attached_unchanged,definition unchanged,unchanged,true
+24,2,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,2,block,variant,PLPGSQL,PLPGSQL,true
+24,2,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,2,probe,tracking_none_all_calls,120,120,true
+24,2,probe,same_backend,one pid across 90 transactions,pid=2979919,true
+24,2,probe,distinct_xids,90,90,true
+24,2,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,2,probe,wrapper_calls,120,120,true
+24,2,probe,timed_rows,81,81,true
+24,2,probe,elapsed_valid,120,120,true
+24,2,probe,seen_measured_xids,81,81,true
+24,2,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,2,history,final_value,40,40,true
+24,2,history,row_count,40,40,true
+24,2,history,attribution,every row board/alice/user with request,all match,true
+24,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,2,history,sequence,values 1..40,last=40,true
+24,2,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,2,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=292.000; tracking=all,true
+24,2,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,2,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2787.000; tracking=all,true
+24,2,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,2,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=16.000; tracking=all,true
+24,2,calibration,row_unchanged,40,40,true
+24,3,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,3,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,3,function,attached_unchanged,definition unchanged,unchanged,true
+24,3,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,3,block,variant,PLPGSQL,PLPGSQL,true
+24,3,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,3,probe,tracking_none_all_calls,120,120,true
+24,3,probe,same_backend,one pid across 90 transactions,pid=2980174,true
+24,3,probe,distinct_xids,90,90,true
+24,3,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,3,probe,wrapper_calls,120,120,true
+24,3,probe,timed_rows,81,81,true
+24,3,probe,elapsed_valid,120,120,true
+24,3,probe,seen_measured_xids,81,81,true
+24,3,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,3,history,final_value,40,40,true
+24,3,history,row_count,40,40,true
+24,3,history,attribution,every row board/alice/user with request,all match,true
+24,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,3,history,sequence,values 1..40,last=40,true
+24,3,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,3,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=338.000; tracking=all,true
+24,3,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,3,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2847.000; tracking=all,true
+24,3,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,3,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+24,3,calibration,row_unchanged,40,40,true
+24,4,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,4,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,4,function,attached_unchanged,definition unchanged,unchanged,true
+24,4,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,4,block,variant,BASE,BASE,true
+24,4,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,4,probe,tracking_none_all_calls,120,120,true
+24,4,probe,same_backend,one pid across 90 transactions,pid=2980675,true
+24,4,probe,distinct_xids,90,90,true
+24,4,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,4,probe,wrapper_calls,120,120,true
+24,4,probe,timed_rows,81,81,true
+24,4,probe,elapsed_valid,120,120,true
+24,4,probe,seen_measured_xids,81,81,true
+24,4,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,4,history,final_value,40,40,true
+24,4,history,row_count,40,40,true
+24,4,history,attribution,every row board/alice/user with request,all match,true
+24,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,4,history,sequence,values 1..40,last=40,true
+24,4,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,4,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=304.000; tracking=all,true
+24,4,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,4,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2798.000; tracking=all,true
+24,4,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,4,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+24,4,calibration,row_unchanged,40,40,true
+24,5,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,5,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,5,function,attached_unchanged,definition unchanged,unchanged,true
+24,5,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,5,block,variant,PLPGSQL,PLPGSQL,true
+24,5,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,5,probe,tracking_none_all_calls,120,120,true
+24,5,probe,same_backend,one pid across 90 transactions,pid=2981304,true
+24,5,probe,distinct_xids,90,90,true
+24,5,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,5,probe,wrapper_calls,120,120,true
+24,5,probe,timed_rows,81,81,true
+24,5,probe,elapsed_valid,120,120,true
+24,5,probe,seen_measured_xids,81,81,true
+24,5,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,5,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,5,history,final_value,40,40,true
+24,5,history,row_count,40,40,true
+24,5,history,attribution,every row board/alice/user with request,all match,true
+24,5,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,5,history,sequence,values 1..40,last=40,true
+24,5,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,5,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=297.000; tracking=all,true
+24,5,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,5,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2826.000; tracking=all,true
+24,5,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,5,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=14.000; tracking=all,true
+24,5,calibration,row_unchanged,40,40,true
+24,6,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,6,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,6,function,attached_unchanged,definition unchanged,unchanged,true
+24,6,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,6,block,variant,BASE,BASE,true
+24,6,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,6,probe,tracking_none_all_calls,120,120,true
+24,6,probe,same_backend,one pid across 90 transactions,pid=2982074,true
+24,6,probe,distinct_xids,90,90,true
+24,6,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,6,probe,wrapper_calls,120,120,true
+24,6,probe,timed_rows,81,81,true
+24,6,probe,elapsed_valid,120,120,true
+24,6,probe,seen_measured_xids,81,81,true
+24,6,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,6,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,6,history,final_value,40,40,true
+24,6,history,row_count,40,40,true
+24,6,history,attribution,every row board/alice/user with request,all match,true
+24,6,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,6,history,sequence,values 1..40,last=40,true
+24,6,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,6,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=300.000; tracking=all,true
+24,6,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,6,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2846.000; tracking=all,true
+24,6,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,6,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=13.000; tracking=all,true
+24,6,calibration,row_unchanged,40,40,true
+24,7,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=sql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,7,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,7,function,attached_unchanged,definition unchanged,unchanged,true
+24,7,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,7,block,variant,BASE,BASE,true
+24,7,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,7,probe,tracking_none_all_calls,120,120,true
+24,7,probe,same_backend,one pid across 90 transactions,pid=2982801,true
+24,7,probe,distinct_xids,90,90,true
+24,7,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,7,probe,wrapper_calls,120,120,true
+24,7,probe,timed_rows,81,81,true
+24,7,probe,elapsed_valid,120,120,true
+24,7,probe,seen_measured_xids,81,81,true
+24,7,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,7,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,7,history,final_value,40,40,true
+24,7,history,row_count,40,40,true
+24,7,history,attribution,every row board/alice/user with request,all match,true
+24,7,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,7,history,sequence,values 1..40,last=40,true
+24,7,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,7,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=318.000; tracking=all,true
+24,7,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,7,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2814.000; tracking=all,true
+24,7,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,7,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=16.000; tracking=all,true
+24,7,calibration,row_unchanged,40,40,true
+24,8,function,metadata_unchanged,language matches variant; arguments/result/attributes/owner/acl/search_path unchanged,"before_language=sql; after_language=plpgsql; non_language_same=true; after=|text|false|v|u|search_path=pg_catalog, pg_temp|vm_platform_1_app_1_platform|vm_platform_1_app_1_platform=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_runtime=X/vm_platform_1_app_1_platform;vm_platform_1_app_1_owner=X/vm_platform_1_app_1_platform|false",true
+24,8,function,privileges_unchanged,transaction_key runtime=t owner=t; attached runtime=f; identity owner=t,t|t|f|t,true
+24,8,function,attached_unchanged,definition unchanged,unchanged,true
+24,8,function,exact_rw_ro_results,rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid,rw=true/true; ro=true/true; pid_same=true,true
+24,8,block,variant,PLPGSQL,PLPGSQL,true
+24,8,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,8,probe,tracking_none_all_calls,120,120,true
+24,8,probe,same_backend,one pid across 90 transactions,pid=2983446,true
+24,8,probe,distinct_xids,90,90,true
+24,8,probe,p2_same_xid_per_transaction,27 measured P2 transactions match,27,true
+24,8,probe,wrapper_calls,120,120,true
+24,8,probe,timed_rows,81,81,true
+24,8,probe,elapsed_valid,120,120,true
+24,8,probe,seen_measured_xids,81,81,true
+24,8,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+24,8,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+24,8,history,final_value,40,40,true
+24,8,history,row_count,40,40,true
+24,8,history,attribution,every row board/alice/user with request,all match,true
+24,8,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+24,8,history,sequence,values 1..40,last=40,true
+24,8,calibration,calibration/identity_calls,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,attached=1; transaction_key=1; capture=0; capture_pair=0; capture_guard=0,true
+24,8,calibration,identity/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=300.000; tracking=all,true
+24,8,calibration,calibration/captured_calls,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,attached=1; transaction_key=1; capture=1; capture_pair=1; capture_guard=2,true
+24,8,calibration,captured/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=2885.000; tracking=all,true
+24,8,calibration,calibration/neutral_calls,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,attached=0; transaction_key=0; capture=0; capture_pair=0; capture_guard=0,true
+24,8,calibration,neutral/wrapper_result,wrapper succeeds; elapsed>=0; tracking=all,elapsed=15.000; tracking=all,true
+24,8,calibration,row_unchanged,40,40,true

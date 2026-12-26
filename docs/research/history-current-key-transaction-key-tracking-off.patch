@@ -1,0 +1,205 @@
+--- history-current-key-low-overhead-probe.rs
++++ history-current-key-transaction-key-tracking-off-probe.rs
+@@ -2 +2 @@
+-//! docs/research/history-current-key-low-overhead.md.
++//! docs/research/history-current-key-transaction-key-tracking-off.md.
+@@ -7,2 +7,4 @@
+-//! statement. Exact VM function call counts are calibrated separately after
+-//! the timed rounds with `track_functions=all` and rollback.
++//! statement. LO_VARIANT=BASE uses installed `vm.transaction_key()`;
++//! LO_VARIANT=PLPGSQL replaces it in this disposable database only.
++//! Exact VM function call counts are calibrated separately after the timed
++//! rounds with `track_functions=all` and rollback.
+@@ -10,2 +12,2 @@
+-//! Environment: LO_HOLDERS, LO_POSITION, LO_RAW_OUT, LO_CONTROLS_OUT.
+-//! No secret or captured value is written.
++//! Environment: LO_VARIANT, LO_HOLDERS, LO_POSITION, LO_RAW_OUT,
++//! LO_CONTROLS_OUT. No secret or captured value is written.
+@@ -573,0 +576,5 @@
++    let variant = env_required("LO_VARIANT");
++    assert!(
++        variant == "BASE" || variant == "PLPGSQL",
++        "LO_VARIANT must be BASE or PLPGSQL"
++    );
+@@ -596 +603 @@
+-        "holders,position,round,cell_position,arm,target,pid,xid,tracking,request_us,wrapper_us"
++        "variant,holders,position,round,cell_position,arm,target,pid,xid,tracking,request_us,wrapper_us"
+@@ -620,0 +628,74 @@
++    let before = key_metadata(&admin);
++    let attached_before = admin
++        .value("SELECT pg_catalog.pg_get_functiondef('vm.attached()'::pg_catalog.regprocedure)")
++        .unwrap_or_default();
++    if variant == "PLPGSQL" {
++        admin.batch(EXPERIMENTAL_TRANSACTION_KEY);
++    }
++    let after = key_metadata(&admin);
++    let attached_after = admin
++        .value("SELECT pg_catalog.pg_get_functiondef('vm.attached()'::pg_catalog.regprocedure)")
++        .unwrap_or_default();
++    let language_ok = after.0 == if variant == "BASE" { "sql" } else { "plpgsql" };
++    let metadata_ok = before.1 == after.1 && language_ok;
++    record(
++        &mut controls,
++        holders,
++        position,
++        "function",
++        "metadata_unchanged",
++        "language matches variant; arguments/result/attributes/owner/acl/search_path unchanged",
++        &format!(
++            "before_language={}; after_language={}; non_language_same={}; after={}",
++            before.0,
++            after.0,
++            before.1 == after.1,
++            after.1
++        ),
++        metadata_ok,
++    );
++    record(
++        &mut controls,
++        holders,
++        position,
++        "function",
++        "privileges_unchanged",
++        "transaction_key runtime=t owner=t; attached runtime=f; identity owner=t",
++        &privileges(&admin, &t.own),
++        privileges(&admin, &t.own) == "t|t|f|t",
++    );
++    record(
++        &mut controls,
++        holders,
++        position,
++        "function",
++        "attached_unchanged",
++        "definition unchanged",
++        if attached_before == attached_after {
++            "unchanged"
++        } else {
++            "changed"
++        },
++        attached_before == attached_after,
++    );
++    let exact = exact_key_results(&admin);
++    record(
++        &mut controls,
++        holders,
++        position,
++        "function",
++        "exact_rw_ro_results",
++        "rw exact=true assigns_xid=true; ro exact=true no_xid=true; same pid",
++        &exact.1,
++        exact.0,
++    );
++    record(
++        &mut controls,
++        holders,
++        position,
++        "block",
++        "variant",
++        &variant,
++        &variant,
++        true,
++    );
+@@ -731,0 +813 @@
++                        variant.clone(),
+@@ -1019,0 +1102,101 @@
++}
++
++const EXPERIMENTAL_TRANSACTION_KEY: &str = r#"CREATE OR REPLACE FUNCTION vm.transaction_key() RETURNS text
++LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE
++SET search_path = pg_catalog, pg_temp
++AS $f$
++BEGIN
++    IF pg_catalog.current_setting('transaction_read_only')::boolean THEN
++        RETURN pg_catalog.pg_backend_pid()::text
++            || '/' || coalesce((SELECT l.virtualtransaction
++                                  FROM pg_catalog.pg_locks l
++                                 WHERE l.locktype = 'virtualxid'
++                                   AND l.pid = pg_catalog.pg_backend_pid()
++                                   AND l.virtualxid = l.virtualtransaction
++                                 LIMIT 1), '-')
++            || '/' || ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text;
++    END IF;
++    RETURN pg_catalog.pg_backend_pid()::text
++        || '/' || pg_catalog.pg_current_xact_id()::text
++        || '/' || ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text;
++END
++$f$;"#;
++
++fn key_metadata(admin: &Sql) -> (String, String) {
++    let rows = admin.batch(
++        "SELECT l.lanname,
++                concat_ws('|',
++                  pg_catalog.pg_get_function_identity_arguments(p.oid),
++                  pg_catalog.format_type(p.prorettype, NULL),
++                  p.prosecdef::text, p.provolatile::text, p.proparallel::text,
++                  coalesce(pg_catalog.array_to_string(p.proconfig, '|'), ''),
++                  pg_catalog.pg_get_userbyid(p.proowner),
++                  coalesce(pg_catalog.array_to_string(p.proacl, ';'), ''),
++                  CASE WHEN p.proacl IS NULL THEN true
++                       ELSE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a
++                                    WHERE a.grantee = 0) END::text)
++           FROM pg_catalog.pg_proc p
++           JOIN pg_catalog.pg_language l ON l.oid = p.prolang
++          WHERE p.oid = 'vm.transaction_key()'::pg_catalog.regprocedure",
++    );
++    assert_eq!(rows.len(), 1, "expected one transaction_key row");
++    let row = &rows[0];
++    (cell(row, 0), cell(row, 1))
++}
++
++fn privileges(admin: &Sql, db: &OwnDatabase) -> String {
++    admin
++        .value(&format!(
++            "SELECT concat_ws('|',
++               pg_catalog.has_function_privilege({runtime}, 'vm.transaction_key()', 'EXECUTE'),
++               pg_catalog.has_function_privilege({owner}, 'vm.transaction_key()', 'EXECUTE'),
++               pg_catalog.has_function_privilege({runtime}, 'vm.attached()', 'EXECUTE'),
++               pg_catalog.has_function_privilege({owner}, 'vm.identity()', 'EXECUTE'))",
++            runtime = literal(&db.runtime),
++            owner = literal(&db.owner)
++        ))
++        .unwrap_or_default()
++}
++
++fn exact_key_results(admin: &Sql) -> (bool, String) {
++    let pid = admin
++        .value("SELECT pg_backend_pid()::text")
++        .unwrap_or_default();
++    admin.batch("BEGIN");
++    let rw = admin
++        .value(
++            "SELECT (vm.transaction_key() = pg_catalog.pg_backend_pid()::text
++             || '/' || pg_catalog.pg_current_xact_id()::text
++             || '/' || ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text)::text",
++        )
++        .unwrap_or_default();
++    let rwxid = admin
++        .value("SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL)::text")
++        .unwrap_or_default();
++    admin.batch("ROLLBACK");
++    admin.batch("BEGIN TRANSACTION READ ONLY");
++    let ro = admin
++        .value(
++            "SELECT (vm.transaction_key() = pg_catalog.pg_backend_pid()::text
++             || '/' || coalesce((SELECT l.virtualtransaction FROM pg_catalog.pg_locks l
++                 WHERE l.locktype = 'virtualxid' AND l.pid = pg_catalog.pg_backend_pid()
++                   AND l.virtualxid = l.virtualtransaction LIMIT 1), '-')
++             || '/' || ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text)::text",
++        )
++        .unwrap_or_default();
++    let roxid = admin
++        .value("SELECT (pg_catalog.pg_current_xact_id_if_assigned() IS NULL)::text")
++        .unwrap_or_default();
++    admin.batch("ROLLBACK");
++    let after_pid = admin
++        .value("SELECT pg_backend_pid()::text")
++        .unwrap_or_default();
++    let pass =
++        rw == "true" && ro == "true" && rwxid == "true" && roxid == "true" && pid == after_pid;
++    (
++        pass,
++        format!(
++            "rw={rw}/{rwxid}; ro={ro}/{roxid}; pid_same={}",
++            pid == after_pid
++        ),
++    )
