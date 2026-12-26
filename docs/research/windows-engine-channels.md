@@ -68,6 +68,17 @@ uses Mio 1.2.4. The compiler checked these interfaces:
 - the child runtime builder shape `new_current_thread().enable_io()
   .enable_time()` (the product currently enables time only).
 
+**Verified with the workspace protocol at `6440b6b3`.** A second clean,
+offline Windows target check used `crates/protocol` as a path dependency.
+The [public builders](../../crates/protocol/src/wire.rs) `client_builder()`,
+`requests_server_builder()` and `operations_server_builder(&config)` each
+accepted `handshake::<Adopted, bytes::Bytes>(io)` with `Adopted` defined as
+`DuplexPipeStream<pipe_mode::Bytes>`. The compiler checked the calls; the
+handshake futures were never polled. All 71 registry packages matched the
+standalone lockfile checksums. Of these, 67 matched workspace versions and
+checksums, including Mio 1.2.4. The four additions were `interprocess 2.4.11`,
+`doctest-file 1.1.1`, `recvmsg 1.0.0` and `widestring 1.2.1`.
+
 **Read from source — ownership on error remains unresolved.** The
 [conversion](https://docs.rs/interprocess/2.4.11/x86_64-pc-windows-msvc/src/interprocess/os/windows/named_pipe/tokio/stream/impl/handle.rs.html)
 returns an `OwnedHandle` in the error even if Tokio registration fails.
@@ -76,12 +87,11 @@ transfers ownership to Mio before registering the pipe. The error type
 alone cannot establish that the returned handle is still valid. Confirm
 single ownership on this failure path before adopting the dependency.
 
-**Not verified.** The check did not link or execute a Windows
+**Not verified.** The checks did not link or execute a Windows
 binary, open a pipe, perform H2 or child-spawn integration, or test native
-EOF/linger cleanup, IOCP registration, DACLs or standard-user behavior. The
-H2 check compiles the same builder chain in the scratch rather than the full
-`vibe-protocol` crate. `interprocess` contains internal `unsafe` (including
-Tokio's raw-handle adoption); only the scratch crate is `forbid(unsafe_code)`.
+EOF/linger cleanup, IOCP registration, DACLs or standard-user behavior.
+`interprocess` contains internal `unsafe` (including Tokio's raw-handle
+adoption); the scratch libraries forbid `unsafe` in their own code.
 All native Windows and process-integration limitations listed below remain.
 
 ## Residual limitations and blockers
