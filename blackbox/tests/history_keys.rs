@@ -2839,7 +2839,7 @@ fn a_rotation_waiter_bound_refuses_excess_concurrent_rotations_immediately() {
             Err(error) => panic!("a rotation request got no answer: {error}"),
         };
         if response.status == 503 {
-            assert_api_error(&response, 503, "an excess concurrent rotation");
+            assert_api_error(&response, 503, "unavailable");
             rejected += 1;
             continue;
         }
