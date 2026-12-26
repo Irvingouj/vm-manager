@@ -121,6 +121,20 @@ pub struct VmOptions {
     /// so that a test can send a signal to the program's group (what
     /// Ctrl-C at a terminal does) without sending it to the test runner.
     own_process_group: bool,
+    /// How the disposable child `vibe serve` starts against its initial CPU
+    /// guard (CONTRACT.md, "Initial CPU guard setup failures").
+    cpu_guard_setup: CpuGuardSetup,
+}
+
+/// How the disposable `vibe serve` child starts against its initial CPU
+/// guard: ordinarily, or on Linux with no pending signals allowed so that
+/// creating a POSIX CPU timer fails. Only the child is constrained; the test
+/// runner's own limits never change.
+#[derive(Clone, Copy, Debug)]
+enum CpuGuardSetup {
+    Ordinary,
+    #[cfg(target_os = "linux")]
+    ZeroPendingSignals,
 }
 
 /// How the harness's clients reach a program that serves TLS itself: the
@@ -172,6 +186,7 @@ impl Default for VmOptions {
             no_secret_key: false,
             memory_cap_mib: None,
             own_process_group: false,
+            cpu_guard_setup: CpuGuardSetup::Ordinary,
             tls: None,
             hidden: Vec::new(),
         }
@@ -271,6 +286,18 @@ impl VmOptions {
     #[must_use]
     pub fn own_process_group(mut self) -> Self {
         self.own_process_group = true;
+        self
+    }
+
+    /// On Linux, starts the disposable child `vibe serve` under
+    /// `prlimit --sigpending=0:0 -- <vibe>` before exec, so that creating a
+    /// POSIX CPU timer fails (CONTRACT.md, "Initial CPU guard setup
+    /// failures"). Only the child and what it starts inherit the limit; the
+    /// test runner's own limits are untouched.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn zero_pending_signals(mut self) -> Self {
+        self.cpu_guard_setup = CpuGuardSetup::ZeroPendingSignals;
         self
     }
 
@@ -622,13 +649,29 @@ impl Vm {
         within: Duration,
     ) -> Result<Self, String> {
         let args = options.args();
+        let binary = vm_binary();
+        let shown_binary = match options.cpu_guard_setup {
+            CpuGuardSetup::Ordinary => binary.display().to_string(),
+            #[cfg(target_os = "linux")]
+            CpuGuardSetup::ZeroPendingSignals => {
+                format!("prlimit --sigpending=0:0 -- {}", binary.display())
+            }
+        };
         let command_line = format!(
             "VIBE_DATABASE_URL=<{} on the test Postgres> {} {}",
             platform.name(),
-            vm_binary().display(),
+            shown_binary,
             args.join(" ")
         );
-        let mut command = Command::new(vm_binary());
+        let mut command = match options.cpu_guard_setup {
+            CpuGuardSetup::Ordinary => Command::new(binary),
+            #[cfg(target_os = "linux")]
+            CpuGuardSetup::ZeroPendingSignals => {
+                let mut command = Command::new("prlimit");
+                command.arg("--sigpending=0:0").arg("--").arg(binary);
+                command
+            }
+        };
         if options.clear_environment {
             command.env_clear();
         }
