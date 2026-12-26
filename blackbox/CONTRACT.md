@@ -7195,7 +7195,11 @@ in the own database. Both databases are used as the signed-in User.
   (`incidentId` or `body`) is malformed and writes nothing. The page is a
   bounded demo view: it reads at most 100 notes per incident and asks the
   Change history for at most the 10 newest changes of each note, saying
-  when a list is only partly shown. `[data-vm-note-author]` names the
+  when a list is only partly shown. The whole page shows at most 100 notes
+  in total, chosen in incident then note order before any history call,
+  and makes at most one bounded history read (for the 10 newest changes)
+  per shown note; omitted notes or changes are disclosed and no history
+  is read for an omitted note. `[data-vm-note-author]` names the
   `userId` of the note's newest change only when that change is a row
   change whose `new` row matches the note's current id and body; otherwise
   it says `Unknown`, never attributing a mismatching current body to an
