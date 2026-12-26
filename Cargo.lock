@@ -2982,6 +2982,7 @@ dependencies = [
  "vibe-engine",
  "vibe-protocol",
  "webpki-roots",
+ "whoami",
  "x509-parser",
  "zeroize",
  "zip",

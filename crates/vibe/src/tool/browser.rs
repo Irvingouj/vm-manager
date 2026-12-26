@@ -248,8 +248,18 @@ async fn ended(opened: &mut Option<Child>) -> std::io::Result<std::process::Exit
 /// The machine's host name, at most [`MAX_MACHINE`] bytes, without control
 /// characters; `machine` when the system gives none.
 fn machine_name() -> String {
+    #[cfg(not(target_os = "windows"))]
     let uname = rustix::system::uname();
+    #[cfg(not(target_os = "windows"))]
     let name = uname.nodename().to_string_lossy();
+    #[cfg(target_os = "windows")]
+    let name = whoami::hostname().unwrap_or_default();
+    kept_machine_name(&name)
+}
+
+/// `name` without control characters, at most [`MAX_MACHINE`] UTF-8 bytes
+/// and never part of a character; `machine` when nothing remains.
+fn kept_machine_name(name: &str) -> String {
     let mut kept = String::new();
     for c in name.chars().filter(|c| !c.is_control()) {
         if kept.len() + c.len_utf8() > MAX_MACHINE {
