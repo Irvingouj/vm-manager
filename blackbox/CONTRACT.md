@@ -1224,7 +1224,7 @@ of the version 1 shape (versions illustrative):
 ```json
 {
   "schema": 1,
-  "tool_version": "0.1.10",
+  "tool_version": "0.1.11",
   "sdk": {"bundled_version":"0.1.0","storage":["user","application","shared"],"postgres":true},
   "local": {"storage":"simulated","postgres":"simulated","file_bytes":5368709120,"request_body_bytes":5368774656},
   "installation": {"status":"available","version":"0.1.8","matches_tool":false,"file_bytes":5368709120,"request_body_bytes":5368774656,"private_storage":"available","storage":"available","postgres":"unavailable"},
