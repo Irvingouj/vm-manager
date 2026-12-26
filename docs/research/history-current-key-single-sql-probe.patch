@@ -1,0 +1,916 @@
+--- history-current-key-pair-probe.rs
++++ history-current-key-single-sql-probe.rs
+@@ -1,7 +1,13 @@
+-//! Bounded block probe for docs/research/history-current-key-pair.md.
++//! Bounded block probe for docs/research/history-current-key-single-sql.md.
++//!
++//! One block creates a disposable own database through the real program.
++//! With PAIR_ARM=BASE it measures the installed production `vm.attached()`.
++//! With PAIR_ARM=SQL it first replaces `vm.attached()` in that disposable
++//! database only with the single-SQL current-key experiment (same tag
++//! expression, roles, privileges, search path, authorization, exceptions,
++//! branches and cleanup), then measures it. No production source or schema
++//! file is changed.
+ //!
+-//! One block creates a disposable own database through the real program and
+-//! measures current-key single-row captured UPDATEs on a reused backend.
+ //! Environment: PAIR_ARM, PAIR_HOLDERS, PAIR_POSITION, PAIR_RAW_OUT,
+ //! PAIR_CONTROLS_OUT. No secret or captured value is written.
+ 
+@@ -11,11 +17,11 @@
+ use std::path::PathBuf;
+ use std::time::{Duration, Instant};
+ 
+-use blackbox::history::{APP, history};
+-use blackbox::own_database::{Migration, ident};
++use blackbox::history::{APP, NO_IDENTITY, attempt, history};
++use blackbox::own_database::{Migration, OwnDatabase, ident, literal};
+ use blackbox::people::alice;
+ use blackbox::postgres::shared;
+-use blackbox::sql::Sql;
++use blackbox::sql::{DbError, Sql};
+ use blackbox::transactions::{Txs, step};
+ use blackbox::vm::VmOptions;
+ use blackbox::wait;
+@@ -27,6 +33,96 @@
+ const TRANSACTIONS: usize = 8;
+ const INITIAL_VALUE: i64 = 0;
+ 
++const NO_IDENTITY_MESSAGE: &str = "no verifiable identity is attached to this transaction";
++const CURRENT_KEY_SOURCE: &str = "SELECT k1, k2 FROM vm.keys";
++const RETIRED_KEY_SOURCE: &str =
++    "SELECT k1, k2 FROM vm.key_history ORDER BY generation DESC LIMIT 1";
++
++const CURRENT_RW_REQUEST: &str = "control-current-rw";
++const CURRENT_RO_REQUEST: &str = "control-current-ro";
++const RETIRED_RW_REQUEST: &str = "control-retired-rw";
++const RETIRED_RO_REQUEST: &str = "control-retired-ro";
++
++const BASE_CURRENT_TAG: &str = concat!(
++    "pg_catalog.encode(pg_catalog.sha256(v_k2||pg_catalog.sha256(",
++    "v_k1||pg_catalog.convert_to('vm.ctxv1'||pg_catalog.chr(10)||v_key",
++    "||pg_catalog.chr(10)||v_identity,'UTF8'))),'hex')=pg_catalog.substr(v_ctx,1,64)"
++);
++const SQL_CURRENT_TAG: &str = concat!(
++    "pg_catalog.encode(pg_catalog.sha256(k.k2||pg_catalog.sha256(",
++    "k.k1||pg_catalog.convert_to('vm.ctxv1'||pg_catalog.chr(10)||v_key",
++    "||pg_catalog.chr(10)||v_identity,'UTF8'))),'hex')=pg_catalog.substr(v_ctx,1,64)"
++);
++const HISTORY_TAG: &str = concat!(
++    "pg_catalog.encode(pg_catalog.sha256(h.k2||pg_catalog.sha256(",
++    "h.k1||pg_catalog.convert_to('vm.ctxv1'||pg_catalog.chr(10)||v_key",
++    "||pg_catalog.chr(10)||v_identity,'UTF8'))),'hex')=pg_catalog.substr(v_ctx,1,64)"
++);
++
++const EXPERIMENTAL_ATTACHED: &str = r#"CREATE OR REPLACE FUNCTION vm.attached() RETURNS jsonb
++LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
++SET search_path = pg_catalog, pg_temp
++AS $f$
++DECLARE
++    v_ctx text := pg_catalog.current_setting('vm.ctx', true);
++    v_identity text;
++    v_matches boolean;
++    v_key text;
++BEGIN
++    IF v_ctx IS NULL OR pg_catalog.length(v_ctx) <= 64 THEN
++        RAISE EXCEPTION USING ERRCODE = 'VM001',
++            MESSAGE = 'no verifiable identity is attached to this transaction';
++    END IF;
++    v_identity := pg_catalog.substr(v_ctx, 65);
++    -- Look the transaction key up once for this verification call.
++    v_key := vm.transaction_key();
++    SELECT EXISTS (
++        SELECT 1
++          FROM vm.keys k
++         WHERE k.k1 IS NOT NULL AND k.k2 IS NOT NULL
++           AND pg_catalog.encode(pg_catalog.sha256(k.k2 || pg_catalog.sha256(
++                   k.k1 || pg_catalog.convert_to(
++                       'vm.ctx v1' || pg_catalog.chr(10) || v_key
++                       || pg_catalog.chr(10) || v_identity,
++                       'UTF8'))), 'hex')
++               = pg_catalog.substr(v_ctx, 1, 64)
++    ) INTO v_matches;
++    IF coalesce(v_matches, false) THEN
++        RETURN v_identity::jsonb;
++    END IF;
++    IF pg_catalog.current_setting('transaction_read_only')::boolean THEN
++        SELECT EXISTS (
++            SELECT 1
++              FROM vm.key_history h
++             WHERE v_key = ANY(h.read_only_transactions)
++               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
++                       h.k1 || pg_catalog.convert_to(
++                           'vm.ctx v1' || pg_catalog.chr(10) || v_key
++                           || pg_catalog.chr(10) || v_identity,
++                           'UTF8'))), 'hex')
++                   = pg_catalog.substr(v_ctx, 1, 64)
++        ) INTO v_matches;
++    ELSE
++        SELECT EXISTS (
++            SELECT 1
++              FROM vm.key_history h
++             WHERE h.retired_before_xid > pg_catalog.pg_current_xact_id()
++               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
++                       h.k1 || pg_catalog.convert_to(
++                           'vm.ctx v1' || pg_catalog.chr(10) || v_key
++                           || pg_catalog.chr(10) || v_identity,
++                           'UTF8'))), 'hex')
++                   = pg_catalog.substr(v_ctx, 1, 64)
++        ) INTO v_matches;
++    END IF;
++    IF NOT coalesce(v_matches, false) THEN
++        RAISE EXCEPTION USING ERRCODE = 'VM001',
++            MESSAGE = 'no verifiable identity is attached to this transaction';
++    END IF;
++    RETURN v_identity::jsonb;
++END
++$f$;"#;
++
+ const MEASUREMENT_SQL: [&str; 4] = [
+     "CREATE TABLE public.pair_items (id integer PRIMARY KEY, value integer NOT NULL);",
+     "INSERT INTO public.pair_items VALUES (1, 0);",
+@@ -166,6 +262,14 @@
+     }
+ }
+ 
++fn cell(row: &[Option<String>], index: usize) -> String {
++    row.get(index).cloned().flatten().unwrap_or_default()
++}
++
++fn squash(text: &str) -> String {
++    text.chars().filter(|c| !c.is_whitespace()).collect()
++}
++
+ fn parse_nonnegative(text: &str, what: &str) -> f64 {
+     let value: f64 = text
+         .parse()
+@@ -266,14 +370,12 @@
+         )
+         .into_iter()
+         .map(|row| {
+-            let pid = row[0]
+-                .as_deref()
+-                .and_then(|value| value.parse::<i64>().ok())
+-                .expect("advisory pid");
+-            let count = row[1]
+-                .as_deref()
+-                .and_then(|value| value.parse::<i64>().ok())
+-                .expect("advisory count");
++            let pid = cell(&row, 0)
++                .parse::<i64>()
++                .unwrap_or_else(|e| panic!("advisory pid: {e}"));
++            let count = cell(&row, 1)
++                .parse::<i64>()
++                .unwrap_or_else(|e| panic!("advisory count: {e}"));
+             (pid, count)
+         })
+         .collect()
+@@ -459,9 +561,609 @@
+     );
+ }
+ 
++#[derive(Debug)]
++struct FunctionCatalog {
++    definition: String,
++    arguments: String,
++    result: String,
++    security_definer: String,
++    volatility: String,
++    parallel: String,
++    language: String,
++    config: String,
++    owner: String,
++    acl: String,
++    public_acl: String,
++}
++
++fn function_catalog(admin: &Sql) -> FunctionCatalog {
++    let rows = admin.batch(
++        "SELECT pg_catalog.pg_get_functiondef(p.oid),
++                pg_catalog.pg_get_function_identity_arguments(p.oid),
++                pg_catalog.format_type(p.prorettype, NULL),
++                p.prosecdef::text, p.provolatile::text, p.proparallel::text,
++                l.lanname,
++                coalesce(pg_catalog.array_to_string(p.proconfig, '|'), ''),
++                pg_catalog.pg_get_userbyid(p.proowner),
++                coalesce(pg_catalog.array_to_string(p.proacl, ';'), ''),
++                CASE WHEN p.proacl IS NULL THEN true
++                     ELSE EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a
++                                   WHERE a.grantee = 0) END::text
++           FROM pg_catalog.pg_proc p
++           JOIN pg_catalog.pg_language l ON l.oid = p.prolang
++          WHERE p.oid = 'vm.attached()'::pg_catalog.regprocedure",
++    );
++    assert_eq!(rows.len(), 1, "expected one vm.attached() row: {rows:?}");
++    let row = &rows[0];
++    FunctionCatalog {
++        definition: cell(row, 0),
++        arguments: cell(row, 1),
++        result: cell(row, 2),
++        security_definer: cell(row, 3),
++        volatility: cell(row, 4),
++        parallel: cell(row, 5),
++        language: cell(row, 6),
++        config: cell(row, 7),
++        owner: cell(row, 8),
++        acl: cell(row, 9),
++        public_acl: cell(row, 10),
++    }
++}
++
++fn function_privileges(admin: &Sql, db: &OwnDatabase) -> [String; 9] {
++    let platform = format!("{}_platform", db.name);
++    let row = admin
++        .batch(&format!(
++            "SELECT
++               pg_catalog.has_function_privilege({runtime}, 'vm.attached()', 'EXECUTE')::text,
++               pg_catalog.has_function_privilege({owner}, 'vm.attached()', 'EXECUTE')::text,
++               pg_catalog.has_function_privilege({platform}, 'vm.attached()', 'EXECUTE')::text,
++               pg_catalog.has_function_privilege({runtime}, 'vm.identity()', 'EXECUTE')::text,
++               pg_catalog.has_function_privilege({owner}, 'vm.identity()', 'EXECUTE')::text,
++               pg_catalog.has_schema_privilege({runtime}, 'vm', 'USAGE')::text,
++               pg_catalog.has_schema_privilege({owner}, 'vm', 'USAGE')::text,
++               pg_catalog.has_table_privilege({runtime}, 'vm.keys', 'SELECT')::text,
++               pg_catalog.has_table_privilege({runtime}, 'vm.key_history', 'SELECT')::text",
++            runtime = literal(&db.runtime),
++            owner = literal(&db.owner),
++            platform = literal(&platform)
++        ))
++        .into_iter()
++        .next()
++        .unwrap_or_default();
++    [
++        cell(&row, 0),
++        cell(&row, 1),
++        cell(&row, 2),
++        cell(&row, 3),
++        cell(&row, 4),
++        cell(&row, 5),
++        cell(&row, 6),
++        cell(&row, 7),
++        cell(&row, 8),
++    ]
++}
++
++fn formula_checks(catalog: &FunctionCatalog, arm: &str) -> (bool, String) {
++    let definition = squash(&catalog.definition);
++    let key_calls = definition.matches("vm.transaction_key()").count();
++    let sha_calls = definition.matches("pg_catalog.sha256(").count();
++    let (current_ok, expected_current) = if arm == "BASE" {
++        (
++            definition.matches(BASE_CURRENT_TAG).count() == 1
++                && !definition.contains(SQL_CURRENT_TAG),
++            "base current tag exact once",
++        )
++    } else {
++        (
++            definition.matches(SQL_CURRENT_TAG).count() == 1
++                && !definition.contains(BASE_CURRENT_TAG),
++            "single-SQL current tag exact once",
++        )
++    };
++    let history_ok = definition.matches(HISTORY_TAG).count() == 2;
++    let single_key = key_calls == 1;
++    let same_hashes = sha_calls == 6;
++    let pass = current_ok && history_ok && single_key && same_hashes;
++    let observed = format!(
++        "{expected_current}={current_ok}; history_tag_twice={history_ok}; key_calls={key_calls}; sha_calls={sha_calls}"
++    );
++    (pass, observed)
++}
++
++fn apply_control_ctx(sql: &Sql, identity: &str, source: &str) {
++    let statement = format!(
++        "WITH i AS (SELECT {}::text AS id),
++              s AS ({}),
++              set_ctx AS (
++                SELECT pg_catalog.set_config('vm.ctx',
++                  pg_catalog.encode(pg_catalog.sha256(s.k2 || pg_catalog.sha256(
++                    s.k1 || pg_catalog.convert_to(
++                      'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
++                      || pg_catalog.chr(10) || i.id, 'UTF8'))), 'hex') || i.id,
++                  true) AS ctx
++                  FROM s, i
++              )
++         SELECT length(ctx)::text FROM set_ctx",
++        literal(identity),
++        source
++    );
++    let length = sql.value(&statement).unwrap_or_default();
++    let parsed: usize = length.parse().unwrap_or(0);
++    assert!(
++        parsed > 64,
++        "control context was not attached (length {parsed})"
++    );
++}
++
++fn control_identity(request: &str) -> String {
++    json!({
++        "user_id": alice().id,
++        "application": APP,
++        "actor": "user",
++        "request": request,
++    })
++    .to_string()
++}
++
++fn refusal(sql: &Sql, statement: &str) -> (String, String) {
++    match attempt(sql, statement) {
++        Ok(_) => ("none".to_owned(), "succeeded".to_owned()),
++        Err(DbError { code, message }) => (code, message),
++    }
++}
++
++fn is_no_identity(refusal: &(String, String)) -> bool {
++    refusal.0 == NO_IDENTITY && refusal.1 == NO_IDENTITY_MESSAGE
++}
++
++fn identity_values(sql: &Sql, statement: &str) -> Result<Vec<String>, DbError> {
++    attempt(sql, statement).map(|rows| {
++        rows.first()
++            .map(|row| (0..row.len()).map(|i| cell(row, i)).collect())
++            .unwrap_or_default()
++    })
++}
++
++fn identity_matches(sql: &Sql, statement: &str, request: &str) -> (bool, String) {
++    match identity_values(sql, statement) {
++        Ok(values) => {
++            let expected = vec![
++                alice().id,
++                APP.to_owned(),
++                "user".to_owned(),
++                request.to_owned(),
++            ];
++            let pass = values == expected;
++            (
++                pass,
++                if pass {
++                    "alice/board/user/control".to_owned()
++                } else {
++                    values.join("/")
++                },
++            )
++        }
++        Err(error) => (false, format!("{}:{}", error.code, error.message)),
++    }
++}
++
++#[expect(
++    clippy::too_many_arguments,
++    reason = "test probe writes a control row with the block metadata columns"
++)]
++fn record_result(
++    controls: &mut BufWriter<File>,
++    arm: &str,
++    holders: usize,
++    position: usize,
++    scope: &str,
++    check: &str,
++    expected: &str,
++    pass: bool,
++    observed: String,
++) {
++    control(
++        controls, arm, holders, position, scope, check, expected, &observed, pass,
++    );
++}
++
++fn behavior_controls(
++    db: &OwnDatabase,
++    arm: &str,
++    holders: usize,
++    position: usize,
++    controls: &mut BufWriter<File>,
++) {
++    // Direct calls under runtime and owner roles are refused exactly as before.
++    for (role, check) in [
++        (&db.runtime, "runtime_direct_attached_refused"),
++        (&db.owner, "owner_direct_attached_refused"),
++    ] {
++        let sql = db.superuser();
++        sql.batch(&format!("SET ROLE {}", ident(role)));
++        sql.batch("BEGIN");
++        let got = refusal(&sql, "SELECT * FROM vm.attached()");
++        sql.batch("ROLLBACK");
++        let pass = got.0 == "42501" && got.1.contains("permission denied");
++        record_result(
++            controls,
++            arm,
++            holders,
++            position,
++            "authorization",
++            check,
++            "42501:permission denied for function attached",
++            pass,
++            format!("{}:{}", got.0, got.1),
++        );
++    }
++
++    // Missing, short and forged contexts raise the same VM001 error and message.
++    let sql = db.superuser();
++    sql.batch(&format!("SET ROLE {}", ident(&db.runtime)));
++    let cases = [
++        ("no_ctx_refused", None),
++        ("short_ctx_refused", Some("short".to_owned())),
++        (
++            "forged_ctx_refused",
++            Some(format!(
++                "{}{}",
++                "0".repeat(64),
++                r#"{"user_id":"alice","application":"board","actor":"user","request":"forged"}"#
++            )),
++        ),
++    ];
++    for (check, context) in cases {
++        sql.batch("BEGIN");
++        if let Some(context) = context {
++            sql.batch(&format!(
++                "SELECT pg_catalog.set_config('vm.ctx', {}, true)",
++                literal(&context)
++            ));
++        }
++        let got = refusal(&sql, "SELECT * FROM vm.identity()");
++        sql.batch("ROLLBACK");
++        record_result(
++            controls,
++            arm,
++            holders,
++            position,
++            "exceptions",
++            check,
++            "VM001:no verifiable identity is attached to this transaction",
++            is_no_identity(&got),
++            format!("{}:{}", got.0, got.1),
++        );
++    }
++
++    // Current read-write verification under runtime and owner roles, with a
++    // hostile session search_path to show the function's own search_path holds.
++    for (role, check) in [
++        (&db.runtime, "current_rw_identity_runtime"),
++        (&db.owner, "current_rw_identity_owner"),
++    ] {
++        let sql = db.superuser();
++        sql.batch("BEGIN");
++        apply_control_ctx(
++            &sql,
++            &control_identity(CURRENT_RW_REQUEST),
++            CURRENT_KEY_SOURCE,
++        );
++        sql.batch("SET LOCAL search_path = pg_catalog");
++        sql.batch(&format!("SET LOCAL ROLE {}", ident(role)));
++        let (pass, observed) =
++            identity_matches(&sql, "SELECT * FROM vm.identity()", CURRENT_RW_REQUEST);
++        sql.batch("ROLLBACK");
++        record_result(
++            controls,
++            arm,
++            holders,
++            position,
++            "branches",
++            check,
++            "alice/board/user/control",
++            pass,
++            observed,
++        );
++    }
++
++    // Current read-only verification.
++    let sql = db.superuser();
++    sql.batch("BEGIN TRANSACTION READ ONLY");
++    apply_control_ctx(
++        &sql,
++        &control_identity(CURRENT_RO_REQUEST),
++        CURRENT_KEY_SOURCE,
++    );
++    sql.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let (pass, observed) =
++        identity_matches(&sql, "SELECT * FROM vm.identity()", CURRENT_RO_REQUEST);
++    sql.batch("ROLLBACK");
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "branches",
++        "current_ro_identity",
++        "alice/board/user/control",
++        pass,
++        observed,
++    );
++
++    // Retired read-write and read-only branches: open both transactions before
++    // rotation under the old key, rotate through vm.rotate_keys recording the
++    // read-only key, then verify both old transactions through retired rows.
++    let rw = db.superuser();
++    let ro = db.superuser();
++    let admin = db.superuser();
++
++    rw.batch("BEGIN");
++    apply_control_ctx(
++        &rw,
++        &control_identity(RETIRED_RW_REQUEST),
++        CURRENT_KEY_SOURCE,
++    );
++    let rw_xid = rw
++        .value("SELECT pg_catalog.pg_current_xact_id()::text")
++        .unwrap_or_default();
++    rw.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let (pre_rw_pass, pre_rw_observed) =
++        identity_matches(&rw, "SELECT * FROM vm.identity()", RETIRED_RW_REQUEST);
++
++    ro.batch("BEGIN TRANSACTION READ ONLY");
++    apply_control_ctx(
++        &ro,
++        &control_identity(RETIRED_RO_REQUEST),
++        CURRENT_KEY_SOURCE,
++    );
++    let ro_key = ro.value("SELECT vm.transaction_key()").unwrap_or_default();
++    ro.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let (pre_ro_pass, pre_ro_observed) =
++        identity_matches(&ro, "SELECT * FROM vm.identity()", RETIRED_RO_REQUEST);
++
++    let generation = admin
++        .value(&format!(
++            "SELECT generation::text FROM vm.rotate_keys({}, ARRAY[{}]::text[])",
++            literal("single-sql-control"),
++            literal(&ro_key)
++        ))
++        .unwrap_or_default();
++    let rotation_rows = admin.batch(&format!(
++        "SELECT count(*)::text,
++                coalesce(bool_or(retired_before_xid > {}::xid8), false)::text,
++                coalesce(bool_or({} = ANY(read_only_transactions)), false)::text
++           FROM vm.key_history",
++        literal(&rw_xid),
++        literal(&ro_key)
++    ));
++    let rotation_row = rotation_rows.first().cloned().unwrap_or_default();
++    let history_count = cell(&rotation_row, 0);
++    let order_ok = cell(&rotation_row, 1);
++    let reader_ok = cell(&rotation_row, 2);
++    let rotation_pass =
++        generation == "2" && history_count == "1" && order_ok == "true" && reader_ok == "true";
++    let rotation_observed = format!(
++        "generation={generation}; history={history_count}; retired_after_rw_xid={order_ok}; reader_recorded={reader_ok}"
++    );
++
++    let (post_rw_pass, post_rw_observed) =
++        identity_matches(&rw, "SELECT * FROM vm.identity()", RETIRED_RW_REQUEST);
++    let (post_ro_pass, post_ro_observed) =
++        identity_matches(&ro, "SELECT * FROM vm.identity()", RETIRED_RO_REQUEST);
++
++    rw.batch("ROLLBACK");
++    ro.batch("ROLLBACK");
++    drop(rw);
++    drop(ro);
++
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "pre_rotation_rw_identity",
++        "alice/board/user/control",
++        pre_rw_pass,
++        pre_rw_observed,
++    );
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "pre_rotation_ro_identity",
++        "alice/board/user/control",
++        pre_ro_pass,
++        pre_ro_observed,
++    );
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "rotation_retired_row",
++        "generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true",
++        rotation_pass,
++        rotation_observed,
++    );
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "retired_rw_identity",
++        "alice/board/user/control",
++        post_rw_pass,
++        post_rw_observed,
++    );
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "retired_ro_identity",
++        "alice/board/user/control",
++        post_ro_pass,
++        post_ro_observed,
++    );
++
++    // A new read-write transaction cannot use the retired key; a new read-only
++    // transaction also cannot use it because it was not recorded as a reader.
++    let old_rw = db.superuser();
++    old_rw.batch("BEGIN");
++    apply_control_ctx(
++        &old_rw,
++        &control_identity(RETIRED_RW_REQUEST),
++        RETIRED_KEY_SOURCE,
++    );
++    old_rw.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let old_rw_refusal = refusal(&old_rw, "SELECT * FROM vm.identity()");
++    old_rw.batch("ROLLBACK");
++
++    let old_ro = db.superuser();
++    old_ro.batch("BEGIN TRANSACTION READ ONLY");
++    apply_control_ctx(
++        &old_ro,
++        &control_identity(RETIRED_RO_REQUEST),
++        RETIRED_KEY_SOURCE,
++    );
++    old_ro.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let old_ro_refusal = refusal(&old_ro, "SELECT * FROM vm.identity()");
++    old_ro.batch("ROLLBACK");
++
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "new_rw_old_key_refused",
++        "VM001:no verifiable identity is attached to this transaction",
++        is_no_identity(&old_rw_refusal),
++        format!("{}:{}", old_rw_refusal.0, old_rw_refusal.1),
++    );
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "new_ro_old_key_refused",
++        "VM001:no verifiable identity is attached to this transaction",
++        is_no_identity(&old_ro_refusal),
++        format!("{}:{}", old_ro_refusal.0, old_ro_refusal.1),
++    );
++
++    // New transactions verify with the current key.
++    let new_rw = db.superuser();
++    new_rw.batch("BEGIN");
++    apply_control_ctx(
++        &new_rw,
++        &control_identity(CURRENT_RW_REQUEST),
++        CURRENT_KEY_SOURCE,
++    );
++    new_rw.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let (new_rw_pass, new_rw_observed) =
++        identity_matches(&new_rw, "SELECT * FROM vm.identity()", CURRENT_RW_REQUEST);
++    new_rw.batch("ROLLBACK");
++
++    let new_ro = db.superuser();
++    new_ro.batch("BEGIN TRANSACTION READ ONLY");
++    apply_control_ctx(
++        &new_ro,
++        &control_identity(CURRENT_RO_REQUEST),
++        CURRENT_KEY_SOURCE,
++    );
++    new_ro.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let (new_ro_pass, new_ro_observed) =
++        identity_matches(&new_ro, "SELECT * FROM vm.identity()", CURRENT_RO_REQUEST);
++    new_ro.batch("ROLLBACK");
++
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "new_rw_current_identity",
++        "alice/board/user/control",
++        new_rw_pass,
++        new_rw_observed,
++    );
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "retired",
++        "new_ro_current_identity",
++        "alice/board/user/control",
++        new_ro_pass,
++        new_ro_observed,
++    );
++
++    // Cleanup: both pre-rotation transactions have ended, so prune removes the
++    // retired row and current-key verification keeps working.
++    let pruned = admin
++        .value("SELECT vm.prune_key_history()::text")
++        .unwrap_or_default();
++    let remaining = admin
++        .value("SELECT count(*)::text FROM vm.key_history")
++        .unwrap_or_default();
++    let generation_after = admin
++        .value("SELECT generation::text FROM vm.keys")
++        .unwrap_or_default();
++    let cleanup_pass = pruned == "1" && remaining == "0" && generation_after == "2";
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "cleanup",
++        "prune_retired_after_transactions",
++        "removed=1; remaining=0; generation=2",
++        cleanup_pass,
++        format!("removed={pruned}; remaining={remaining}; generation={generation_after}"),
++    );
++
++    let after = db.superuser();
++    after.batch("BEGIN");
++    apply_control_ctx(
++        &after,
++        &control_identity(CURRENT_RW_REQUEST),
++        CURRENT_KEY_SOURCE,
++    );
++    after.batch(&format!("SET LOCAL ROLE {}", ident(&db.runtime)));
++    let (after_pass, after_observed) =
++        identity_matches(&after, "SELECT * FROM vm.identity()", CURRENT_RW_REQUEST);
++    after.batch("ROLLBACK");
++    record_result(
++        controls,
++        arm,
++        holders,
++        position,
++        "cleanup",
++        "after_prune_current_rw_identity",
++        "alice/board/user/control",
++        after_pass,
++        after_observed,
++    );
++}
++
+ #[test]
+ fn measure_current_key_block() {
+     let arm = env_required("PAIR_ARM");
++    assert!(
++        arm == "BASE" || arm == "SQL",
++        "PAIR_ARM must be BASE or SQL, got {arm:?}"
++    );
+     let holders: usize = env_required("PAIR_HOLDERS")
+         .parse()
+         .expect("PAIR_HOLDERS integer");
+@@ -493,7 +1195,10 @@
+     )
+     .unwrap();
+ 
+-    let migrations = [Migration::new("0004_current_key_pair", &MEASUREMENT_SQL)];
++    let migrations = [Migration::new(
++        "0004_current_key_single_sql",
++        &MEASUREMENT_SQL,
++    )];
+     let t = Txs::start_with_migrations(&VmOptions::new(), &migrations);
+     let instance = t.own.instance();
+     instance.batch(&format!(
+@@ -524,6 +1229,114 @@
+         "setup",
+     );
+ 
++    // Validate and, only for SQL, replace the function in this disposable own
++    // database. Production files and the BASE arm are untouched.
++    let before = function_catalog(&admin);
++    let (base_formula_pass, base_formula_observed) = formula_checks(&before, "BASE");
++    record_result(
++        &mut controls,
++        &arm,
++        holders,
++        position,
++        "function",
++        "base_function_formula",
++        "base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6",
++        base_formula_pass,
++        base_formula_observed,
++    );
++    if arm == "SQL" {
++        admin.batch(EXPERIMENTAL_ATTACHED);
++    }
++    let after = function_catalog(&admin);
++    let (formula_pass, formula_observed) = formula_checks(&after, &arm);
++    record_result(
++        &mut controls,
++        &arm,
++        holders,
++        position,
++        "function",
++        "arm_function_formula",
++        if arm == "BASE" {
++            "base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6"
++        } else {
++            "single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6"
++        },
++        formula_pass,
++        formula_observed,
++    );
++
++    let platform_role = format!("{}_platform", t.own.name);
++    let metadata_pass = before.arguments == after.arguments
++        && before.result == after.result
++        && before.security_definer == after.security_definer
++        && before.volatility == after.volatility
++        && before.parallel == after.parallel
++        && before.language == after.language
++        && before.config == after.config
++        && before.owner == after.owner
++        && before.acl == after.acl
++        && before.public_acl == after.public_acl
++        && after.arguments.is_empty()
++        && after.result == "jsonb"
++        && after.security_definer == "true"
++        && after.volatility == "v"
++        && after.parallel == "u"
++        && after.language == "plpgsql"
++        && after.config == "search_path=pg_catalog, pg_temp"
++        && after.owner == platform_role
++        && after.public_acl == "false";
++    record_result(
++        &mut controls,
++        &arm,
++        holders,
++        position,
++        "function",
++        "function_catalog_metadata",
++        "same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false",
++        metadata_pass,
++        format!(
++            "same_before_after={}; args={:?}; result={}; definer={}; volatility={}; parallel={}; language={}; config={}; owner={}; public_acl={}",
++            before.arguments == after.arguments
++                && before.result == after.result
++                && before.security_definer == after.security_definer
++                && before.volatility == after.volatility
++                && before.parallel == after.parallel
++                && before.language == after.language
++                && before.config == after.config
++                && before.owner == after.owner
++                && before.acl == after.acl
++                && before.public_acl == after.public_acl,
++            after.arguments,
++            after.result,
++            after.security_definer,
++            after.volatility,
++            after.parallel,
++            after.language,
++            after.config,
++            after.owner,
++            after.public_acl
++        ),
++    );
++
++    let privileges = function_privileges(&admin, &t.own);
++    let expected_privileges = [
++        "false", "false", "true", "true", "true", "true", "true", "false", "false",
++    ];
++    record_result(
++        &mut controls,
++        &arm,
++        holders,
++        position,
++        "function",
++        "function_privileges",
++        "attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false",
++        privileges
++            .iter()
++            .map(String::as_str)
++            .eq(expected_privileges),
++        privileges.join("|"),
++    );
++
+     let step = step(
+         "execute",
+         json!({
+@@ -727,6 +1540,11 @@
+         position,
+         "cleanup",
+     );
++
++    // Semantic, retired-branch and cleanup controls run after the timed
++    // current-key measurements: the rotation changes the disposable database's
++    // current key and the program is not used for these direct SQL checks.
++    behavior_controls(&t.own, &arm, holders, position, &mut controls);
+     raw.flush().unwrap();
+     controls.flush().unwrap();
+     println!(

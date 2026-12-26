@@ -21,7 +21,15 @@ UPDATE** identity-verification cost? The criterion remains:
   branches, lifetime and `vm.key_history` cleanup are unchanged. No
   production source or schema file was edited; both arms ran the same debug
   binary (`8a2f3b92d2fae6779a183af601e1c4718dc88bd8a8e6ea6a95fbe99c40083b8f`).
-- Probe: [history-current-key-single-sql-probe.rs](history-current-key-single-sql-probe.rs).
+- Probe patch:
+  [history-current-key-single-sql-probe.patch](history-current-key-single-sql-probe.patch)
+  applied to the unchanged
+  [history-current-key-pair-probe.rs](history-current-key-pair-probe.rs)
+  reconstructs the measured probe byte-for-byte (SHA-256
+  `fbe258edb9b10d5fd165940f51e9eade184235bd324bea0d2cf3f83dcde1a3a0`;
+  baseline probe SHA-256
+  `c79147d0e703bb379858fbb670bcb7cdc3fcb0bd7c1035388d7cff0ecb41985a`).
+  Only the patch is tracked, not a second copy of the shared harness.
 
 ## Method
 
@@ -139,18 +147,113 @@ UPDATE, one backend PID across all 10 transactions, 8 distinct measured xids,
   ~44 µs at 0 holders; turns 2/3 are 24–30 µs. No 30 µs acceptance claim is
   made. UPDATE statement medians (~263–293 µs warm) remain dominated by
   capture/statement work, separate from identity verification.
-- No cryptographic algorithm or production/schema code was changed. Stop here;
-  do not pursue this single-SQL variant.
+- No cryptographic algorithm or production/schema code was changed. This
+  single-SQL variant is not proposed for integration.
+- **No benchmark was run for the instrumentation assessment or the proposal
+  below; both are read-only analysis.**
+
+## Instrumentation and first-statement measurement (proposal only)
+
+No new measurement was run for this section.
+
+### How much may `track_functions=all` affect absolute timings?
+
+- **Verified in this run's raw data.** Every timed block enabled
+  `track_functions=all`. The per-turn `pg_stat_xact_user_functions` snapshot
+  reads were outside the statement timer (`call_us`) and the attached timer
+  (`A`), but over all 384 rows took median **301 µs** (first baseline read)
+  and **165 µs** (repeat), ranges 189–547 / 125–384 µs. Those reads are much
+  larger than the 24–53 µs verification timings they sit between; they are
+  not subtracted from `A` or `call_us`, and can perturb backend caches and
+  scheduling.
+- **Read from PostgreSQL 18 documentation**
+  ([Run-time Statistics](https://www.postgresql.org/docs/18/runtime-config-statistics.html),
+  [Statistics Monitoring](https://www.postgresql.org/docs/18/monitoring-stats.html)).
+  Statistics collection adds
+  overhead; `track_functions=all` tracks user-defined SQL and C functions as
+  well as procedural-language functions, and records per-call counts and
+  inclusive/self times. Thus `A` and the UPDATE timer include instrumentation
+  around tracked calls made during the statement — `vm.attached`, nested SQL
+  `vm.transaction_key`, and capture's `vm.capture`, `capture_pair`,
+  `capture_guard` — not only validation work. `track_functions=pl` would omit
+  the SQL `vm.transaction_key`; `all` includes it.
+- **Not measured; magnitude is unknown.** No paired `off` versus `all` run
+  exists in this research, so absolute inflation cannot be subtracted from
+  these figures. Tracking overhead is expected to be non-negative relative to
+  `off`, so 46–53 µs first and 24–30 µs later are instrumented values, not
+  proven production/default-off latencies. The tracked call counts per UPDATE
+  are identical across turns and arms (`attached=1`, `transaction_key=1`,
+  `capture=1`, `capture_pair=1`, `capture_guard>=1`), so a fixed per-call
+  instrumentation cost cannot explain the ~19–23 µs first-to-second gap or
+  the SQL−BASE differences; first-call tracking setup was not isolated. The
+  existing numbers neither establish nor refute a 30 µs production target.
+
+### Proposed low-overhead paired design (not run)
+
+Goal: measure validation with `track_functions=off` in timed samples and
+decompose cost into (1) generic first-application-statement overhead,
+(2) first validation-call plan/cache cost, and (3) warm validation cost.
+
+- **Timed regime.** Set `track_functions=off` for the disposable database and
+  runtime role; do not read `pg_stat_xact_user_functions` in timed blocks. Use
+  a tiny server-side `clock_timestamp()` wrapper around only the target
+  statement (same wrapper for every arm, plus an identical wrapper around a
+  no-op statement to subtract wrapper overhead). Keep the product host
+  prelude (the normal begin/transaction-key/label attachment) identical in
+  every arm and run through the real runtime path/roles; time the first
+  application statement, not connection or HTTP setup. Separately, run
+  non-timed calibration blocks with `track_functions=all` to recheck exact
+  call counts, and retain changed-row/attribution/history/PID/xid controls in
+  timed blocks.
+- **Matched transaction arms** (paired on the same reused backend, balanced
+  order):
+  - **F**: after the normal transaction setup and attached identity, the timed
+    target is the transaction's first application statement.
+  - **P1**: same setup, one untimed neutral application statement that calls
+    nothing in `vm` (for example `SELECT 1`), then the timed target as the
+    next statement. The neutral statement absorbs generic
+    first-application-statement overhead, while the target is still its first
+    validation call in that transaction.
+  - **P2**: same setup, neutral statement, one untimed target call, then the
+    timed target as the second validation call (warm validation).
+- **Target and decomposition.** Use `SELECT * FROM vm.identity()` (one
+  `vm.attached` plus nested `vm.transaction_key`, no capture) for the primary
+  validation-only decomposition: `F − P1` estimates first-statement overhead;
+  `P1 − P2` estimates the first-validation cold-plan/cache component; `P2`
+  estimates warm validation. For the production captured path, repeat the
+  same F/P1/P2 schedule with one single-row captured `UPDATE`, plus a matched
+  plain-table UPDATE control in the same schedule, to separate capture/outbound
+  work from validation. Run 24 holders primary and 0 control on disposable
+  databases/private PostgreSQL, recording load and spread; this proposal does
+  not claim a run or a result.
 
 ## Reproducibility
 
-Copy [history-current-key-single-sql-probe.rs](history-current-key-single-sql-probe.rs)
-to `blackbox/tests/history_current_key_single_sql_probe.rs` temporarily. For
-each holder count `24`, `0` and each position in `BASE SQL SQL BASE SQL BASE
+Reconstruct the measured single-SQL probe from the unchanged pair probe,
+check its hash, and copy it temporarily to
+`blackbox/tests/history_current_key_single_sql_probe.rs`:
+
+```sh
+sha256sum docs/research/history-current-key-pair-probe.rs
+# c79147d0e703bb379858fbb670bcb7cdc3fcb0bd7c1035388d7cff0ecb41985a
+rm -f /tmp/history-current-key-single-sql-probe.rs
+patch --batch --fuzz=0 \
+  -o /tmp/history-current-key-single-sql-probe.rs \
+  docs/research/history-current-key-pair-probe.rs \
+  < docs/research/history-current-key-single-sql-probe.patch
+printf '%s  %s\n' \
+  fbe258edb9b10d5fd165940f51e9eade184235bd324bea0d2cf3f83dcde1a3a0 \
+  /tmp/history-current-key-single-sql-probe.rs | sha256sum -c -
+cp /tmp/history-current-key-single-sql-probe.rs \
+  blackbox/tests/history_current_key_single_sql_probe.rs
+```
+
+For each holder count `24`, `0` and each position in `BASE SQL SQL BASE SQL BASE
 BASE SQL`, run the one-test binary under the capped scope with
 `VIBE_BIN=<debug vibe binary>`, `PAIR_ARM=BASE|SQL`, `PAIR_HOLDERS=24|0`,
 `PAIR_POSITION=1..8`, `PAIR_RAW_OUT=<new file>`,
 `PAIR_CONTROLS_OUT=<new file>`, `CARGO_BUILD_JOBS=1`,
 `VIBE_TEST_THREADS=1`, `VIBE_TEST_SCOPE_CAP=4G`, `nice -n 19`. Record
 `/proc/loadavg` and elapsed milliseconds before/after each block; combine
-per-block raw/control files into the CSVs above.
+per-block raw/control files into the CSVs above, then remove the temporary
+`blackbox/tests` copy.
