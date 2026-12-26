@@ -1447,24 +1447,12 @@ fn more_than_32_own_databases_shipping_at_once_hold_up_no_other_and_use_at_most_
     let setup = Instant::now();
     let own = Own::start();
     let names: Vec<String> = (1..=CROWD).map(|i| format!("crowd-{i:02}")).collect();
-    let dbs: Vec<OwnDatabase> = std::thread::scope(|scope| {
-        let handles: Vec<_> = names
-            .chunks(6)
-            .map(|chunk| {
-                let own = &own;
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|name| own.install(name, &history_standard()))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
+    // Installation submits hosted source and a Version through the shared
+    // bounded Git workers; fixture setup is not the concurrency under test.
+    let dbs: Vec<OwnDatabase> = names
+        .iter()
+        .map(|name| own.install(name, &history_standard()))
+        .collect();
     let lone = own.install("lone", &history_standard());
     let reader = own.install("lone-reader", &history_standard());
     let installed = setup.elapsed();
