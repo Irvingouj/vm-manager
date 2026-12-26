@@ -7185,9 +7185,48 @@ settings, SDK and pulled structure from the real commands. The Manifest
 declares only `devops`, a Postgres Resource with read access. Notes live
 in the own database. Both databases are used as the signed-in User.
 
-- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`.
-  Each open incident has its `id`, `title` and `notes` (an array of
+- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`
+  when JSON is asked for (no `Accept` naming `text/html`). Each open
+  incident has its `id`, `title` and `notes` (an array of
   `{ "id": number, "body": string }`). Closed incidents are absent.
+- A browser navigation to `GET /` (`Accept` naming `text/html`) returns
+  `200`, `text/html; charset=utf-8`, a complete page with one `<h1>` and
+  the same open incidents only. Each incident names its `title` and its
+  notes in a `<section data-vm-incident="<id>">`, and each note is an
+  `<article data-vm-note="<id>">` showing its `body`, who last changed it
+  as the User id in `[data-vm-note-author]`, the changes (their kind, User
+  and old/new body) in a `<details data-vm-history>` with a `<summary>`,
+  and an edit form. Each incident has an add-note form. The forms use
+  ordinary HTML controls with visible labels and submit buttons (no
+  script is needed for the page or its forms):
+  - `form[data-vm-form="add-note"]` posts `incidentId` and `body` to
+    `POST /board/notes`, adding a note as the JSON route does;
+  - `form[data-vm-form="edit-note"]` posts `body` to
+    `POST /board/notes/<id>`, updating that note as the JSON route does.
+  The form routes and the JSON routes share the same authorization,
+  validation and note-writing helpers; a form field given twice
+  (`incidentId` or `body`) is malformed and writes nothing. The page is a
+  bounded demo view: it requests at most 101 note rows — 100 displayed
+  plus one sentinel to detect omission — in incident then note order
+  before any history call, displays at most the first 100, and when the
+  sentinel arrives discloses that further notes are omitted and dispatches
+  no history read for omitted notes. For each shown note it makes one
+  bounded history read for at most 11 newest changes (10 displayed plus
+  one sentinel), displays at most the 10 newest in newest-first order, and
+  when the sentinel arrives discloses that older changes are omitted.
+  `[data-vm-note-author]` names the
+  `userId` of the note's newest change only when that change is a row
+  change whose `new` row matches the note's current id and body; otherwise
+  it says `Unknown`, never attributing a mismatching current body to an
+  older change.
+  A valid form submission returns `303` to `/` and its write appears on
+  the page and in `/incidents` and the note history. Malformed or
+  unavailable notes or incidents leave data unchanged and answer `400` or
+  `404` with a page saying what happened. A browser request from a User
+  the Application is not shared with is refused by the platform before
+  this page or Application code runs, disclosing no incident or note.
+  The page is served at `/` beside the JSON routes, which keep their JSON
+  forms for API requests and for `/incidents` (which is always JSON).
 - `POST /notes` accepts JSON `{ "incidentId": number, "body": string }`
   for an open incident. It returns `201` and the note with its generated
   `id` and `body`. `POST /notes/<id>` with `{ "body": string }` returns
@@ -7250,7 +7289,8 @@ records directly.
    originating request ids against the actual responses.
 7. A different colleague with a read Grant finds the Application through
    Group sharing on the Dashboard. Open the Dashboard's actual link with
-   the same browser session. Observe the edited note without a second
+   the same browser session. The browser lands on the Application's page
+   showing Grace's edited note and who changed it, without a second
    provider authorization. The colleague's tool lists the same shared
    Application and address.
 8. A User with Application access but no Grant gets `no-grant`. On the
