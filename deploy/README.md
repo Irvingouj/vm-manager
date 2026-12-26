@@ -478,6 +478,14 @@ Allow one transaction per affected Application. If startup fails at this step, c
 installation role's permissions and the recorded database owner with
 the DBA. Do not re-enable the old logins or discard the outbox.
 
+The worker also reports pending key rotations to the program log, up to
+64 records per cleanup turn. It checks again after the last writer leaves.
+If a record cannot be marked as reported, or a form 10 database is missing
+`vm.key_rotations`, the worker keeps the database and the Application name
+and retries. A retry can repeat a `history-keys-rotated` record. Ask the
+DBA to investigate the failure before attempting recovery. Creating an
+empty audit table would hide any unreported rotations.
+
 Keep backups of the installation, including the storage root with its
 hidden Storage directories and their extended attributes, and the
 `git-data` volume. Backup copies can still contain data removed from the
