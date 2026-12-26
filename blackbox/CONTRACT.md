@@ -6195,11 +6195,34 @@ to, push to, synchronize with or back up those remotes.
   a well-formed receipt that does not name a recorded push for this
   Application, commit and signed-in User is refused as `404 no-source`,
   checked before load, before migrations and again under the recording
-  lock. Older clients must upgrade before deploying; there is no legacy
-  omission and the Version form no longer offers one. Verification
-  establishes availability of the commit and source in built-in Git, not
-  how the bundle was built. Local runs make local Versions, not
-  installation Version submissions, and need no hosted source.
+  lock. After a stored receipt matches, the Application's built-in Git
+  source must actually be retrievable: platform verification reuses the
+  existing bounded hosted repository checks under the same lock order
+  (Application row lock, then repository file lock, then the existing
+  bounded Git worker). Missing or invalid store/root/namespace/repository
+  identity, missing required `HEAD`, unregistered or malformed refs,
+  missing pack or index files, or inability of the bounded Git check to
+  read and pack the selected commit refuses the submission as `503`
+  `unavailable` before load, before migrations and again under the
+  recording lock, with no load, migration, Version, own-database or serving
+  effect. A receipt mismatch stays `404 no-source` and is decided before
+  reading the repository; a source failure leaves no Version or retry
+  state, so the same submission succeeds once the source is restored.
+  Existing source-publication retry semantics stay exact: a request whose
+  `request_id` already has a committed receipt still returns that receipt
+  without reading or changing the repository. Older clients must upgrade
+  before deploying; there is no legacy omission and the Version form no
+  longer offers one. Verification establishes availability of the commit
+  and source in built-in Git at these checks, not how the bundle was
+  built, and does not promise continuous monitoring. It assumes the host
+  filesystem and disks do not silently corrupt or forge the installed
+  files: it detects unavailable or invalid files the existing bounded
+  checks and Git actually read, not every possible external disk
+  corruption, silent bit rot, tampering with media that still reads
+  successfully, or corruption introduced after recording. Restoring
+  matching Postgres and Git backups from the same point remains required.
+  Local runs make local Versions, not installation Version submissions,
+  and need no hosted source.
 - Existing Versions recorded before this requirement remain available with
   their original `source.status`: those without a verified receipt stay
   `unverified`, and verified ones stay `hosted`. No new Version may be

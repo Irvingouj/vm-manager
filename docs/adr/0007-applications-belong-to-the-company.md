@@ -318,11 +318,32 @@ under the recording lock. Bundle-and-SHA-only submissions and older
 clients that omit either field are refused with no effect; they must
 upgrade before deploying.
 
-This verifies source availability, not how the submitted bundle was built.
-Versions already recorded keep their original source status and remain
-available: historical unverified Versions stay readable as `unverified`,
-and no new Version may be unverified. Local runs create local Versions
-without an installation submission or hosted source and are unaffected.
+After the stored receipt matches, the source must also be actually
+retrievable from the Application's hosted repository. Verification reuses
+the existing bounded hosted checks in the same lock order (Application
+row, then repository file lock, then the existing bounded Git worker) and
+does not add an unbounded scan, wait or worker pool. A missing or invalid
+store, identity, repository, required `HEAD`, ref registration, pack or
+index, or inability to read and pack the selected commit, refuses the
+Version with `503 unavailable` before load, migrations or recording, with
+no Version, own-database or serving change. A receipt mismatch remains
+`404 no-source` and is checked before reading the repository. Failure is
+not sticky: restoring the source lets the same submission succeed. Source
+publication retries keep their existing semantics: a publication whose
+`request_id` already has a committed receipt returns the prior receipt
+without reading or modifying the repository.
+
+This verifies source availability at those checks, not how the submitted
+bundle was built and not continuous monitoring. It relies on the existing
+bounded checks and Git reads to observe missing, unreadable or invalid
+files; it does not promise to detect silent bit rot, external disk
+corruption that still reads as valid, forged filesystem results, tampering
+on paths never read, or corruption after recording. Restoring matching
+Postgres and Git backups from the same point remains required. Versions
+already recorded keep their original source status and remain available:
+historical unverified Versions stay readable as `unverified`, and no new
+Version may be unverified. Local runs create local Versions without an
+installation submission or hosted source and are unaffected.
 
 ### Static files and Version admission carry the immutable id (chosen by the agent)
 
