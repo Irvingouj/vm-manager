@@ -6812,6 +6812,13 @@ from before #198 remain on disk untouched and unreachable (ADR 0046).
   platform-hosted Git repository and push records, its Contributors and sharing entries, its
   Application usage, and its Application session and one-time-code rows.
   The `applications` row itself is removed only after the rest is gone.
+- Before dropping an own database, cleanup finishes reporting committed
+  key rotations to the program log, even if no User opens the Application
+  after restart. Each cleanup turn uses the same bounded audit drain as
+  startup. A backlog or failure keeps the name reserved for another turn.
+  After fencing connections and waiting for the last writer to leave,
+  recheck for unreported rotations in a fresh snapshot. An earlier database
+  without rotation support has no rotation records to drain.
 - **No quarantined row for this Application remains.** Cleanup does not
   rename these rows to `:<id>:<name>`. Already-quarantined rows that belong
   to some earlier isolated record are not a retiring Application and are
