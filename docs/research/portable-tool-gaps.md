@@ -9,6 +9,41 @@ experiment. **Not verified** identifies what still needs a run. The links to
 historical runs below come from the original reports. No remote jobs were
 started or inspected for this assessment.
 
+## Apple Silicon file modes and timestamps (2026-12-26)
+
+**Verified by cross-target type checking on Linux.** With Rust 1.99.1 and
+the `aarch64-apple-darwin` standard library, `cargo check --offline --locked
+--target aarch64-apple-darwin` reported five `E0308` errors at `96e983d4`.
+The same check passed at `e33e5e28`. Both checks used an isolated Rust 2024
+library with the actual [`disk.rs`](../../crates/vibe/src/disk.rs) and
+[`clock.rs`](../../crates/vibe/src/clock.rs), rustix 1.1.6, thiserror 2.0.21
+and Tokio 1.54.1. The library supplied a stub for `random::hex` and mirrored
+the [Storage marker call](../../crates/vibe/src/storage/directory.rs) by
+passing `Some(disk::STORAGE_FILE)` to `disk::write_new_atomic_at`.
+
+**Read from source.** The Apple target uses a 16-bit `RawMode` and signed
+modification-time nanoseconds. Four errors came from passing file modes
+through `u32`; the fifth came from requiring `u64` nanoseconds. The file
+writer now takes `RawMode` throughout. `clock::unix_time_of` checks conversion
+to `u32` and rejects values outside 0–999,999,999 before computing the age
+of a partial file.
+
+**Verified on Linux at `55db52c5`:** 101 focused tests passed, including
+the [private Storage tests](../../blackbox/tests/storage_private.rs). A
+new marker had mode `0640`. A later write preserved the existing marker's
+bytes, mode, inode and modification time. Cleanup removed the matching
+stale partial and kept recent and unrelated files.
+
+**Verified separately at `e33e5e28`:** offline `cargo check --locked` for
+the same Apple target passed for `authz` and for `vibe-protocol` with its
+default features, `--features sql` and `--all-features`. Those checks used
+the workspace crates and their dependencies without stubs.
+
+**Not verified:** the full program or engine, linking with the Apple SDK,
+native filesystem behavior or npm installation on macOS. The Linux host
+lacked the Apple SDK and `xcrun`. The full checks would involve native
+dependencies including V8 and `pg_query` and were not attempted.
+
 ## What a Builder can expect from the evidence
 
 | Target | Read from source | Verified here | Not verified here |
