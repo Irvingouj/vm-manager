@@ -6,7 +6,7 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 Compose: only the image tag changed.
 
-Take a cold backup of the platform database, installation key and Storage tree before starting the new image. At startup the platform brings own databases to form 8 before serving. Existing rows, keys and Change history are preserved. During each migration transaction the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra trigger. No event trigger, extension, database template or superuser is needed; the installation still requires only `CREATEDB` and `CREATEROLE`, and the migration role gains `EXECUTE` only on the internal partition-audit functions. Rollback after the upgrade requires the pre-upgrade backup.
+Take a cold backup of the platform database, installation key and Storage tree before starting the new image. At startup the platform brings own databases to form 9 before serving. Existing rows, keys and Change history are preserved. During each migration transaction the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra partition-touch trigger. No event trigger, extension, database template or superuser is needed; the installation still requires only `CREATEDB` and `CREATEROLE`, and the migration role gains `EXECUTE` only on the internal partition-audit functions. Rollback after the upgrade requires the pre-upgrade backup.
 
 ### Concrete migration edits for partitioned tables
 
@@ -40,4 +40,24 @@ ALTER TABLE events ATTACH PARTITION events_2026
 UPDATE events SET happened_at = '2026-05-02' WHERE id = 1;
 ```
 
-Do not try to evade the check by disabling triggers or using `DO`/dynamic SQL for the write. `DO` blocks that create or attach an empty partition, modify existing captured tables, or perform unrelated work remain allowed. Multi-row partition moves and transition-table pairing remain a separate open limitation.
+Do not try to evade the check by disabling triggers or using `DO`/dynamic SQL for the write. `DO` blocks that create or attach an empty partition, modify existing captured tables, or perform unrelated work remain allowed.
+
+### Partitioned UPDATEs that move rows
+
+An `UPDATE` of a partitioned table records one paired change per row while every changed row stays in its partition. If it would move any row into another partition, the statement is refused with SQLSTATE `VM007` and changes nothing: at run time the host answers `{ "error": { "kind": "database", "code": "VM007", "message": "..." } }` (the SDK raises `PlatformError` with code `database` and sqlstate `VM007`), and a migration fails the Version with `422 migration-failed`, `code: "VM007"`, rolling back the whole Version. The message names the table and tells the Builder what to change. A mixed statement that updates some rows in place and moves others is refused as a whole.
+
+To change a non-partition value, keep the partition-key columns unchanged:
+
+```sql
+UPDATE events SET kind = 'closed' WHERE id = 1;
+```
+
+To move a row to another partition, change it with separate `DELETE` and `INSERT` statements (two recorded changes: a delete under the old key and an insert under the new key) instead of one moving `UPDATE`:
+
+```sql
+DELETE FROM events WHERE id = 1;
+--> statement-breakpoint
+INSERT INTO events (id, kind) VALUES (200, 'closed');
+```
+
+An update that changes a partition-key value but leaves the row in the same partition is recorded as one ordinary update. No new column or permanent row identifier is required.
