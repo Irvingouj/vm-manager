@@ -5706,7 +5706,7 @@ Chosen by the agent for #40. A configured nonzero CPU limit (`max_cpu_time_ms > 
 
 The outcome is the same as the runtime's unavailable-watchdog `CpuTimeLimit`:
 
-- A Version load is refused `422` `load-not-finished` with `limit: "cpu"` and follows the existing unchanged-Version rules ("A Version is made only of a bundle that loads": no Version made, no number used, serving Version state unchanged, `printed: []`), with the existing `version-not-loaded` and `uncaught` records.
+- A Version load is refused `422` `load-not-finished` with `limit: "cpu"` and follows the existing unchanged-Version rules ("A Version is made only of a bundle that loads": no Version made, no number used, serving Version state unchanged, `printed: []`), with the existing `version-not-loaded` record. A load ended at a limit adds no `uncaught` record (that record remains the existing one for a thrown error).
 - An ordinary request is answered the fixed `500` with `x-vm-limit: cpu`, its `request` record carries `limit: "cpu"`, its Application log has the `cpu` limit row, and it has the existing `uncaught` record for a request ended at its CPU limit. No part of its code runs. Other requests and Applications whose own CPU guards can be established are unaffected; a persistent clock or timer outage can affect multiple requests. The serving Version state is unchanged; once the initial guard can be established, the next request or load is served normally without redeploying.
 
 A zero CPU budget (`max_cpu_time_ms = 0`) still disables the CPU limit: no CPU clock or timer is required for it, and their unavailability does not turn a zero-budget load or request into `CpuTimeLimit`.
