@@ -11,9 +11,13 @@
 //! Change history. Hedy, in `staff` only, is refused at the platform before
 //! the Application page runs.
 
-use blackbox::firefox::{self, no_wider_than};
+use blackbox::Response;
+use blackbox::browser::Browser as HarnessBrowser;
+use blackbox::dashboard::form_body;
+use blackbox::firefox::{self, Firefox, no_wider_than};
 use blackbox::oidc::Person;
-use blackbox::reference;
+use blackbox::own_database::{OwnDatabase, literal};
+use blackbox::reference::{self, assert_http_json_response};
 use blackbox::scenario::resource_body;
 use blackbox::sdk;
 use blackbox::sessions::{ADA, GRACE, ada_administrator, grace};
@@ -23,15 +27,101 @@ use blackbox::walks::{
     Site, authorizations, choose_at_provider, click_to_another_page, on_site, page_json,
     submit_button_of,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use url::Url;
 
 const HEDY: &str = "00u-hedy-1914";
 const NARROW: u32 = 320;
+const INCIDENT_ONE: &str = "[data-vm-incident=\"1\"]";
+const INCIDENT_THREE: &str = "[data-vm-incident=\"3\"]";
 
-#[test]
-fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses_an_unshared_user()
-{
-    firefox::required();
+struct Setup {
+    site: Site,
+    db: SharedDatabase,
+    suffix: String,
+    add_body: String,
+    updated_body: String,
+}
+
+struct AddedNote {
+    id: u64,
+    id_text: String,
+}
+
+fn note_selector(id_text: &str) -> String {
+    format!("{INCIDENT_ONE} [data-vm-note=\"{id_text}\"]")
+}
+
+fn application_url(site: &Site, path: &str) -> Url {
+    let text = site.application(reference::APPLICATION, path);
+    Url::parse(&text).unwrap_or_else(|e| panic!("{text:?} is not a URL: {e}"))
+}
+
+fn get_application_json(
+    site: &Site,
+    browser: &mut HarnessBrowser,
+    path: &str,
+    context: &str,
+) -> Value {
+    let url = application_url(site, path);
+    let request = browser
+        .request("GET", &url)
+        .header("accept", "application/json");
+    let response = browser.send(&url, &request);
+    assert_http_json_response(&response, 200, context);
+    response.json()
+}
+
+fn submit_application_form(
+    site: &Site,
+    browser: &mut HarnessBrowser,
+    page_url: &Url,
+    page_response: &Response,
+    path: &str,
+    body: &str,
+) -> Response {
+    let action = application_url(site, path);
+    let request = browser.submit_form(page_url, page_response, &action, body);
+    browser.send(&action, &request)
+}
+
+fn assert_malformed_form_page(response: &Response, context: &str) {
+    assert_eq!(
+        response.status,
+        400,
+        "{context}: expected a duplicate form field to be refused with `400`\n{}",
+        response.describe()
+    );
+    let content_type = response.headers_named("content-type");
+    assert!(
+        content_type
+            .iter()
+            .any(|value| value.to_ascii_lowercase().starts_with("text/html")),
+        "{context}: expected an HTML page, got content type {content_type:?}\n{}",
+        response.describe()
+    );
+    let text = response.text();
+    assert!(
+        text.to_ascii_lowercase().contains("<html"),
+        "{context}: expected a complete HTML page, got {text}"
+    );
+}
+
+fn incident_notes(listed: &Value, incident_id: u64, context: &str) -> Vec<Value> {
+    let incidents = reference::assert_incidents_body(listed, context);
+    let incident = incidents
+        .iter()
+        .find(|incident| incident["id"].as_u64() == Some(incident_id))
+        .unwrap_or_else(|| panic!("{context}: expected incident {incident_id} in {listed}"));
+    incident["notes"]
+        .as_array()
+        .unwrap_or_else(|| {
+            panic!("{context}: expected incident {incident_id}'s notes an array, got {incident}")
+        })
+        .clone()
+}
+
+fn deploy_reference_application() -> Setup {
     let hedy = Person::new(HEDY)
         .named("Hedy Lamarr")
         .email("hedy@example.test")
@@ -100,16 +190,24 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
     );
     let suffix = format!(" edited & verified {}", token());
     let updated_body = format!("{add_body}{suffix}");
+    Setup {
+        site,
+        db,
+        suffix,
+        add_body,
+        updated_body,
+    }
+}
 
-    let mut browser = site.browser(&[reference::APPLICATION]);
-    browser.navigate(&site.application(reference::APPLICATION, "/"));
-    choose_at_provider(&mut browser, site.provider(), GRACE);
+fn open_reference_page_as_grace(setup: &Setup, browser: &mut Firefox) {
+    browser.navigate(&setup.site.application(reference::APPLICATION, "/"));
+    choose_at_provider(browser, setup.site.provider(), GRACE);
     let landed = browser.wait_for_page("incident-board's page after Grace signs in", |url| {
-        on_site(url, &site, reference::APPLICATION)
+        on_site(url, &setup.site, reference::APPLICATION)
     });
     assert_eq!(
         landed,
-        site.application(reference::APPLICATION, "/"),
+        setup.site.application(reference::APPLICATION, "/"),
         "expected Grace to land on incident-board's `/`\n{}",
         browser.describe()
     );
@@ -126,7 +224,7 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         browser.describe()
     );
     let initial_text = browser.text();
-    for wanted in ["Disk full on db-7", db.row_marker.as_str()] {
+    for wanted in ["Disk full on db-7", setup.db.row_marker.as_str()] {
         assert!(
             initial_text.contains(wanted),
             "expected the reference page to show the open incident title {wanted:?}\n{}",
@@ -156,15 +254,17 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected exactly the two open incidents as sections\n{}",
         browser.describe()
     );
-    let one_section = browser.the("[data-vm-incident=\"1\"]");
-    let three_section = browser.the("[data-vm-incident=\"3\"]");
+    let one_section = browser.the(INCIDENT_ONE);
+    let three_section = browser.the(INCIDENT_THREE);
     assert!(
         browser.text_of(&one_section).contains("Disk full on db-7"),
         "expected incident 1's section to name its title\n{}",
         browser.describe()
     );
     assert!(
-        browser.text_of(&three_section).contains(&db.row_marker),
+        browser
+            .text_of(&three_section)
+            .contains(&setup.db.row_marker),
         "expected incident 3's section to name its title\n{}",
         browser.describe()
     );
@@ -173,9 +273,18 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected the closed incident absent from the reference page\n{}",
         browser.describe()
     );
+}
 
-    let add_form_css = "[data-vm-incident=\"1\"] form[data-vm-form=\"add-note\"]";
-    let add_form = browser.the(add_form_css);
+fn grace_adds_note_reloads_and_restarts(setup: Setup, browser: &mut Firefox) -> (Setup, AddedNote) {
+    let Setup {
+        site,
+        db,
+        suffix,
+        add_body,
+        updated_body,
+    } = setup;
+    let add_form_css = format!("{INCIDENT_ONE} form[data-vm-form=\"add-note\"]");
+    let add_form = browser.the(&add_form_css);
     assert!(
         !browser.find_within(&add_form, "label").is_empty(),
         "expected the add-note form to have a visible label\n{}",
@@ -194,8 +303,8 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         .next()
         .unwrap_or_else(|| panic!("expected the add-note body field"));
     browser.type_into(&add_field, &add_body);
-    let add_button = submit_button_of(&mut browser, add_form_css);
-    click_to_another_page(&mut browser, &add_button);
+    let add_button = submit_button_of(browser, &add_form_css);
+    click_to_another_page(browser, &add_button);
 
     assert_eq!(
         browser.url(),
@@ -227,7 +336,7 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected the page after adding a note to hold exactly one `<h1>`\n{}",
         browser.describe()
     );
-    let one_section = browser.the("[data-vm-incident=\"1\"]");
+    let one_section = browser.the(INCIDENT_ONE);
     let notes = browser.find_within(&one_section, "[data-vm-note]");
     assert_eq!(
         notes.len(),
@@ -270,7 +379,7 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected the note's author to be Grace\n{}",
         browser.describe()
     );
-    let three_section = browser.the("[data-vm-incident=\"3\"]");
+    let three_section = browser.the(INCIDENT_THREE);
     assert!(
         browser
             .find_within(&three_section, "[data-vm-note]")
@@ -320,16 +429,15 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected the reloaded reference page with `200`\n{}",
         browser.describe()
     );
-    let reloaded = browser.the(&format!(
-        "[data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"]"
-    ));
+    let reloaded = browser.the(&note_selector(&note_id_text));
     assert!(
         browser.text_of(&reloaded).contains(&add_body),
         "expected the reloaded page to show the persisted note\n{}",
         browser.describe()
     );
     let reloaded_author = browser.the(&format!(
-        "[data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"] [data-vm-note-author]"
+        "{} [data-vm-note-author]",
+        note_selector(&note_id_text)
     ));
     assert_eq!(
         browser.text_of(&reloaded_author).trim(),
@@ -354,19 +462,37 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected the existing browser session to need no provider authorization after the restart\n{}",
         browser.describe()
     );
-    let after_restart = browser.the(&format!(
-        "[data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"]"
-    ));
+    let after_restart = browser.the(&note_selector(&note_id_text));
     assert!(
         browser.text_of(&after_restart).contains(&add_body),
         "expected the persisted note after the installation restarts\n{}",
         browser.describe()
     );
 
+    let added = AddedNote {
+        id: note_id,
+        id_text: note_id_text,
+    };
+    (
+        Setup {
+            site,
+            db,
+            suffix,
+            add_body,
+            updated_body,
+        },
+        added,
+    )
+}
+
+fn grace_edits_note_views_history_and_narrows(
+    setup: &Setup,
+    browser: &mut Firefox,
+    added: &AddedNote,
+) {
+    let note_css = note_selector(&added.id_text);
     // Edit through the note's prefilled form.
-    let edit_form_css = format!(
-        "[data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"] form[data-vm-form=\"edit-note\"]"
-    );
+    let edit_form_css = format!("{note_css} form[data-vm-form=\"edit-note\"]");
     let edit_form = browser.the(&edit_form_css);
     assert!(
         !browser.find_within(&edit_form, "label").is_empty(),
@@ -385,38 +511,37 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("expected the edit-note body field"));
-    let edit_field_selector = format!(
-        "[data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"] form[data-vm-form=\"edit-note\"] textarea[name=\"body\"], [data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"] form[data-vm-form=\"edit-note\"] input[name=\"body\"]"
-    );
+    let edit_field_selector =
+        format!("{edit_form_css} textarea[name=\"body\"], {edit_form_css} input[name=\"body\"]");
     let prefilled = browser.script(
         "const f = document.querySelector(arguments[0]); return f ? f.value : null;",
         &[json!(edit_field_selector)],
     );
     assert_eq!(
         prefilled,
-        json!(add_body),
+        json!(setup.add_body),
         "expected the edit-note field prefilled with the current body\n{}",
         browser.describe()
     );
     browser.click(&edit_field);
     browser.press_key('\u{E010}');
-    browser.type_into(&edit_field, &suffix);
+    browser.type_into(&edit_field, &setup.suffix);
     let typed = browser.script(
         "const f = document.querySelector(arguments[0]); return f ? f.value : null;",
         &[json!(edit_field_selector)],
     );
     assert_eq!(
         typed,
-        json!(updated_body),
+        json!(setup.updated_body),
         "the harness's own check: expected the edit-note field to hold the appended body\n{}",
         browser.describe()
     );
-    let edit_button = submit_button_of(&mut browser, &edit_form_css);
-    click_to_another_page(&mut browser, &edit_button);
+    let edit_button = submit_button_of(browser, &edit_form_css);
+    click_to_another_page(browser, &edit_button);
 
     assert_eq!(
         browser.url(),
-        site.application(reference::APPLICATION, "/"),
+        setup.site.application(reference::APPLICATION, "/"),
         "expected a valid edit-note submission to land on `/`\n{}",
         browser.describe()
     );
@@ -444,8 +569,11 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected the page after editing to hold exactly one `<h1>`\n{}",
         browser.describe()
     );
-    let one_section = browser.the("[data-vm-incident=\"1\"]");
-    let edited_notes = browser.find_within(&one_section, &format!("[data-vm-note=\"{note_id}\"]"));
+    let one_section = browser.the(INCIDENT_ONE);
+    let edited_notes = browser.find_within(
+        &one_section,
+        &format!("[data-vm-note=\"{}\"]", added.id_text),
+    );
     assert_eq!(
         edited_notes.len(),
         1,
@@ -458,18 +586,16 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         .unwrap_or_else(|| panic!("expected the edited note article"));
     assert_eq!(
         browser.attribute(&edited_note, "data-vm-note").as_deref(),
-        Some(note_id_text.as_str()),
+        Some(added.id_text.as_str()),
         "expected the note id to remain the same after editing\n{}",
         browser.describe()
     );
     assert!(
-        browser.text_of(&edited_note).contains(&updated_body),
+        browser.text_of(&edited_note).contains(&setup.updated_body),
         "expected the edited note to show the updated body\n{}",
         browser.describe()
     );
-    let edited_author = browser.the(&format!(
-        "[data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"] [data-vm-note-author]"
-    ));
+    let edited_author = browser.the(&format!("{note_css} [data-vm-note-author]"));
     assert_eq!(
         browser.text_of(&edited_author).trim(),
         GRACE,
@@ -477,8 +603,7 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         browser.describe()
     );
 
-    let details_css =
-        format!("[data-vm-incident=\"1\"] [data-vm-note=\"{note_id}\"] details[data-vm-history]");
+    let details_css = format!("{note_css} details[data-vm-history]");
     let details = browser.the(&details_css);
     let summaries = browser.find_within(&details, "summary");
     assert_eq!(
@@ -497,7 +622,7 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected the note history to show the insert and the update\n{history_text}\n{}",
         browser.describe()
     );
-    for wanted in [GRACE, add_body.as_str(), updated_body.as_str()] {
+    for wanted in [GRACE, setup.add_body.as_str(), setup.updated_body.as_str()] {
         assert!(
             history_text.contains(wanted),
             "expected the note history to show {wanted:?}\n{history_text}\n{}",
@@ -523,22 +648,24 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
     // With the note and its open history rendered, the page fits 320 CSS
     // pixels with no horizontal overflow.
     browser.narrow(NARROW);
-    if let Err(problem) = no_wider_than(&mut browser, u64::from(NARROW)) {
+    if let Err(problem) = no_wider_than(browser, u64::from(NARROW)) {
         panic!(
             "incident-board's page with a note and its open history: {problem}\n{}",
             browser.describe()
         );
     }
+}
 
+fn grace_reads_observable_api(setup: &Setup, browser: &mut Firefox, added: &AddedNote) {
     // The note appears in `/incidents` and has its two changes in history.
-    browser.navigate(&site.application(reference::APPLICATION, "/incidents"));
+    browser.navigate(&setup.site.application(reference::APPLICATION, "/incidents"));
     assert_eq!(
         browser.status(),
         Some(200),
         "expected `/incidents` with `200`\n{}",
         browser.describe()
     );
-    let listed = page_json(&mut browser);
+    let listed = page_json(browser);
     let incidents = reference::assert_incidents_body(&listed, "deployed GET /incidents");
     let ids: Vec<u64> = incidents
         .iter()
@@ -559,7 +686,7 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         .unwrap_or_else(|| panic!("expected incident 3 in {listed}"));
     assert_eq!(
         incident_one["notes"],
-        json!([{ "id": note_id, "body": updated_body }]),
+        json!([{ "id": added.id, "body": setup.updated_body }]),
         "expected incident 1 to hold exactly the edited note, got {incident_one}"
     );
     assert_eq!(
@@ -580,40 +707,144 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         );
     }
 
-    browser
-        .navigate(&site.application(reference::APPLICATION, &format!("/notes/{note_id}/history")));
+    browser.navigate(&setup.site.application(
+        reference::APPLICATION,
+        &format!("/notes/{}/history", added.id),
+    ));
     assert_eq!(
         browser.status(),
         Some(200),
         "expected the note history route with `200`\n{}",
         browser.describe()
     );
-    let history = page_json(&mut browser);
+    let history = page_json(browser);
     reference::assert_note_history(
         &history,
         GRACE,
-        &add_body,
-        &updated_body,
+        &setup.add_body,
+        &setup.updated_body,
         "deployed note Change history",
     );
     assert!(
         !history.to_string().contains("Check the printer queue"),
         "expected no local note row in the deployed note's history, got {history}"
     );
+}
 
-    drop(browser);
+fn grace_sees_unknown_author_after_outside_body_change(
+    setup: &Setup,
+    browser: &mut Firefox,
+    added: &AddedNote,
+) {
+    let changed_body = format!("changed outside capture {}", token());
+    let own = OwnDatabase::find(setup.site.at.vm.platform(), reference::APPLICATION)
+        .unwrap_or_else(|| panic!("expected incident-board's own database"));
+    own.superuser().batch(&format!(
+        "BEGIN;
+         ALTER TABLE public.notes DISABLE TRIGGER USER;
+         UPDATE public.notes SET body = {} WHERE id = {};
+         ALTER TABLE public.notes ENABLE TRIGGER USER;
+         COMMIT;",
+        literal(&changed_body),
+        added.id
+    ));
+    assert_eq!(
+        own.superuser().value(&format!(
+            "SELECT body FROM public.notes WHERE id = {}",
+            added.id
+        )),
+        Some(changed_body.clone()),
+        "expected the outside update to land in the note's current row"
+    );
+    assert_eq!(
+        own.superuser()
+            .value(
+                "SELECT count(*) FROM pg_trigger
+                  WHERE tgrelid = 'public.notes'::regclass
+                    AND NOT tgisinternal
+                    AND tgenabled = 'D'"
+            )
+            .as_deref(),
+        Some("0"),
+        "expected the note table's capture triggers to be restored"
+    );
 
+    browser.navigate(&setup.site.application(reference::APPLICATION, "/incidents"));
+    assert_eq!(
+        browser.status(),
+        Some(200),
+        "expected `/incidents` after the outside body change with `200`\n{}",
+        browser.describe()
+    );
+    let listed = page_json(browser);
+    assert_eq!(
+        incident_notes(&listed, 1, "after the outside body change"),
+        vec![json!({ "id": added.id, "body": changed_body })],
+        "expected `/incidents` to show the note's changed current body, got {listed}"
+    );
+
+    browser.navigate(&setup.site.application(
+        reference::APPLICATION,
+        &format!("/notes/{}/history", added.id),
+    ));
+    assert_eq!(
+        browser.status(),
+        Some(200),
+        "expected the note history route after the outside body change with `200`\n{}",
+        browser.describe()
+    );
+    let history = page_json(browser);
+    reference::assert_note_history(
+        &history,
+        GRACE,
+        &setup.add_body,
+        &setup.updated_body,
+        "the note's history after the outside body change",
+    );
+
+    browser.navigate(&setup.site.application(reference::APPLICATION, "/"));
+    assert_eq!(
+        browser.status(),
+        Some(200),
+        "expected the reference page after the outside body change with `200`\n{}",
+        browser.describe()
+    );
+    let note = browser.the(&note_selector(&added.id_text));
+    assert!(
+        browser.text_of(&note).contains(&changed_body),
+        "expected the reference page to show the note's changed current body\n{}",
+        browser.describe()
+    );
+    let author = browser.the(&format!(
+        "{} [data-vm-note-author]",
+        note_selector(&added.id_text)
+    ));
+    let author_text = browser.text_of(&author);
+    assert_eq!(
+        author_text.trim(),
+        "Unknown",
+        "expected a current body that differs from the newest recorded change to show `Unknown` as the note's author, got {author_text:?}\n{}",
+        browser.describe()
+    );
+    assert!(
+        !author_text.contains(GRACE),
+        "expected the mismatching note not to name the old author {GRACE:?}, got {author_text:?}\n{}",
+        browser.describe()
+    );
+}
+
+fn hedy_is_refused_before_the_page_runs(setup: &Setup) {
     // Hedy is in `staff` only: the Application is not shared with her, so
     // the platform refuses her before the reference page or its code runs.
-    let mut hedy_browser = site.browser(&[reference::APPLICATION]);
-    hedy_browser.navigate(&site.application(reference::APPLICATION, "/"));
-    choose_at_provider(&mut hedy_browser, site.provider(), HEDY);
+    let mut hedy_browser = setup.site.browser(&[reference::APPLICATION]);
+    hedy_browser.navigate(&setup.site.application(reference::APPLICATION, "/"));
+    choose_at_provider(&mut hedy_browser, setup.site.provider(), HEDY);
     let landed = hedy_browser.wait_for_page("the platform's refusal for Hedy", |url| {
-        on_site(url, &site, reference::APPLICATION)
+        on_site(url, &setup.site, reference::APPLICATION)
     });
     assert_eq!(
         landed,
-        site.application(reference::APPLICATION, "/"),
+        setup.site.application(reference::APPLICATION, "/"),
         "expected Hedy to land on the Application address with the platform's refusal\n{}",
         hedy_browser.describe()
     );
@@ -631,13 +862,13 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
     );
     for hidden in [
         "Disk full on db-7",
-        db.row_marker.as_str(),
+        setup.db.row_marker.as_str(),
         "Login page slow",
         "Printer on fire",
         "Mail server down",
         "Check the printer queue",
-        add_body.as_str(),
-        updated_body.as_str(),
+        setup.add_body.as_str(),
+        setup.updated_body.as_str(),
         GRACE,
     ] {
         assert!(
@@ -653,7 +884,8 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
         "expected Hedy not to reach the reference page's incident, note or history elements\n{}",
         hedy_browser.describe()
     );
-    let record = site
+    let record = setup
+        .site
         .at
         .vm
         .wait_for_record("Hedy's not-shared request record", |record| {
@@ -665,8 +897,133 @@ fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses
     let request_id = record["request"]
         .as_str()
         .unwrap_or_else(|| panic!("expected Hedy's request id in {record}"));
-    site.at
+    setup
+        .site
+        .at
         .vm
         .records_of_id(request_id)
         .assert_no_application_code_ran();
+}
+
+#[test]
+fn the_deployed_reference_incident_board_serves_a_safe_editable_page_and_refuses_an_unshared_user()
+{
+    firefox::required();
+    let setup = deploy_reference_application();
+    let mut browser = setup.site.browser(&[reference::APPLICATION]);
+    open_reference_page_as_grace(&setup, &mut browser);
+    let (setup, added) = grace_adds_note_reloads_and_restarts(setup, &mut browser);
+    grace_edits_note_views_history_and_narrows(&setup, &mut browser, &added);
+    grace_reads_observable_api(&setup, &mut browser, &added);
+    grace_sees_unknown_author_after_outside_body_change(&setup, &mut browser, &added);
+    drop(browser);
+    hedy_is_refused_before_the_page_runs(&setup);
+}
+
+#[test]
+fn duplicate_form_fields_are_refused_before_writing() {
+    let setup = deploy_reference_application();
+    let mut browser = setup.site.at.browser_as(GRACE);
+    let steps = browser.navigate(&application_url(&setup.site, "/"));
+    let page = steps
+        .last()
+        .unwrap_or_else(|| panic!("expected Grace's navigation to the reference page"));
+    assert_eq!(
+        page.response.status,
+        200,
+        "expected Grace's reference page with `200`\n{}",
+        page.response.describe()
+    );
+    let page_url = page.url.clone();
+    let page_response = page.response.clone();
+
+    let original_body = format!("original note {}", token());
+    let added = submit_application_form(
+        &setup.site,
+        &mut browser,
+        &page_url,
+        &page_response,
+        "/board/notes",
+        &form_body(&[("incidentId", "1"), ("body", &original_body)]),
+    );
+    assert_eq!(
+        added.status,
+        303,
+        "expected a valid add-note form submission to answer `303`\n{}",
+        added.describe()
+    );
+    let before_incidents = get_application_json(
+        &setup.site,
+        &mut browser,
+        "/incidents",
+        "the notes before the duplicate form fields",
+    );
+    let before_incident_one =
+        incident_notes(&before_incidents, 1, "before the duplicate form fields");
+    assert_eq!(
+        before_incident_one.len(),
+        1,
+        "expected the valid form to add one note, got {before_incidents}"
+    );
+    assert_eq!(
+        before_incident_one[0]["body"],
+        json!(original_body),
+        "expected the valid form's note body, got {before_incidents}"
+    );
+    let note_id = before_incident_one[0]["id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("expected the added note's id, got {before_incidents}"));
+    let history_path = format!("/notes/{note_id}/history");
+    let before_history = get_application_json(
+        &setup.site,
+        &mut browser,
+        &history_path,
+        "the history before duplicates",
+    );
+    let changes = before_history
+        .as_array()
+        .unwrap_or_else(|| panic!("expected the history as an array, got {before_history}"));
+    assert_eq!(
+        changes.len(),
+        1,
+        "expected the note's insert change before duplicates, got {before_history}"
+    );
+
+    for (context, path, body) in [
+        (
+            "a duplicated note body on add",
+            "/board/notes",
+            form_body(&[("incidentId", "1"), ("body", "first"), ("body", "second")]),
+        ),
+        (
+            "a duplicated incident id on add",
+            "/board/notes",
+            form_body(&[("incidentId", "1"), ("incidentId", "3"), ("body", "x")]),
+        ),
+        (
+            "a duplicated note body on edit",
+            &format!("/board/notes/{note_id}"),
+            form_body(&[("body", "one"), ("body", "two")]),
+        ),
+    ] {
+        let response = submit_application_form(
+            &setup.site,
+            &mut browser,
+            &page_url,
+            &page_response,
+            path,
+            &body,
+        );
+        assert_malformed_form_page(&response, context);
+        let incidents = get_application_json(&setup.site, &mut browser, "/incidents", context);
+        assert_eq!(
+            incidents, before_incidents,
+            "{context}: expected the refused form to change no note"
+        );
+        let history = get_application_json(&setup.site, &mut browser, &history_path, context);
+        assert_eq!(
+            history, before_history,
+            "{context}: expected the refused form to change no note history"
+        );
+    }
 }
