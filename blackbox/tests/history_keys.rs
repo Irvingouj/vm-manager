@@ -320,6 +320,57 @@ fn retired_history(db: &OwnDatabase) -> Vec<(String, String)> {
     retired_history_via(&db.superuser())
 }
 
+fn direct_rotate_pending_audits(db: &OwnDatabase, by: &str, count: usize) {
+    let sql = db.superuser();
+    for index in 0..count {
+        let expected = i64::try_from(index).unwrap() + 2;
+        let generation = sql
+            .value(&format!(
+                "SELECT generation::text FROM vm.rotate_keys({})",
+                literal(by)
+            ))
+            .unwrap_or_else(|| panic!("expected vm.rotate_keys to answer a generation"))
+            .parse::<i64>()
+            .unwrap_or_else(|error| panic!("expected a generation, got {error}"));
+        assert_eq!(generation, expected, "direct rotation {index}");
+    }
+}
+
+fn record_generations(records: &[Value]) -> Vec<i64> {
+    records
+        .iter()
+        .map(|record| {
+            record["generation"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("expected a generation in {record}"))
+        })
+        .collect()
+}
+
+fn audit_rows_of(db: &OwnDatabase) -> Vec<(i64, String, bool)> {
+    db.rows(
+        "SELECT generation::text, by_user, emitted::text
+           FROM vm.key_rotations ORDER BY generation",
+    )
+    .into_iter()
+    .map(|row| {
+        let text = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+        let generation = text(0)
+            .parse::<i64>()
+            .unwrap_or_else(|error| panic!("expected an integer generation: {error}"));
+        (generation, text(1), text(2) == "true")
+    })
+    .collect()
+}
+
+fn pending_audit_generations(db: &OwnDatabase) -> Vec<i64> {
+    audit_rows_of(db)
+        .into_iter()
+        .filter(|(_, _, emitted)| !*emitted)
+        .map(|(generation, _, _)| generation)
+        .collect()
+}
+
 fn in_open_write_transaction(
     t: &Txs,
     before: &str,
@@ -2362,4 +2413,300 @@ fn a_rotation_abandoned_while_its_commit_is_paused_stays_stale_and_reconciles_wi
     let runtime_sql = session_on(&own_url, Some(runtime_role.as_str()));
     assert_old_ctx_refused_on(&runtime_sql, &old_ctx);
     assert_old_key_refused_in_new_write_transaction_on(&runtime_sql, &initial);
+}
+
+#[test]
+fn startup_drains_more_than_one_batch_of_pending_rotation_audits_in_one_turn() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let admin = administrator();
+    direct_rotate_pending_audits(&db, &admin.id, 20);
+    assert_eq!(read_keys(&db).generation, 21);
+    let pending_rows = audit_rows_of(&db);
+    assert_eq!(pending_rows.len(), 20, "{pending_rows:?}");
+    for (generation, by, emitted) in &pending_rows {
+        assert!((2..=21).contains(generation));
+        assert_eq!(by, &admin.id);
+        assert!(
+            !emitted,
+            "expected pending audit at generation {generation}"
+        );
+    }
+    assert!(
+        rotated_records(&own.vm).is_empty(),
+        "the program must not know of direct database rotations yet"
+    );
+
+    let restarted = stop(own).start();
+    let (records, rows, keys) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            (
+                rotated_records(&restarted.vm),
+                audit_rows_of(&db),
+                read_keys(&db),
+            )
+        },
+        |(records, rows, keys)| {
+            records.len() >= 20
+                && rows.iter().all(|(_, _, emitted)| *emitted)
+                && keys.generation == 21
+        },
+    );
+    assert_eq!(records.len(), 20, "{records:?}");
+    assert_eq!(
+        record_generations(&records),
+        (2_i64..=21).collect::<Vec<_>>()
+    );
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_eq!(rows.len(), 20, "{rows:?}");
+    assert_eq!(
+        rows.iter()
+            .map(|(generation, _, _)| *generation)
+            .collect::<Vec<_>>(),
+        (2_i64..=21).collect::<Vec<_>>()
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, by, emitted)| *emitted && by == &admin.id)
+    );
+    assert!(pending_audit_generations(&db).is_empty());
+    assert_eq!(keys.generation, 21);
+
+    let restarted_again = stop(restarted).start();
+    assert!(
+        rotated_records(&restarted_again.vm).is_empty(),
+        "already emitted rotation audits must not be logged again on restart"
+    );
+    assert!(audit_rows_of(&db).iter().all(|(_, _, emitted)| *emitted));
+    assert_eq!(read_keys(&db).generation, 21);
+}
+
+#[test]
+fn startup_drains_at_most_four_batches_per_turn_and_runtime_use_delivers_the_rest() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    direct_rotate_pending_audits(&db, &admin.id, 70);
+    assert_eq!(read_keys(&db).generation, 71);
+    let initial_rows = audit_rows_of(&db);
+    assert_eq!(initial_rows.len(), 70, "{initial_rows:?}");
+    assert!(initial_rows.iter().all(|(_, _, emitted)| !*emitted));
+
+    let restarted = stop(own).start();
+    let (records, rows, pending) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            (
+                rotated_records(&restarted.vm),
+                audit_rows_of(&db),
+                pending_audit_generations(&db),
+            )
+        },
+        |(records, rows, pending)| {
+            records.len() >= 64
+                && pending.len() <= 6
+                && rows.iter().filter(|(_, _, emitted)| *emitted).count() >= 64
+        },
+    );
+    assert_eq!(
+        records.len(),
+        64,
+        "the first startup turn must stop at 64 audits (four batches of sixteen): {records:?}"
+    );
+    assert_eq!(
+        record_generations(&records),
+        (2_i64..=65).collect::<Vec<_>>()
+    );
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    let emitted: Vec<i64> = rows
+        .iter()
+        .filter(|(_, _, emitted)| *emitted)
+        .map(|(generation, _, _)| *generation)
+        .collect();
+    let not_emitted: Vec<i64> = rows
+        .iter()
+        .filter(|(_, _, emitted)| !*emitted)
+        .map(|(generation, _, _)| *generation)
+        .collect();
+    assert_eq!(emitted, (2_i64..=65).collect::<Vec<_>>());
+    assert_eq!(not_emitted, (66_i64..=71).collect::<Vec<_>>());
+    assert_eq!(pending, (66_i64..=71).collect::<Vec<_>>());
+    assert_eq!(rows.len(), 70);
+    assert_eq!(read_keys(&db).generation, 71);
+
+    let (_, written) = restarted.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (title) VALUES ('after backlog turn')",
+        ),
+    );
+    assert_ok(
+        &written,
+        "a runtime write after the first backlog turn must use the current keys",
+    );
+    assert_eq!(
+        db.column("SELECT count(*)::text FROM things WHERE title = 'after backlog turn'"),
+        vec!["1".to_owned()]
+    );
+
+    let (records, rows) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || (rotated_records(&restarted.vm), audit_rows_of(&db)),
+        |(records, rows)| records.len() >= 70 && rows.iter().all(|(_, _, emitted)| *emitted),
+    );
+    assert_eq!(records.len(), 70, "{records:?}");
+    assert_eq!(
+        record_generations(&records),
+        (2_i64..=71).collect::<Vec<_>>()
+    );
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_eq!(rows.len(), 70, "every rotation audit row must remain");
+    assert_eq!(
+        rows.iter()
+            .map(|(generation, _, _)| *generation)
+            .collect::<Vec<_>>(),
+        (2_i64..=71).collect::<Vec<_>>()
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, by, emitted)| *emitted && by == &admin.id)
+    );
+    assert!(pending_audit_generations(&db).is_empty());
+    assert_eq!(read_keys(&db).generation, 71);
+
+    let restarted_again = stop(restarted).start();
+    assert!(
+        rotated_records(&restarted_again.vm).is_empty(),
+        "all emitted audits must not be logged again after restart"
+    );
+    assert!(audit_rows_of(&db).iter().all(|(_, _, emitted)| *emitted));
+    let before_next = read_keys(&db);
+    assert_eq!(before_next.generation, 71);
+    let next = rotate_as_admin(&restarted_again.vm, APP, None);
+    next.expect_status(200);
+    assert_eq!(next.json(), json!({"application": APP, "generation": 72}));
+    let next_records = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || rotated_records(&restarted_again.vm),
+        |records| !records.is_empty(),
+    );
+    assert_eq!(next_records.len(), 1, "{next_records:?}");
+    assert_eq!(next_records[0]["application"], APP);
+    assert_eq!(next_records[0]["by"], admin.id);
+    assert_eq!(next_records[0]["generation"], 72);
+    let after_next = read_keys(&db);
+    assert_eq!(after_next.generation, 72);
+    assert_ne!(after_next.k1, before_next.k1);
+    assert_ne!(after_next.k2, before_next.k2);
+    let final_rows = audit_rows_of(&db);
+    assert_eq!(final_rows.len(), 71);
+    assert!(final_rows.iter().all(|(generation, by, emitted)| *emitted
+        && by == &admin.id
+        && (2..=72).contains(generation)));
+}
+
+#[test]
+fn a_failed_audit_mark_stops_the_turn_and_the_next_turn_repeats_the_unmarked_record_without_omitting_any()
+ {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    direct_rotate_pending_audits(&db, &admin.id, 4);
+    assert_eq!(read_keys(&db).generation, 5);
+    let initial = audit_rows_of(&db);
+    assert_eq!(initial.len(), 4);
+    assert!(initial.iter().all(|(_, _, emitted)| !*emitted));
+
+    db.superuser().batch(
+        "CREATE FUNCTION public.reject_audit_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF OLD.generation = 4 THEN
+             RAISE EXCEPTION 'test blocks marking generation 4 emitted';
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER reject_audit_mark BEFORE UPDATE ON vm.key_rotations
+         FOR EACH ROW EXECUTE FUNCTION public.reject_audit_mark();",
+    );
+    let restarted = stop(own).start();
+    let (records, rows) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || (rotated_records(&restarted.vm), audit_rows_of(&db)),
+        |(records, rows)| {
+            records.len() >= 3 && rows.iter().filter(|(_, _, emitted)| *emitted).count() >= 2
+        },
+    );
+    assert_eq!(record_generations(&records), vec![2, 3, 4], "{records:?}");
+    assert_eq!(
+        rows.iter()
+            .map(|(generation, _, emitted)| (*generation, *emitted))
+            .collect::<Vec<_>>(),
+        vec![(2, true), (3, true), (4, false), (5, false)],
+        "a failed mark stops the turn at generation 4"
+    );
+    assert_eq!(pending_audit_generations(&db), vec![4, 5]);
+    assert_eq!(read_keys(&db).generation, 5);
+
+    db.superuser().batch(
+        "DROP TRIGGER reject_audit_mark ON vm.key_rotations;
+         DROP FUNCTION public.reject_audit_mark();",
+    );
+    let (_, written) = restarted.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (title) VALUES ('after failed audit mark')",
+        ),
+    );
+    assert_ok(
+        &written,
+        "a runtime write after removing the failing audit trigger",
+    );
+    let (records, rows) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || (rotated_records(&restarted.vm), audit_rows_of(&db)),
+        |(records, rows)| records.len() >= 5 && rows.iter().all(|(_, _, emitted)| *emitted),
+    );
+    assert_eq!(
+        record_generations(&records),
+        vec![2, 3, 4, 4, 5],
+        "the next turn must repeat generation 4 and deliver generation 5"
+    );
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|(generation, by, emitted)| *emitted
+        && by == &admin.id
+        && (2..=5).contains(generation)));
+    assert!(pending_audit_generations(&db).is_empty());
+
+    let restarted_again = stop(restarted).start();
+    assert!(
+        rotated_records(&restarted_again.vm).is_empty(),
+        "all emitted audits must not be logged again after restart"
+    );
+    assert!(audit_rows_of(&db).iter().all(|(_, _, emitted)| *emitted));
 }
