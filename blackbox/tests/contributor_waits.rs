@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -22,6 +23,7 @@ use blackbox::own_database::{
     version_body_with_migrations,
 };
 use blackbox::people::{alice, bob, carol};
+use blackbox::program::run_to_exit;
 use blackbox::scenario;
 use blackbox::sharing::{
     BOARD, add, as_read, assert_cannot_open, group, keys, platform_group, remove, user,
@@ -362,7 +364,7 @@ fn a_concurrent_send_cannot_shorten_the_latest_migration_list() {
     );
 
     held.hold();
-    let (extended, refused, waiting, reached) = thread::scope(|scope| {
+    let race = thread::scope(|scope| {
         let extended_request = owner
             .request(&format!("/v1/applications/{BOARD}/versions"))
             .method("POST")
@@ -384,9 +386,7 @@ fn a_concurrent_send_cannot_shorten_the_latest_migration_list() {
             .json(&short_body)
             .timeout(Duration::from_secs(60));
         let short_sender = scope.spawn(move || short_request.try_send());
-        if reached {
-            gate.release();
-        }
+        let released = if reached { gate.release() } else { Ok(()) };
         let extended = extended_sender
             .join()
             .expect("the extended Version thread ended")
@@ -395,19 +395,27 @@ fn a_concurrent_send_cannot_shorten_the_latest_migration_list() {
             .join()
             .expect("the shorter Version thread ended")
             .expect("the shorter Version was answered");
-        (extended, refused, waiting, reached)
+        OrderedMigrationRace {
+            extended,
+            refused,
+            waiting,
+            reached,
+            released,
+        }
     });
     assert!(
-        waiting.is_some(),
+        race.waiting.is_some(),
         "expected the extension migration COMMIT waiting before recording"
     );
     assert!(
-        reached,
+        race.reached,
         "expected the extension submission to pause in final Git validation"
     );
-    extended.expect_status(201);
-    assert_eq!(extended.json()["number"], 3);
-    assert_api_error(&refused, 409, "migrations-diverged");
+    race.released
+        .unwrap_or_else(|problem| panic!("the Git gate release failed: {problem}"));
+    race.extended.expect_status(201);
+    assert_eq!(race.extended.json()["number"], 3);
+    assert_api_error(&race.refused, 409, "migrations-diverged");
     let app_db = Sql::connect(&held.postgres().url(&db_name)).unwrap();
     assert_eq!(
         app_db.value("SELECT label FROM seeded").as_deref(),
@@ -468,6 +476,26 @@ struct PausedBoard {
     held: HeldPostgres,
     own: Own,
     db_name: String,
+}
+
+struct PausedAttempt {
+    response: Response,
+    waiting: Option<String>,
+}
+
+struct OrderedMigrationRace {
+    extended: Response,
+    refused: Response,
+    waiting: Option<String>,
+    reached: bool,
+    released: Result<(), String>,
+}
+
+struct FinalGitAttempt {
+    waiting: Option<String>,
+    response: Response,
+    reached: bool,
+    released: Result<(), String>,
 }
 
 fn board_db_name(held: &HeldPostgres, platform_name: &str) -> String {
@@ -543,9 +571,9 @@ fn during_paused_migration_commit(
     api: &blackbox::Api<'_>,
     body: &Value,
     while_paused: impl FnOnce(),
-) -> (Response, Option<String>) {
+) -> PausedAttempt {
     board.held.hold();
-    let (waiting, response) = thread::scope(|scope| {
+    thread::scope(|scope| {
         let request = api
             .request(&format!("/v1/applications/{BOARD}/versions"))
             .method("POST")
@@ -559,9 +587,8 @@ fn during_paused_migration_commit(
             .join()
             .expect("the Version request thread ended")
             .expect("the Version request was answered");
-        (waiting, response)
-    });
-    (response, waiting)
+        PausedAttempt { response, waiting }
+    })
 }
 
 #[test]
@@ -578,16 +605,16 @@ fn direct_removal_after_committed_migration_refuses_and_keeps_late_postcondition
     let body = late_extension_body(&bob_api, &migration);
     let versions = owner.versions(BOARD);
     let mut removed_slot = None;
-    let (refused, waiting) = during_paused_migration_commit(&board, &bob_api, &body, || {
+    let attempt = during_paused_migration_commit(&board, &bob_api, &body, || {
         removed_slot = Some(owner.change_contributors(BOARD, &remove(&[entry])));
     });
     assert!(
-        waiting.is_some(),
+        attempt.waiting.is_some(),
         "expected the migration COMMIT waiting before the recording check"
     );
     let removed = removed_slot.expect("the Contributor removal ran while paused");
     removed.expect_status(200);
-    assert_api_error(&refused, 403, "not-a-contributor");
+    assert_api_error(&attempt.response, 403, "not-a-contributor");
     let expected = (as_read(&removed.json()), versions);
     let app_db = Sql::connect(&board.held.postgres().url(&board.db_name)).unwrap();
     assert_eq!(
@@ -646,14 +673,14 @@ fn group_removal_after_committed_migration_refuses_and_keeps_late_postconditions
     let body = late_extension_body(&bob_api, &migration);
     let versions = owner.versions(BOARD);
     let before = state_of(&owner, BOARD);
-    let (refused, waiting) = during_paused_migration_commit(&board, &bob_api, &body, || {
+    let attempt = during_paused_migration_commit(&board, &bob_api, &body, || {
         groups::remove_users(vm, TEAM, &[&bob().id]);
     });
     assert!(
-        waiting.is_some(),
+        attempt.waiting.is_some(),
         "expected the migration COMMIT waiting before the recording check"
     );
-    assert_api_error(&refused, 403, "not-a-contributor");
+    assert_api_error(&attempt.response, 403, "not-a-contributor");
     assert_eq!(owner.versions(BOARD), versions);
     assert_eq!(state_of(&owner, BOARD), before);
     still_second(vm);
@@ -697,7 +724,12 @@ struct GitGate {
     bin: PathBuf,
     pause: PathBuf,
     reached: PathBuf,
+    timed_out: PathBuf,
     fifo: PathBuf,
+}
+
+fn nonblocking_flag() -> i32 {
+    i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).expect("O_NONBLOCK fits i32")
 }
 
 impl GitGate {
@@ -706,25 +738,44 @@ impl GitGate {
         fs::create_dir_all(&bin).unwrap();
         let pause = root.join("pause");
         let reached = root.join("reached");
+        let timed_out = root.join("timed_out");
         let fifo = root.join("fifo");
         let shim = bin.join("git");
         let real = git_binary();
+        // Bash's builtin `read -t` bounds the wait without spawning a child;
+        // the read-write open keeps the FIFO non-blocking. A timeout writes
+        // the marker and exits without leaving a process behind.
         let script = format!(
-            "#!/bin/sh\nif [ -e \"{}\" ]; then\n  rm -f \"{}\"\n  : > \"{}\"\n  cat \"{}\" >/dev/null\nfi\nexec \"{}\" \"$@\"\n",
+            "#!/bin/bash\nif [ -e \"{}\" ]; then\n  rm -f \"{}\"\n  : > \"{}\"\n  exec 3<> \"{}\"\n  if ! IFS= read -r -t 20 -u 3 _; then\n    : > \"{}\"\n    exec 3>&-\n    exit 124\n  fi\n  exec 3>&-\nfi\nexec \"{}\" \"$@\"\n",
             pause.display(),
             pause.display(),
             reached.display(),
             fifo.display(),
+            timed_out.display(),
             real.display()
         );
         fs::write(&shim, script).unwrap();
         set_mode(&shim, 0o700);
-        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
-        assert!(status.success(), "mkfifo failed");
+        let finished = run_to_exit(
+            {
+                let mut command = Command::new("mkfifo");
+                command.arg(&fifo);
+                command
+            },
+            Duration::from_secs(10),
+        )
+        .expect("mkfifo was started and bounded");
+        assert!(
+            finished.status.is_some_and(|status| status.success()),
+            "mkfifo failed: {} {}",
+            finished.status_text(),
+            finished.stderr
+        );
         Self {
             bin,
             pause,
             reached,
+            timed_out,
             fifo,
         }
     }
@@ -745,12 +796,50 @@ impl GitGate {
         fs::symlink_metadata(&self.reached).is_ok()
     }
 
-    fn release(&self) {
-        let mut writer = std::fs::OpenOptions::new()
+    fn timed_out(&self) -> bool {
+        fs::symlink_metadata(&self.timed_out).is_ok()
+    }
+
+    fn release(&self) -> Result<(), String> {
+        let flag = nonblocking_flag();
+        let fifo = &self.fifo;
+        wait::within(
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || -> Result<(), String> {
+                let mut writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(flag)
+                    .open(fifo)
+                    .map_err(|error| {
+                        format!(
+                            "open {} non-blocking: {error} (shim timed out: {})",
+                            fifo.display(),
+                            self.timed_out()
+                        )
+                    })?;
+                writer
+                    .write_all(b"go\n")
+                    .map_err(|error| format!("write the Git gate release: {error}"))?;
+                writer
+                    .flush()
+                    .map_err(|error| format!("flush the Git gate release: {error}"))
+            },
+        )
+    }
+}
+
+impl Drop for GitGate {
+    fn drop(&mut self) {
+        let _removed = fs::remove_file(&self.pause);
+        let flag = nonblocking_flag();
+        if let Ok(mut writer) = std::fs::OpenOptions::new()
             .write(true)
+            .custom_flags(flag)
             .open(&self.fifo)
-            .expect("open the Git gate pipe for writing");
-        writer.write_all(b"go\n").expect("release the Git gate");
+        {
+            let _released = writer.write_all(b"go\n");
+        }
     }
 }
 
@@ -789,7 +878,7 @@ fn group_member_removed_while_final_git_validation_waits_cannot_record_version()
     let app_db = Sql::connect(&held.postgres().url(&db_name)).unwrap();
 
     held.hold();
-    let (waiting, response, reached) = thread::scope(|scope| {
+    let attempt = thread::scope(|scope| {
         let request = bob_api
             .request(&format!("/v1/applications/{BOARD}/versions"))
             .method("POST")
@@ -806,29 +895,35 @@ fn group_member_removed_while_final_git_validation_waits_cannot_record_version()
             |reached| *reached,
         );
         groups::remove_users(vm, TEAM, &[&bob().id]);
-        if reached {
-            gate.release();
-        }
+        let released = if reached { gate.release() } else { Ok(()) };
         let response = sender
             .join()
             .expect("the Version request thread ended")
             .expect("the Version request was answered");
-        (waiting, response, reached)
+        FinalGitAttempt {
+            waiting,
+            response,
+            reached,
+            released,
+        }
     });
     assert!(
-        waiting.is_some(),
+        attempt.waiting.is_some(),
         "expected the migration COMMIT waiting before the final source check"
     );
     assert!(
-        reached,
+        attempt.reached,
         "expected the final Git source validation to reach the deterministic gate"
     );
+    attempt
+        .released
+        .unwrap_or_else(|problem| panic!("the Git gate release failed: {problem}"));
     assert_eq!(
         app_db.value("SELECT label FROM seeded").as_deref(),
         Some("seeded by 0000"),
         "the migration committed before the final source check must stay committed"
     );
-    assert_api_error(&response, 403, "not-a-contributor");
+    assert_api_error(&attempt.response, 403, "not-a-contributor");
     assert_eq!(owner.versions(BOARD), versions_before);
     assert_eq!(state_of(&owner, BOARD), state_before);
     assert_served_by(vm, &vm.get_as(&alice(), BOARD, "/"), BOARD, "first", 1);

@@ -1141,7 +1141,7 @@ fn concurrent_publications_of_one_repository_serialize_different_commits_and_use
     );
     second_body["git_commit"] = json!(second_commit);
     let start = Barrier::new(2);
-    let (first, second) = thread::scope(|scope| {
+    let bodies: Vec<Value> = thread::scope(|scope| {
         let first_run = scope.spawn(|| {
             start.wait();
             dana_api.verified_version_body(APP, &first_body)
@@ -1150,10 +1150,10 @@ fn concurrent_publications_of_one_repository_serialize_different_commits_and_use
             start.wait();
             alice_api.verified_version_body(APP, &second_body)
         });
-        (first_run.join().unwrap(), second_run.join().unwrap())
+        vec![first_run.join().unwrap(), second_run.join().unwrap()]
     });
     let id = owner.application(APP)["application_id"].clone();
-    for body in [&first, &second] {
+    for body in &bodies {
         assert_eq!(body["application_id"], id);
         assert!(
             body["hosted_receipt"]
@@ -1179,8 +1179,12 @@ fn concurrent_publications_of_one_repository_serialize_different_commits_and_use
     let alice_id = alice().id;
     let expected_users = BTreeSet::from([dana_id.as_str(), alice_id.as_str()]);
     assert_eq!(users, expected_users, "{history}");
-    dana_api.send_version_raw(APP, &first).expect_status(201);
-    alice_api.send_version_raw(APP, &second).expect_status(201);
+    dana_api
+        .send_version_raw(APP, &bodies[0])
+        .expect_status(201);
+    alice_api
+        .send_version_raw(APP, &bodies[1])
+        .expect_status(201);
 }
 
 #[test]
