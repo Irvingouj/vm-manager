@@ -1809,24 +1809,6 @@ fn parted_without_partitions(r: &mut Rewrite) -> i64 {
     last_history_id(&r.db)
 }
 
-/// The entries of `rows` of `public.parted` of this kind, keyed by `id`,
-/// with `v` of `old` and of `new`, sorted.
-fn parted_entries(rows: &[Value], kind: &str) -> Vec<(Value, Value, Value)> {
-    let mut found: Vec<(Value, Value, Value)> = rows
-        .iter()
-        .filter(|e| e["table_name"] == "parted" && e["kind"] == kind)
-        .map(|e| {
-            (
-                e["key"].clone(),
-                e["old"].get("v").cloned().unwrap_or(Value::Null),
-                e["new"].get("v").cloned().unwrap_or(Value::Null),
-            )
-        })
-        .collect();
-    found.sort_by_key(|f| f.0.to_string());
-    found
-}
-
 /// Sets `track_counts` off for every new session of `r`'s own database
 /// (`ALTER DATABASE ... SET`, as the harness's superuser): the session the
 /// platform applies the next Version's migrations on among them. Only this
@@ -1897,56 +1879,10 @@ fn partition_made_then_written_anew(counts_off: bool) {
     );
 }
 
-/// Fails unless `rows` are, under `parted` and by `migration`, exactly the
-/// capture's inserts of rows 5 and 6 (`v` 1 and 2) and the rewrite's inserts
-/// of them as they are after the statement (`v` 11 and 12), and `more`
-/// (key, `v` old, `v` new) updates.
-fn assert_made_filled_and_rewritten(
-    rows: &[Value],
-    migration: &str,
-    more: &[(Value, Value, Value)],
-    context: &str,
-) {
-    let k5 = json!({ "id": 5, "day": "2026-05-01" });
-    let k6 = json!({ "id": 6, "day": "2026-06-01" });
-    let mut want = vec![
-        (k5.clone(), Value::Null, json!(1)),
-        (k5, Value::Null, json!(11)),
-        (k6.clone(), Value::Null, json!(2)),
-        (k6, Value::Null, json!(12)),
-    ];
-    let mut got = parted_entries(rows, "insert");
-    got.sort_by_key(|f| format!("{} {}", f.0, f.2));
-    want.sort_by_key(|f| format!("{} {}", f.0, f.2));
-    assert_eq!(
-        got,
-        want,
-        "{context}: under parted, the capture's inserts (v 1 and 2) and the rewrite's (v 11 and 12); got\n{}",
-        lines(rows)
-    );
-    let mut more = more.to_vec();
-    more.sort_by_key(|f| f.0.to_string());
-    assert_eq!(
-        parted_entries(rows, "update"),
-        more,
-        "{context}: the updates under parted; got\n{}",
-        lines(rows)
-    );
-    assert_eq!(
-        rows.len(),
-        4 + more.len(),
-        "{context}: nothing else, and nothing under a partition: {}",
-        lines(rows)
-    );
-    for e in rows {
-        assert_eq!(e["migration"], migration, "{context}: {e}");
-        assert_eq!(e["actor"], "migration", "{context}: {e}");
-    }
-}
-
-/// The same as [`partition_made_then_written_anew`], in one `DO` block
-/// that makes the partition, fills it and rewrites it.
-fn partition_made_filled_and_written_anew_in_one(counts_off: bool) {
+/// `parted` without partitions; one `DO` block that makes `parted_new`,
+/// fills it and rewrites it in the same statement is refused as
+/// `partition-capture`, leaving nothing of the Version applied.
+fn partition_made_filled_and_written_anew_in_one_is_refused(counts_off: bool) {
     let mut r = Rewrite::start();
     let last = parted_without_partitions(&mut r);
     let mut statements = Vec::new();
@@ -1964,13 +1900,31 @@ END
 $d$;"#,
     );
     let migration = "0005_new_partition_in_one";
-    r.send_ok(&[Migration::new(migration, &statements)]);
-    assert_made_filled_and_rewritten(
-        &row_entries(&r.db, last),
+    let before = r.db.fingerprint();
+    let sent = r.send(&[Migration::new(migration, &statements)]);
+    let context =
+        format!("made, filled and written anew in one statement (track_counts off: {counts_off})");
+    let line = if counts_off { "line 9" } else { "line 1" };
+    assert_refused(
+        &sent,
+        "partition-capture",
         migration,
-        &[],
-        &format!("made, filled and written anew in one statement (track_counts off: {counts_off})"),
+        &[line, "public.parted_new", "split", "capture"],
+        &context,
     );
+    assert_eq!(
+        r.db.fingerprint(),
+        before,
+        "{context}: nothing of the Version kept"
+    );
+    assert!(
+        !r.db.has_table("parted_new"),
+        "{context}: expected the new partition rolled back"
+    );
+    assert_nothing_after(&r, last, &context);
+    assert_eq!(r.own.version_numbers("board"), vec![1, 2]);
+    assert_eq!(r.own.api().application("board")["serving_version"], 2);
+    assert_eq!(r.own.serving(&alice(), "board"), 2);
 }
 
 /// CONTRACT.md: "A partition the migration itself made under a partitioned
@@ -1985,34 +1939,32 @@ fn a_partition_the_migration_made_written_anew_is_recorded_under_the_partitioned
     partition_made_then_written_anew(false);
 }
 
-/// The same, in one `DO` block that makes the partition, fills it and
-/// rewrites it. Before the statement `parted` held no row, so by
-/// CONTRACT.md's "a row after with none before is one of `kind` `insert`
-/// with its `new`" the rewrite's entries are inserts of the rows as they
-/// are after the statement, beside the capture's inserts of the rows as
-/// they were put in. Either way the history ends with each row as it is.
+/// CONTRACT.md: "A migration statement that makes or attaches a partition
+/// under a table with history and changes its rows, or brings populated
+/// rows into it, before the platform has installed its capture is refused:
+/// `migration-refused`, rule `partition-capture`"; the whole Version is
+/// rolled back.
 #[test]
-fn a_partition_made_filled_and_rewritten_in_one_statement_is_recorded_under_the_partitioned_table()
-{
-    partition_made_filled_and_written_anew_in_one(false);
+fn a_partition_made_filled_and_rewritten_in_one_statement_is_refused() {
+    partition_made_filled_and_written_anew_in_one_is_refused(false);
 }
 
 /// CONTRACT.md: "... and so it is whatever the own database's server has
-/// `track_counts` set to." The two cases above with `track_counts` off in
-/// the migration's session: set for the own database by the harness's
-/// superuser (`ALTER DATABASE ... SET track_counts = off`); the migration's
-/// first statement fails the Version unless its session has it off, so the
-/// Version applying shows it took.
+/// `track_counts` set to." The separate-statements case above with
+/// `track_counts` off in the migration's session: set for the own database
+/// by the harness's superuser (`ALTER DATABASE ... SET track_counts = off`);
+/// the migration's first statement fails the Version unless its session has
+/// it off, so the Version applying shows it took.
 #[test]
 fn with_track_counts_off_a_partition_the_migration_made_written_anew_is_recorded_the_same() {
     partition_made_then_written_anew(true);
 }
 
-/// As above, made, filled and written anew in one `DO` block.
+/// As above, made, filled and written anew in one `DO` block, with
+/// `track_counts` off: refused as `partition-capture` and rolled back.
 #[test]
-fn with_track_counts_off_a_partition_made_filled_and_rewritten_in_one_statement_is_recorded_the_same()
- {
-    partition_made_filled_and_written_anew_in_one(true);
+fn with_track_counts_off_a_partition_made_filled_and_rewritten_in_one_statement_is_refused() {
+    partition_made_filled_and_written_anew_in_one_is_refused(true);
 }
 
 /// The statements that put, under `parted` (with history, rows 1 in
@@ -2030,8 +1982,7 @@ const DEEP_PARTITION: [&str; 3] = [
 /// The migration makes [`DEEP_PARTITION`], then a later statement retypes
 /// `v` through `parted` with `USING`: the rows of the new leaf, and those
 /// of `parted`'s earlier partitions, are updates under `parted`, none under
-/// a partition. Then the same with the leaf made, filled and written anew
-/// in one `DO` block.
+/// a partition.
 #[test]
 fn a_partition_made_at_any_depth_written_anew_is_recorded_under_the_partitioned_table() {
     let mut r = Rewrite::start();
@@ -2064,7 +2015,13 @@ fn a_partition_made_at_any_depth_written_anew_is_recorded_under_the_partitioned_
         ],
         "a leaf two levels under parted, made by the migration and written anew by a later statement: under parted",
     );
+}
 
+/// CONTRACT.md: a statement that makes a partition at any depth and fills or
+/// rewrites its rows in the same statement is refused `partition-capture`;
+/// the whole Version is rolled back.
+#[test]
+fn a_leaf_made_filled_and_rewritten_in_one_statement_at_any_depth_is_refused() {
     let mut r = Rewrite::start();
     let last = last_history_id(&r.db);
     let migration = "0004_deep_partition_in_one";
@@ -2072,42 +2029,24 @@ fn a_partition_made_at_any_depth_written_anew_is_recorded_under_the_partitioned_
         "DO $d$\nBEGIN\n  {}\n  {}\n  {}\n  ALTER TABLE \"parted\" ALTER COLUMN \"v\" SET DATA TYPE bigint USING \"v\" + 10;\nEND\n$d$;",
         DEEP_PARTITION[0], DEEP_PARTITION[1], DEEP_PARTITION[2]
     );
-    r.send_ok(&[Migration::new(migration, &[block.as_str()])]);
-    let rows = row_entries(&r.db, last);
-    let k7 = key(7, "2029-02-01");
-    let k8 = key(8, "2029-03-01");
-    let mut inserts = vec![
-        (k7.clone(), Value::Null, json!(1)),
-        (k7, Value::Null, json!(11)),
-        (k8.clone(), Value::Null, json!(2)),
-        (k8, Value::Null, json!(12)),
-    ];
-    inserts.sort_by_key(|f| format!("{} {}", f.0, f.2));
-    let mut got = parted_entries(&rows, "insert");
-    got.sort_by_key(|f| format!("{} {}", f.0, f.2));
-    assert_eq!(
-        got,
-        inserts,
-        "made, filled and written anew in one statement: the capture's inserts (v 1 and 2) and the rewrite's (v 11 and 12) under parted; got\n{}",
-        lines(&rows)
+    let before = r.db.fingerprint();
+    let sent = r.send(&[Migration::new(migration, &[block.as_str()])]);
+    assert_refused(
+        &sent,
+        "partition-capture",
+        migration,
+        &["line 1", "public.parted_2029", "split", "capture"],
+        "a partition made at any depth, filled and rewritten in one statement",
     );
-    let mut updates = vec![
-        (key(1, "2026-03-01"), json!(5), json!(15)),
-        (key(2, "2027-03-01"), json!(7), json!(17)),
-    ];
-    updates.sort_by_key(|f| f.0.to_string());
-    assert_eq!(
-        parted_entries(&rows, "update"),
-        updates,
-        "the earlier partitions' rows, updates under parted; got\n{}",
-        lines(&rows)
+    assert_eq!(r.db.fingerprint(), before, "nothing kept");
+    assert!(
+        !r.db.has_table("parted_2029") && !r.db.has_table("parted_2029_low"),
+        "expected the new partitions rolled back"
     );
-    assert_eq!(
-        rows.len(),
-        6,
-        "nothing else, and nothing under a partition: {}",
-        lines(&rows)
-    );
+    assert_nothing_after(&r, last, "the refused Version");
+    assert_eq!(r.own.version_numbers("board"), vec![1]);
+    assert_eq!(r.own.api().application("board")["serving_version"], 1);
+    assert_eq!(r.own.serving(&alice(), "board"), 1);
 }
 
 /// A later Version that makes `loose (id, day, v)`, keyed on `(id, day)`,

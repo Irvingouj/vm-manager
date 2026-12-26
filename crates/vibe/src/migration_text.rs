@@ -56,6 +56,7 @@ words! {
         TransactionControl => "transaction-control",
         RewriteUnsteady => "rewrite-unsteady",
         CaptureChanged => "capture-changed",
+        PartitionCapture => "partition-capture",
         JsonCast => "json-cast",
         RewriteRowSecurity => "rewrite-row-security",
         RewriteWithoutKey => "rewrite-without-key",

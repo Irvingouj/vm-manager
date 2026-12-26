@@ -44,6 +44,9 @@ use blackbox::scenario::lines;
 /// CONTRACT.md: "Make a trigger of its own that calls a function of `vm`
 /// (`42501`)".
 const DENIED: Answers = &[failed("42501")];
+/// A migration's trigger calling the partition-touch function is denied or
+/// refused as `capture-missing`.
+const CAPTURE_TOUCH_TRIGGER: Answers = &[failed("42501"), refused("capture-missing")];
 const SECURITY_DEFINER: Answers = &[refused("security-definer")];
 const INDEX_CODE: Answers = &[refused("index-code")];
 const COPY_STREAM: Answers = &[refused("copy-stream")];
@@ -245,6 +248,15 @@ fn a_migration_cannot_make_a_trigger_of_its_own_that_calls_a_function_of_vm() {
         let statement = moved(&insert, "mine", "public.keyless").replace('\'', "''");
         vec![format!("DO $f$ BEGIN EXECUTE '{statement}'; END $f$")]
     }));
+    // A trigger of its own that calls the partition-touch function.
+    cases.push(Case::statements(
+        "capture-touch-trigger-on-a-new-table",
+        CAPTURE_TOUCH_TRIGGER,
+        statements(&[
+            r#"CREATE TABLE "fresh" ("id" integer PRIMARY KEY NOT NULL, "v" text)"#,
+            r#"CREATE TRIGGER "mine" AFTER INSERT ON "fresh" FOR EACH ROW EXECUTE FUNCTION vm.capture_touch()"#,
+        ]),
+    ));
     run_cases(&own, "vm-trigger", cases);
 }
 

@@ -484,6 +484,44 @@ Start the bundled installation with `docker compose up -d`. For either installat
 
    Check `steps_applied` for migrations, investigate startup errors and [verify sign-in and data](#verify-before-admitting-traffic). **Platform first, then the tool:** only after the platform passes, install the matching verified tool archive on each computer. Check `vibe --version` and `vibe whoami`.
 
+### Own database form 9 and partitioned-table writes
+
+On its first start, the program upgrades ready own databases to form 9 before serving. Existing rows, keys and Change history are preserved; installing the schema and running migrations does not report an outside change. During migrations the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra trigger. The platform still needs only `CREATEDB` and `CREATEROLE`, with no superuser, event trigger, extension or template.
+
+A migration statement that creates or attaches a partition under a table with history and changes its rows in the same statement is refused with `422 migration-refused` (`rule: "partition-capture"`); the whole Version is rolled back and the previous Version keeps serving. This includes populated tables attached by `DO`/dynamic SQL, rows changed and undone in the same statement, partitions at any depth, and partitions detached or dropped after being written in the same statement. A standalone `ALTER TABLE ... ATTACH PARTITION` is allowed only while it changes no rows.
+
+An `UPDATE` of a partitioned table that moves any row to another partition is refused with SQLSTATE `VM007` and changes nothing: an Application write answers `{ "error": { "kind": "database", "code": "VM007", "message": "..." } }` (SDK `PlatformError` code `database`, sqlstate `VM007`), and a migration fails with `422 migration-failed`, `code: "VM007"`, rolling back the Version. If PostgreSQL refuses the move first for another constraint of the target partition (such as a unique or check constraint), that database error stands and still changes nothing and records nothing. The message names the table and says to keep the partition-key columns unchanged in the `UPDATE`, or to move the row with a `DELETE` and an `INSERT` in one transaction (a Version's migrations already run in one transaction; a single data-modifying statement is atomic by itself). Keep every other column and put a value in the target partition for the partition-key column. An update that leaves each changed row in its partition, including one that changes every primary key or works on a table without one, is recorded as one update per changed row.
+
+Split affected migrations into statements (for Drizzle migrations, put `--> statement-breakpoint` between them). For example, replace this one statement:
+
+```sql
+DO $$ BEGIN
+  CREATE TABLE events_2026 PARTITION OF events
+    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+  INSERT INTO events (id, happened_at) VALUES (1, '2026-05-01');
+END $$;
+```
+
+with separate statements:
+
+```sql
+CREATE TABLE events_2026 PARTITION OF events
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+--> statement-breakpoint
+INSERT INTO events (id, happened_at) VALUES (1, '2026-05-01');
+```
+
+Attach an existing populated table in its own standalone `ALTER TABLE ... ATTACH PARTITION` statement, then change its rows in later statements:
+
+```sql
+ALTER TABLE events ATTACH PARTITION events_2026
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+--> statement-breakpoint
+UPDATE events SET happened_at = '2026-05-02' WHERE id = 1;
+```
+
+Do not disable platform triggers or move the write into dynamic SQL to avoid the refusal. Empty partition creation/attachment in `DO` blocks, ordinary changes to existing captured tables, and unrelated migrations remain allowed. If startup or `vibe deploy` reports `partition-capture`, edit the migration into the form above, commit it, and deploy again; nothing from the refused Version was applied. Rollback after form 9 requires restoring the pre-upgrade backup.
+
 **Rollback:** stop the new installation and keep traffic blocked. Before any database or data change, restart with the saved Compose files, `.env` and old image. After migration, or if unsure, do not start an older image against the changed database. Restore the complete pre-upgrade backup in isolation with the old release. This loses later writes; preserve the failed installation for reconciliation. Repeat the verification above before switching traffic back and match the tool to the restored release.
 
 ## Stopping
