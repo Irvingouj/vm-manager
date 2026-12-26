@@ -5,12 +5,16 @@
 
 use std::time::Duration;
 
-use blackbox::history::{APP, history, platform_sql};
+use blackbox::Response;
+use blackbox::history::{APP, history};
 use blackbox::own_database::{Migration, ident, literal};
 use blackbox::people::{administrator, alice};
-use blackbox::transactions::{Target, Txs, begin, commit, execute_in, query_in, sleep, step};
+use blackbox::transactions::{Target, Txs, begin, commit, execute_in, query_in, step};
 use blackbox::vm::VmOptions;
-use serde_json::json;
+use blackbox::wait;
+use serde_json::{Value, json};
+
+const LOCK_KEY: i64 = 4_610_000_203;
 
 const MEASUREMENT_STATEMENTS: [&str; 4] = [
     "CREATE TABLE public.measured (id integer PRIMARY KEY, n integer NOT NULL);",
@@ -84,8 +88,7 @@ END
 $f$;"#,
 ];
 
-#[test]
-fn current_identity_verification_calls_transaction_key_once() {
+fn measured_program() -> Txs {
     let migrations = [Migration::new(
         "0004_verification_lookups",
         &MEASUREMENT_STATEMENTS,
@@ -100,6 +103,98 @@ fn current_identity_verification_calls_transaction_key_once() {
         "ALTER ROLE {} SET track_functions = 'all'",
         ident(&t.own.runtime)
     ));
+    t
+}
+
+/// Opens an explicit transaction, blocks it on a session advisory lock held
+/// by the harness, rotates the history keys through the real API while it
+/// waits, and only then releases the lock so the measurement step runs on
+/// the retired key. The unlock and join always run before any assertion.
+fn pre_rotation_measurement(t: &Txs, access: &str, measure: Value) -> (Response, Vec<Value>) {
+    let steps = [
+        begin(Target::Own("user"), access, "before"),
+        query_in(
+            "before",
+            &format!("SELECT pg_catalog.pg_advisory_xact_lock({LOCK_KEY})"),
+        ),
+        measure,
+        commit("before"),
+    ];
+    let sql = t.own.superuser();
+    let waiting_sql = format!(
+        "SELECT count(*)::text FROM pg_catalog.pg_stat_activity
+          WHERE datname = {} AND usename = {} AND state = 'active'
+            AND wait_event_type = 'Lock'
+            AND query LIKE '%pg_advisory_xact_lock({LOCK_KEY})%'",
+        literal(&t.own.name),
+        literal(&t.own.runtime)
+    );
+    sql.batch(&format!("SELECT pg_catalog.pg_advisory_lock({LOCK_KEY})"));
+    let (seen, rotation, generation, retired, still_waiting, joined) =
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| t.run(&alice(), APP, &steps));
+            let seen = wait::poll_until(
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                || sql.value(&waiting_sql),
+                |value| value.as_deref() == Some("1"),
+            );
+            let mut rotation = None;
+            let mut generation = None;
+            let mut retired = None;
+            let mut still_waiting = None;
+            if seen.as_deref() == Some("1") {
+                rotation = Some(
+                    t.vm()
+                        .api_as(&administrator())
+                        .request(&format!("/v1/applications/{APP}/history-keys/rotate"))
+                        .method("POST")
+                        .try_send(),
+                );
+                generation = sql.value("SELECT generation::text FROM vm.keys");
+                retired = sql.value("SELECT count(*)::text FROM vm.key_history");
+                still_waiting = sql.value(&waiting_sql);
+            }
+            sql.batch(&format!("SELECT pg_catalog.pg_advisory_unlock({LOCK_KEY})"));
+            let joined = handle.join();
+            (seen, rotation, generation, retired, still_waiting, joined)
+        });
+    assert_eq!(
+        seen.as_deref(),
+        Some("1"),
+        "expected the pre-rotation {access} transaction to block on the advisory lock before measurement"
+    );
+    let rotation = rotation
+        .expect("the rotation request was not sent because the transaction did not block")
+        .unwrap_or_else(|error| {
+            panic!("the rotation request for the pre-rotation {access} transaction got no answer: {error}")
+        });
+    assert_eq!(rotation.status, 200, "{}", rotation.describe());
+    assert_eq!(
+        rotation.json(),
+        json!({"application": APP, "generation": 2})
+    );
+    assert_eq!(
+        generation.as_deref(),
+        Some("2"),
+        "expected rotation to commit generation 2 before measurement runs"
+    );
+    assert_eq!(
+        retired.as_deref(),
+        Some("1"),
+        "expected one retired key pair recorded before measurement runs"
+    );
+    assert_eq!(
+        still_waiting.as_deref(),
+        Some("1"),
+        "expected the pre-rotation {access} transaction to still be blocked after rotation, proving measurement had not run yet"
+    );
+    joined.unwrap_or_else(|_| panic!("the pre-rotation {access} transaction thread failed"))
+}
+
+#[test]
+fn current_identity_verification_calls_transaction_key_once() {
+    let t = measured_program();
     let steps = [
         step(
             "execute",
@@ -137,77 +232,12 @@ fn current_identity_verification_calls_transaction_key_once() {
 
 #[test]
 fn a_pre_rotation_write_transaction_verifies_with_one_transaction_key_call() {
-    let migrations = [Migration::new(
-        "0004_verification_lookups",
-        &MEASUREMENT_STATEMENTS,
-    )];
-    let t = Txs::start_with_migrations(&VmOptions::new(), &migrations);
-    let instance = t.own.instance();
-    instance.batch(&format!(
-        "ALTER DATABASE {} SET track_functions = 'all'",
-        ident(&t.own.name)
-    ));
-    instance.batch(&format!(
-        "ALTER ROLE {} SET track_functions = 'all'",
-        ident(&t.own.runtime)
-    ));
-    let steps = [
-        begin(Target::Own("user"), "write", "before"),
-        sleep(4000),
+    let t = measured_program();
+    let (response, answers) = pre_rotation_measurement(
+        &t,
+        "write",
         execute_in("before", "SELECT * FROM public.measure_rw()"),
-        commit("before"),
-    ];
-    let (response, answers) = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| t.run(&alice(), APP, &steps));
-        let platform = platform_sql(&t.own);
-        let own_sql = t.own.superuser();
-        let idle = format!(
-            "SELECT count(*)::text FROM pg_stat_activity
-              WHERE datname = {} AND usename = {} AND state = 'idle in transaction'",
-            literal(&t.own.name),
-            literal(&t.own.runtime)
-        );
-        let (logged, open) = blackbox::wait::poll_until(
-            Duration::from_secs(10),
-            Duration::from_millis(50),
-            || {
-                (
-                    platform
-                        .value(
-                            "SELECT count(*)::text FROM operation_log
-                              WHERE application = 'board' AND operation = 'begin'
-                                AND outcome = 'allowed'",
-                        )
-                        .unwrap_or_default(),
-                    own_sql.value(&idle).unwrap_or_default(),
-                )
-            },
-            |(logged, open)| logged == "1" && open == "1",
-        );
-        assert_eq!(
-            (logged.as_str(), open.as_str()),
-            ("1", "1"),
-            "expected the write transaction idle and open before rotating"
-        );
-        let rotated = t
-            .vm()
-            .api_as(&administrator())
-            .request(&format!("/v1/applications/{APP}/history-keys/rotate"))
-            .method("POST")
-            .send();
-        assert_eq!(rotated.status, 200, "{}", rotated.describe());
-        assert_eq!(rotated.json(), json!({"application": APP, "generation": 2}));
-        assert_eq!(
-            own_sql
-                .value("SELECT count(*)::text FROM vm.key_history")
-                .as_deref(),
-            Some("1"),
-            "expected one retired key pair recorded by the rotation"
-        );
-        handle
-            .join()
-            .unwrap_or_else(|_| panic!("the pre-rotation write transaction thread failed"))
-    });
+    );
     assert_eq!(response.status, 200, "{}", response.describe());
     assert_eq!(answers.len(), 4, "{answers:?}");
     let got = &answers[2]["ok"]["rows"][0];
@@ -241,77 +271,12 @@ fn a_pre_rotation_write_transaction_verifies_with_one_transaction_key_call() {
 
 #[test]
 fn a_pre_rotation_read_only_transaction_verifies_with_one_transaction_key_call() {
-    let migrations = [Migration::new(
-        "0004_verification_lookups",
-        &MEASUREMENT_STATEMENTS,
-    )];
-    let t = Txs::start_with_migrations(&VmOptions::new(), &migrations);
-    let instance = t.own.instance();
-    instance.batch(&format!(
-        "ALTER DATABASE {} SET track_functions = 'all'",
-        ident(&t.own.name)
-    ));
-    instance.batch(&format!(
-        "ALTER ROLE {} SET track_functions = 'all'",
-        ident(&t.own.runtime)
-    ));
-    let steps = [
-        begin(Target::Own("user"), "read", "before"),
-        sleep(4000),
+    let t = measured_program();
+    let (response, answers) = pre_rotation_measurement(
+        &t,
+        "read",
         query_in("before", "SELECT * FROM public.measure_ro()"),
-        commit("before"),
-    ];
-    let (response, answers) = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| t.run(&alice(), APP, &steps));
-        let platform = platform_sql(&t.own);
-        let own_sql = t.own.superuser();
-        let idle = format!(
-            "SELECT count(*)::text FROM pg_stat_activity
-              WHERE datname = {} AND usename = {} AND state = 'idle in transaction'",
-            literal(&t.own.name),
-            literal(&t.own.runtime)
-        );
-        let (logged, open) = blackbox::wait::poll_until(
-            Duration::from_secs(10),
-            Duration::from_millis(50),
-            || {
-                (
-                    platform
-                        .value(
-                            "SELECT count(*)::text FROM operation_log
-                              WHERE application = 'board' AND operation = 'begin'
-                                AND outcome = 'allowed'",
-                        )
-                        .unwrap_or_default(),
-                    own_sql.value(&idle).unwrap_or_default(),
-                )
-            },
-            |(logged, open)| logged == "1" && open == "1",
-        );
-        assert_eq!(
-            (logged.as_str(), open.as_str()),
-            ("1", "1"),
-            "expected the read-only transaction idle and open before rotating"
-        );
-        let rotated = t
-            .vm()
-            .api_as(&administrator())
-            .request(&format!("/v1/applications/{APP}/history-keys/rotate"))
-            .method("POST")
-            .send();
-        assert_eq!(rotated.status, 200, "{}", rotated.describe());
-        assert_eq!(rotated.json(), json!({"application": APP, "generation": 2}));
-        assert_eq!(
-            own_sql
-                .value("SELECT count(*)::text FROM vm.key_history")
-                .as_deref(),
-            Some("1"),
-            "expected one retired key pair recorded by the rotation"
-        );
-        handle
-            .join()
-            .unwrap_or_else(|_| panic!("the pre-rotation read-only transaction thread failed"))
-    });
+    );
     assert_eq!(response.status, 200, "{}", response.describe());
     assert_eq!(answers.len(), 4, "{answers:?}");
     let got = &answers[2]["ok"]["rows"][0];

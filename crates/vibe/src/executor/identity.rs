@@ -678,25 +678,108 @@ mod tests {
         }
     }
 
-    /// The expression the test above runs is the schema's: both functions
-    /// write it, with their own domain word.
+    /// The expression the test above runs is the schema's, and each
+    /// verification call looks up the transaction key once: `vm.attached()`
+    /// computes it into a call-local `v_key` and uses that for every hash
+    /// and retired-key comparison, while `vm.rewrite_who()` keeps its own
+    /// rewrite expression.
     #[test]
     fn the_schema_writes_the_expression_the_sql_test_runs() {
         let schema = include_str!("../own_db_schema.sql");
+        let function_body = move |declaration: &str| -> &'static str {
+            let start = schema
+                .find(declaration)
+                .unwrap_or_else(|| panic!("the schema has no declaration {declaration:?}"));
+            let rest = &schema[start + declaration.len()..];
+            let body_start = rest
+                .find("AS $f$")
+                .unwrap_or_else(|| panic!("{declaration} has no AS $f$ body"));
+            let body = &rest[body_start + "AS $f$".len()..];
+            let body_end = body
+                .find("$f$;")
+                .unwrap_or_else(|| panic!("{declaration} has no closing $f$;"));
+            &body[..body_end]
+        };
+        let squeezed = |text: &str| -> String { text.split_whitespace().collect() };
         let expression = |domain: &str, key: &str, who: &str| {
             format!(
                 "pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to('{domain}' || pg_catalog.chr(10) || {key} || pg_catalog.chr(10) || {who}, 'UTF8'))), 'hex')"
             )
         };
-        for (domain, key, who) in [
-            ("vm.ctx v1", "v_key", "v_identity"),
-            ("vm.rewrite v1", "vm.transaction_key()", "v_who"),
-        ] {
-            // Compared without any white space: the schema breaks its lines.
-            let squeezed: String = schema.split_whitespace().collect();
-            let wanted: String = expression(domain, key, who).split_whitespace().collect();
-            assert!(squeezed.contains(&wanted), "{domain}");
-        }
+
+        let attached = function_body("CREATE OR REPLACE FUNCTION vm.attached() RETURNS jsonb");
+        let declare_start = attached
+            .find("DECLARE")
+            .unwrap_or_else(|| panic!("vm.attached() has no DECLARE block:\n{attached}"));
+        let begin_at = attached[declare_start..]
+            .find("BEGIN")
+            .map(|at| declare_start + at)
+            .unwrap_or_else(|| panic!("vm.attached() has no BEGIN after DECLARE:\n{attached}"));
+        let declarations = squeezed(&attached[declare_start..begin_at]);
+        let declares_v_key = declarations
+            .split(';')
+            .any(|declaration| declaration == "v_keytext");
+        assert!(
+            declares_v_key,
+            "One transaction-key lookup per verification call: vm.attached() must declare the call-local `v_key text;` in DECLARE, got {declarations:?}:\n{attached}"
+        );
+
+        let squeezed_attached = squeezed(attached);
+        let calls = squeezed_attached.matches("vm.transaction_key()").count();
+        assert_eq!(
+            calls, 1,
+            "One transaction-key lookup per verification call: vm.attached() must call vm.transaction_key() exactly once, found {calls}:\n{attached}"
+        );
+        let assignment = "v_key:=vm.transaction_key();";
+        let assignment_at = squeezed_attached.find(assignment).unwrap_or_else(|| panic!(
+            "One transaction-key lookup per verification call: vm.attached() must assign `v_key := vm.transaction_key();`:\n{attached}"
+        ));
+        assert_eq!(
+            squeezed_attached.matches("v_key:=").count(),
+            1,
+            "One transaction-key lookup per verification call: vm.attached() must assign v_key once:\n{attached}"
+        );
+        let call_at = squeezed_attached
+            .find("vm.transaction_key()")
+            .unwrap_or_else(|| panic!("the sole call disappeared:\n{attached}"));
+        assert_eq!(
+            call_at,
+            assignment_at + "v_key:=".len(),
+            "One transaction-key lookup per verification call: the sole vm.transaction_key() call in vm.attached() must be the right-hand side of `v_key := vm.transaction_key();`:\n{attached}"
+        );
+        let attached_hash = squeezed(&expression("vm.ctx v1", "v_key", "v_identity"));
+        assert!(
+            squeezed_attached.contains(&attached_hash),
+            "One transaction-key lookup per verification call: vm.attached()'s tag formula must use the call-local v_key, expected `{attached_hash}` in:\n{attached}"
+        );
+        assert!(
+            squeezed_attached.contains("v_key=ANY(h.read_only_transactions)"),
+            "One transaction-key lookup per verification call: vm.attached()'s read-only retired-key membership must use `v_key = ANY(h.read_only_transactions)`:\n{attached}"
+        );
+        let retained_hash_uses = squeezed_attached
+            .matches("||v_key||pg_catalog.chr(10)||v_identity")
+            .count();
+        assert!(
+            retained_hash_uses >= 3,
+            "One transaction-key lookup per verification call: vm.attached() must use v_key in the current and both retained-key tag hashes (found {retained_hash_uses} uses):\n{attached}"
+        );
+
+        let rewrite_who =
+            function_body("CREATE OR REPLACE FUNCTION vm.rewrite_who(p_token text) RETURNS jsonb");
+        let squeezed_rewrite = squeezed(rewrite_who);
+        let rewrite_hash = squeezed(&expression(
+            "vm.rewrite v1",
+            "vm.transaction_key()",
+            "v_who",
+        ));
+        assert!(
+            squeezed_rewrite.contains(&rewrite_hash),
+            "vm.rewrite_who() must keep the rewrite tag formula with vm.transaction_key() and v_who, expected `{rewrite_hash}` in:\n{rewrite_who}"
+        );
+        assert!(
+            !squeezed_rewrite.contains("v_key"),
+            "vm.rewrite_who() must keep using vm.transaction_key() itself, not vm.attached()'s v_key:\n{rewrite_who}"
+        );
     }
 
     #[test]
