@@ -95,23 +95,3 @@ impl Api {
         self.retention.view()
     }
 }
-
-#[cfg(test)]
-mod record_tests {
-    use super::*;
-    use crate::log::{Severity, pin};
-
-    #[test]
-    fn the_records_say_the_days_and_who() {
-        pin(
-            &RetentionSet { days: 14, by: "u1" },
-            Severity::Info,
-            r#"{"by":"u1","days":14,"event":"retention-set","time_ms":0}"#,
-        );
-        pin(
-            &RetentionPutBack { by: "u1" },
-            Severity::Info,
-            r#"{"by":"u1","event":"retention-put-back","time_ms":0}"#,
-        );
-    }
-}

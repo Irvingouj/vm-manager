@@ -99,7 +99,13 @@ pub async fn list(_args: &RetentionArgs) -> Result<Done, Ending> {
                 at.day()
             );
         }
-        _ => say!(
+        (None, Some(at)) => say!(
+            words,
+            "The retention period is {} days, set by unknown on {}.",
+            view.days,
+            at.day()
+        ),
+        (_, None) => say!(
             words,
             "The retention period is {} days (the default).",
             view.days

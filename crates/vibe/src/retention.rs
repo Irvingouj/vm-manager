@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendar::{Interval, Timestamp};
 use crate::platform_db::{Client, DbError, FromRow, PlatformDatabase, Statement, column, sql};
-use crate::read_back::{Read, ReadBack, ReadsBack};
+use crate::read_back::{Read, ReadBack, ReadsBack, Unsettled};
 use crate::user::UserId;
 
 /// The period an installation without a stored row uses.
@@ -88,19 +88,17 @@ impl Default for Days {
     }
 }
 
-/// Who set the stored period and when.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SetBy {
-    pub by: UserId,
-    pub at: Timestamp,
-}
-
 /// One period as the program holds it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Held {
     days: Days,
-    /// `None` while the default holds or after the period is put back.
-    set_by: Option<SetBy>,
+    /// The setter's user id when the stored one is valid; `None` while the
+    /// default holds, after the period is put back, or when the stored
+    /// setter is unknown.
+    set_by: Option<UserId>,
+    /// The stored time the period was set; `None` while the default holds
+    /// or after the period is put back.
+    set_at: Option<Timestamp>,
 }
 
 /// The answer of `GET /v1/retention`.
@@ -122,8 +120,8 @@ impl View {
             default: DEFAULT_DAYS,
             least: LEAST_DAYS,
             most: MOST_DAYS,
-            set_by: held.set_by.as_ref().map(|set| set.by.clone()),
-            set_at: held.set_by.as_ref().map(|set| set.at),
+            set_by: held.set_by.clone(),
+            set_at: held.set_at,
         }
     }
 }
@@ -172,32 +170,12 @@ pub struct Installation {
     current: RwLock<Held>,
 }
 
-/// A write whose answer has not come: dropped before it did, it has the
-/// table read back as a write whose outcome is unknown does. Memory is not
-/// changed meanwhile.
-struct Unsettled<'a> {
-    installation: &'a Installation,
-    state: Settling,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Settling {
-    Open,
-    Settled,
-}
-
-impl Drop for Unsettled<'_> {
-    fn drop(&mut self) {
-        if self.state == Settling::Open {
-            self.installation.read_back.later();
-        }
-    }
-}
-
 impl Installation {
-    /// Reads the table into memory. No stored row, or one whose value or
-    /// setter cannot be read, gives the default; a table that cannot be read
-    /// fails the start, as the limits' table does.
+    /// Reads the table into memory. A stored row whose `days` is from 1 to
+    /// 365 holds that period and its stored time, even when its setter is no
+    /// valid user id (`set_by` is then null and `set_at` stays); a stored row
+    /// whose value cannot be read sets nothing and gives the default. A
+    /// table that cannot be read fails the start, as the limits' table does.
     pub async fn load(database: Arc<PlatformDatabase>) -> Result<Self, DbError> {
         let held = held_from(read_stored(&database).await?);
         Ok(Self {
@@ -227,28 +205,25 @@ impl Installation {
     /// it was and has the table read back.
     pub async fn set(self: &Arc<Self>, days: Days, by: &UserId) -> Result<Written, DbError> {
         self.read_back.ensure(self, RELOAD_PAUSE);
-        let mut unsettled = Unsettled {
-            installation: self,
-            state: Settling::Open,
-        };
+        let unsettled = Unsettled::new(&self.read_back);
         let written = tokio::time::timeout(WRITE_TIME, async {
             let _turn = self.turn.lock().await;
-            let found = self.upsert(days, by).await?;
+            let Found {
+                set_by,
+                set_at,
+                changed,
+            } = self.upsert(days, by).await?;
             let held = Held {
                 days,
-                set_by: Some(SetBy {
-                    by: found.set_by,
-                    at: found.set_at,
-                }),
+                set_by: Some(set_by),
+                set_at: Some(set_at),
             };
-            *self.current.write() = held.clone();
-            Ok::<_, DbError>(Written {
-                view: View::of(&held),
-                changed: found.changed,
-            })
+            let view = View::of(&held);
+            *self.current.write() = held;
+            Ok::<_, DbError>(Written { view, changed })
         })
         .await;
-        unsettled.state = Settling::Settled;
+        unsettled.settle();
         self.settle(written, "setting the retention period")
     }
 
@@ -256,10 +231,7 @@ impl Installation {
     /// before this returns; [`Changed::No`] when no row was stored.
     pub async fn put_back(self: &Arc<Self>) -> Result<Written, DbError> {
         self.read_back.ensure(self, RELOAD_PAUSE);
-        let mut unsettled = Unsettled {
-            installation: self,
-            state: Settling::Open,
-        };
+        let unsettled = Unsettled::new(&self.read_back);
         let written = tokio::time::timeout(WRITE_TIME, async {
             let _turn = self.turn.lock().await;
             let removed = self.delete_row().await?;
@@ -276,7 +248,7 @@ impl Installation {
             })
         })
         .await;
-        unsettled.state = Settling::Settled;
+        unsettled.settle();
         self.settle(written, "putting the retention period back")
     }
 
@@ -462,7 +434,9 @@ async fn read_stored(database: &PlatformDatabase) -> Result<Option<StoredRow>, D
         .await
 }
 
-/// The period and who set it, from the stored row; a row that cannot be read
+/// The period and who set it, from the stored row. A valid stored `days`
+/// always holds its period and stored time; an invalid setter only leaves
+/// the setter unknown. A row whose `days` cannot be read sets nothing and
 /// gives the default.
 fn held_from(stored: Option<StoredRow>) -> Held {
     let Some(stored) = stored else {
@@ -474,14 +448,9 @@ fn held_from(stored: Option<StoredRow>) -> Held {
     else {
         return Held::default();
     };
-    let Ok(by) = UserId::from_owned(stored.set_by) else {
-        return Held::default();
-    };
     Held {
         days,
-        set_by: Some(SetBy {
-            by,
-            at: stored.set_at,
-        }),
+        set_by: UserId::from_owned(stored.set_by).ok(),
+        set_at: Some(stored.set_at),
     }
 }

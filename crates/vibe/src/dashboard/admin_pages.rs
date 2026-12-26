@@ -1229,10 +1229,13 @@ fn retention_section(retention: &crate::retention::View) -> Markup {
                 @match (&retention.set_by, retention.set_at) {
                     (Some(by), Some(at)) => {
                         ": set by " code.id { (by) }
-                        " on " time datetime=(at.text()) { (at.day()) }
-                        ". The default is " (retention.default) " days."
+                        " on " time datetime=(at.text()) { (at.day()) } "."
                     }
-                    _ => { ", the default." }
+                    (None, Some(at)) => {
+                        ": set by " code.id { "unknown" }
+                        " on " time datetime=(at.text()) { (at.day()) } "."
+                    }
+                    (_, None) => { ", the default." }
                 }
                 " A Platform administrator can set another period for future deletions with "
                 code.cmd { "vibe admin retention set" } "."
