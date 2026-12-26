@@ -1,0 +1,669 @@
+{
+  "archive_dll_basenames": 120,
+  "bin_dll_count": 29,
+  "bin_executables": [
+    "bin/postgres.exe",
+    "bin/initdb.exe",
+    "bin/pg_ctl.exe"
+  ],
+  "casefold_collisions": [],
+  "core": {
+    "bin/initdb.exe": {
+      "imports": [
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "VCRUNTIME140.dll",
+        "WS2_32.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "icuuc77.dll",
+        "libintl-9.dll",
+        "libpq.dll"
+      ],
+      "imports_bundled_in_bin": [
+        "icuuc77.dll",
+        "libintl-9.dll",
+        "libpq.dll"
+      ],
+      "imports_not_bundled_in_bin": [
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "VCRUNTIME140.dll",
+        "WS2_32.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll"
+      ],
+      "mode": "0o644",
+      "present": true,
+      "security_directory_size": 0,
+      "size": 246784,
+      "subsystem": 3,
+      "versions": {
+        "FileVersion": "18.6",
+        "ProductName": "PostgreSQL",
+        "ProductVersion": "18.6"
+      }
+    },
+    "bin/pg_ctl.exe": {
+      "imports": [
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "VCRUNTIME140.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "libintl-9.dll",
+        "libpq.dll"
+      ],
+      "imports_bundled_in_bin": [
+        "libintl-9.dll",
+        "libpq.dll"
+      ],
+      "imports_not_bundled_in_bin": [
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "VCRUNTIME140.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll"
+      ],
+      "mode": "0o644",
+      "present": true,
+      "security_directory_size": 0,
+      "size": 133120,
+      "subsystem": 3,
+      "versions": {
+        "FileVersion": "18.6",
+        "ProductName": "PostgreSQL",
+        "ProductVersion": "18.6"
+      }
+    },
+    "bin/postgres.exe": {
+      "imports": [
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "Secur32.dll",
+        "VCRUNTIME140.dll",
+        "WLDAP32.dll",
+        "WS2_32.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-multibyte-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "icuin77.dll",
+        "icuuc77.dll",
+        "libcrypto-3-x64.dll",
+        "libintl-9.dll",
+        "liblz4.dll",
+        "libssl-3-x64.dll",
+        "libxml2.dll",
+        "libzstd.dll"
+      ],
+      "imports_bundled_in_bin": [
+        "icuin77.dll",
+        "icuuc77.dll",
+        "libcrypto-3-x64.dll",
+        "libintl-9.dll",
+        "liblz4.dll",
+        "libssl-3-x64.dll",
+        "libxml2.dll",
+        "libzstd.dll"
+      ],
+      "imports_not_bundled_in_bin": [
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "Secur32.dll",
+        "VCRUNTIME140.dll",
+        "WLDAP32.dll",
+        "WS2_32.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-multibyte-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll"
+      ],
+      "mode": "0o644",
+      "present": true,
+      "security_directory_size": 0,
+      "size": 10266624,
+      "subsystem": 3,
+      "versions": {
+        "FileVersion": "18.6",
+        "ProductName": "PostgreSQL",
+        "ProductVersion": "18.6"
+      }
+    }
+  },
+  "exact_duplicates": [],
+  "file_dir_conflicts": [],
+  "jar": "embedded-postgres-binaries-windows-amd64-18.6.0.jar",
+  "jar_bytes": 25366735,
+  "jar_entries": [
+    {
+      "compress_type": 8,
+      "compressed": 2,
+      "name": "META-INF/",
+      "size": 0
+    },
+    {
+      "compress_type": 8,
+      "compressed": 27,
+      "name": "META-INF/MANIFEST.MF",
+      "size": 25
+    },
+    {
+      "compress_type": 8,
+      "compressed": 25366344,
+      "name": "postgres-windows-x86_64.txz",
+      "size": 25358604
+    }
+  ],
+  "jar_sha256": "b7ef2d03588e0439f0d0a2250f43905f7464f1e96ace47703ceaf79094198150",
+  "lib_dll_count": 91,
+  "links_or_other_types": [],
+  "max_depth": 5,
+  "max_path_length": 54,
+  "non_ascii_or_control_names": 0,
+  "non_bundled_import_names": [
+    "advapi32.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-filesystem-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-multibyte-l1-1-0.dll",
+    "api-ms-win-crt-private-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+    "bcrypt.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "crypt32.dll",
+    "gdi32.dll",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "msimg32.dll",
+    "msvcp140.dll",
+    "msvcrt.dll",
+    "ole32.dll",
+    "oleacc.dll",
+    "oleaut32.dll",
+    "pdh.dll",
+    "perl542.dll",
+    "postgres.exe",
+    "python313.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "tcl86t.dll",
+    "user32.dll",
+    "uxtheme.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "version.dll",
+    "winmm.dll",
+    "winspool.drv",
+    "wldap32.dll",
+    "ws2_32.dll"
+  ],
+  "optional_language_runtimes_not_bundled": [
+    "perl542.dll",
+    "python313.dll",
+    "tcl86t.dll"
+  ],
+  "path_issues": [],
+  "pe_files": 123,
+  "pe_machines": {
+    "0x8664": 123
+  },
+  "pe_non_amd64": [],
+  "pe_parse_errors": [],
+  "pe_with_security_directory": [],
+  "runtime_not_bundled": [
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll"
+  ],
+  "tar_entries": 1569,
+  "tar_total_member_bytes": 109426239,
+  "tar_types": {
+    "directory": 74,
+    "file": 1495
+  },
+  "top_level_dirs": [
+    "bin",
+    "lib",
+    "share"
+  ],
+  "txz_compressed_bytes_read": 25358604,
+  "txz_names": [
+    "postgres-windows-x86_64.txz"
+  ],
+  "vc_runtime_importers": {
+    "bin/icuin77.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/icuio77.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/icutu77.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/icuuc77.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/initdb.exe": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libcrypto-3-x64.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libcurl.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libecpg.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libecpg_compat.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/liblz4.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libpgtypes.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libpq.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libssl-3-x64.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libxml2.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/libxslt.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/pg_ctl.exe": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/postgres.exe": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/testplug.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/wxbase3211u_net_vc_x64_custom.dll": [
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/wxbase3211u_vc_x64_custom.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/wxbase3211u_xml_vc_x64_custom.dll": [
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/wxmsw3211u_adv_vc_x64_custom.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "bin/wxmsw3211u_aui_vc_x64_custom.dll": [
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/wxmsw3211u_core_vc_x64_custom.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/wxmsw3211u_html_vc_x64_custom.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/wxmsw3211u_xrc_vc_x64_custom.dll": [
+      "MSVCP140.dll",
+      "VCRUNTIME140.dll",
+      "VCRUNTIME140_1.dll"
+    ],
+    "bin/zlib1.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/_int.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/amcheck.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/auth_delay.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/auto_explain.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/autoinc.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/basebackup_to_shell.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/basic_archive.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/bloom.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/bool_plperl.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/btree_gin.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/btree_gist.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/citext.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/cube.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/cyrillic_and_mic.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/dblink.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/dict_int.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/dict_snowball.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/dict_xsyn.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/earthdistance.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/euc2004_sjis2004.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/euc_cn_and_mic.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/euc_jp_and_sjis.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/euc_kr_and_mic.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/euc_tw_and_big5.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/file_fdw.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/fuzzystrmatch.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/hstore.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/hstore_plperl.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/hstore_plpython3.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/insert_username.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/isn.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/jsonb_plperl.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/jsonb_plpython3.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/latin2_and_win1250.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/latin_and_mic.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/libpqwalreceiver.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/lo.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/ltree.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/ltree_plpython3.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/moddatetime.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pageinspect.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/passwordcheck.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_buffercache.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_freespacemap.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_logicalinspect.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_overexplain.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_prewarm.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_stat_statements.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_surgery.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_trgm.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_visibility.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pg_walinspect.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pgcrypto.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pgevent.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pgoutput.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pgrowlocks.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pgstattuple.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pgxml.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/plperl.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/plpgsql.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/plpython3.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/pltcl.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/plugin_debugger.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/postgres_fdw.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/refint.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/seg.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/sslinfo.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/system_stats.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/tablefunc.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/tcn.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/test_decoding.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/tsm_system_rows.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/tsm_system_time.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/unaccent.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_big5.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_cyrillic.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_euc2004.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_euc_cn.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_euc_jp.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_euc_kr.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_euc_tw.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_gb18030.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_gbk.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_iso8859.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_iso8859_1.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_johab.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_sjis.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_sjis2004.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_uhc.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/utf8_and_win.dll": [
+      "VCRUNTIME140.dll"
+    ],
+    "lib/uuid-ossp.dll": [
+      "VCRUNTIME140.dll"
+    ]
+  },
+  "windows_reserved_paths": [],
+  "xz_decompressed_bytes_read": 110602240
+}
