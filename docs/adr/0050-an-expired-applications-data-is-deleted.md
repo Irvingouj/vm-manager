@@ -31,25 +31,49 @@ are unaffected.
   Application claimed, keeps its name reserved, and is retried. The name
   becomes available only after all associated rows and files are gone.
 - **A missing or different storage root is not an absent namespace.**
-  Platform database step 32 adds a one-row `private_storage_root` binding.
-  A portable marker inside the reserved private subtree
+  Platform database step 32 adds a one-row `private_storage_root` binding
+  carrying a durable per-binding identifier chosen once. A portable marker
+  inside the reserved private subtree
   (`.vibe-staging/private-v1/.vibe-installation`, included in a Storage
-  backup/restore with hidden entries) carries a value bound to the
-  installation's durable identity in the platform database, not its path,
-  device or inode. The binding is made lazily when private Storage is first
-  used, or when upgrade first finds existing private namespaces on a usable
-  root; it is never adopted again after binding. Cleanup deletes private
-  files only through a usable configured root whose marker matches the
-  binding. If the root is removed, temporarily unavailable or substituted
-  after binding, cleanup keeps the Application claimed and retries until
-  that root is back; only then does an absent current or legacy Application
-  namespace mean no private files remain. Traversal errors on the configured
-  root itself are never treated as success. An installation that never used
+  backup/restore with hidden entries) records both the installation's
+  durable identity and that binding identifier, not a path, device or
+  inode. A binding attempt that finds no row picks a fresh random
+  identifier, publishes a marker for it on the usable configured root,
+  and only then tries to insert that identifier as the one binding row.
+  If another attempt recorded its identifier first, or the insert's
+  outcome is unknown or failed, the attempt uses no base and writes no
+  private file; only the identifier actually recorded in the row is ever
+  accepted. Once the row exists, a marker is never newly published for it:
+  an operation or cleanup accepts only a root that already carries the
+  marker matching both the installation and the recorded identifier. A
+  root carrying a valid marker for a different binding attempt, a partial
+  or mismatched marker, or no marker is refused. Concurrent first
+  operations, a root substituted while an insert waits, or an uncertain
+  or failed first insert followed by substitution therefore leave at most
+  one root accepted; no second binding identifier is recorded and the
+  losing root's files are never written or reported as removed. Binding
+  uses conditional row insertion and the opened base, holding no process
+  or database-wide lock across an await. Cleanup follows the same rule:
+  when its attempted identifier loses or does not match the recorded row,
+  it keeps the Application claimed, removes no files, and retries using
+  the recorded binding. A recovered copy of the Storage tree, including
+  hidden entries, under new paths, inodes or host carries the same
+  identifier and is accepted as the same binding. The binding is made
+  lazily when private Storage is first used, or when upgrade first finds
+  existing private namespaces on a usable root; it is never adopted
+  again after binding. Cleanup deletes private files only through a usable
+  configured root whose marker matches the recorded binding. If the root
+  is removed, temporarily unavailable or substituted after binding,
+  cleanup keeps the Application claimed and retries until that root is
+  back; only then does an absent current or legacy Application namespace
+  mean no private files remain. Traversal errors on the configured root
+  itself are never treated as success. An installation that never used
   private Storage has no binding row and expires Applications without a
   storage root. Pre-step-32 private files can be tied to a root only when
   that original root (with hidden entries) is present at the first use or
   cleanup after upgrade; that limit is documented in the contract and
-  deployment guide.
+  deployment guide. If randomness is unavailable for a new binding
+  identifier, binding is refused `unavailable`.
 - **The marker is opened without blocking and published whole or not at
   all.** A marker that is not a regular file of the exact marker bytes
   (a FIFO, device, link, directory or wrong content) is refused without

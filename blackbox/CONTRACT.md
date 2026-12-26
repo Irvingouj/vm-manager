@@ -6785,36 +6785,49 @@ from before #198 remain on disk untouched and unreachable (ADR 0046).
   not an absent namespace: cleanup cannot tell that no private files
   remain, so it keeps the Application claimed and its name reserved and
   retries. Once a storage root has been bound to the installation, a
-  portable marker inside its reserved private subtree is matched to the
-  installation's durable identity (never to its absolute path, device or
-  inode). A later start with no `--storage-root`, with a missing root, or
+  portable marker inside its reserved private subtree records the
+  installation's durable identity together with the durable per-binding
+  identifier kept in the one-row `private_storage_root` binding (never an
+  absolute path, device or inode). A first binding attempt publishes a
+  marker carrying a fresh identifier before conditionally inserting that
+  identifier as the one row. If two first operations race, if the root is
+  substituted while one insert waits, or if a first insert fails or its
+  outcome is unknown followed by substitution, only the root whose marker
+  matches the recorded identifier is accepted; the losing operation fails
+  `unavailable`, writes no private file, and its valid marker for a
+  different identifier is refused thereafter. Once the row exists, no new
+  marker is published for it, and cleanup whose attempted identifier does
+  not match the recorded one removes nothing and keeps the Application
+  claimed. A later start with no `--storage-root`, with a missing root, or
   with a different root (another directory, disk, or an empty directory
   substituted at the same path) is not adopted and never releases the name
   on the guess that old files are gone. A recovered copy of the Storage
-  tree, including hidden entries, under new paths, inodes or host matches
-  the marker and works. Cleanup proceeds only when the bound root is usable
-  again, and then an absent current and legacy Application namespace
-  beneath the usable root means no Application files remain. A failed or
-  interrupted Storage removal, or an incomplete bounded turn, keeps the
-  name reserved and is retried; no other Application, shared Resource, or
-  old User-scoped files are touched. A replacement Application gets a fresh
-  namespace and no old files. An installation that never used private
-  Storage has no bound marker and can expire Applications without a storage
-  root. Before this marker existed, an installation's pre-marker private
-  files cannot be tied to a root that is missing or replaced on the first
-  upgrade use; the original root, including hidden files, must be present
-  when private Storage is first used or cleanup first runs, failing which
-  the operator must restore that root or remove those old files. A marker
-  that is not a regular file holding the exact marker bytes (a FIFO, a
-  device, a link, a directory or different text) is refused without a
-  blocking open and is never overwritten: private operations fail
-  `unavailable`, cleanup keeps the Application claimed, other Storage
-  continues, and shutdown stays bounded. Publishing a missing marker is
-  atomic and never replaces an existing entry, so a crash leaves it absent
-  or whole, never a partial marker that blocks binding forever. The root
-  and marker are checked and the private directories are used through the
-  same opened root and reserved base, so replacing the path between the
-  check and the use cannot redirect private files into an unverified root.
+  tree, including hidden entries, under new paths, inodes or host carries
+  the same binding identifier and is accepted as the same binding. Cleanup
+  proceeds only when the bound root is usable again, and then an absent
+  current and legacy Application namespace beneath the usable root means
+  no Application files remain. A failed or interrupted Storage removal, or
+  an incomplete bounded turn, keeps the name reserved and is retried; no
+  other Application, shared Resource, or old User-scoped files are
+  touched. A replacement Application gets a fresh namespace and no old
+  files. An installation that never used private Storage has no bound
+  marker and can expire Applications without a storage root. Before this
+  marker existed, an installation's pre-marker private files cannot be
+  tied to a root that is missing or replaced on the first upgrade use; the
+  original root, including hidden files, must be present when private
+  Storage is first used or cleanup first runs, failing which the operator
+  must restore that root or remove those old files. A marker that is not a
+  regular file holding a valid marker for the recorded binding (a FIFO, a
+  device, a link, a directory, different text or an identifier that does
+  not match) is refused without a blocking open and is never overwritten:
+  private operations fail `unavailable`, cleanup keeps the Application
+  claimed, other Storage continues, and shutdown stays bounded. Publishing
+  a missing marker is atomic and never replaces an existing entry, so a
+  crash leaves it absent or whole, never a partial marker that blocks
+  binding forever. The root and marker are checked and the private
+  directories are used through the same opened root and reserved base, so
+  replacing the path between the check and the use cannot redirect private
+  files into an unverified root.
 - The final transaction that removes the `applications` row checks a fresh
   post-delete snapshot that no row of the retiring Application remains in
   Versions, static files or pieces, Version static files, hosted Git push
