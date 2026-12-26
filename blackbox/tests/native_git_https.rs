@@ -22,7 +22,7 @@ const APP: &str = "native-https-board";
 #[test]
 fn native_git_over_https_pushes_clones_and_fetches_without_keeping_a_credential() {
     let site = site();
-    let credential = site.application_of(ADA, APP, None);
+    let credential = site.empty_application_of(ADA, APP, None);
     let vm = &site.at.vm;
     let id = application_id(&Sql::connect(vm.platform().url()).unwrap(), APP);
     let remote = format!(
@@ -110,7 +110,7 @@ fn native_git_over_https_pushes_clones_and_fetches_without_keeping_a_credential(
 #[test]
 fn native_git_over_https_refuses_a_non_contributor() {
     let site = site();
-    let owner = site.application_of(ADA, APP, None);
+    let owner = site.empty_application_of(ADA, APP, None);
     let grace = site.credential_for(GRACE);
     let shared = site
         .at
