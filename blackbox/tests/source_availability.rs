@@ -12,7 +12,7 @@ use blackbox::deploy::BUILDERS;
 use blackbox::git_backup::{DisplacedPath, installed, repository};
 use blackbox::own_database::{Migration, OwnDatabase, migrations_json};
 use blackbox::people::dana;
-use blackbox::records::event;
+use blackbox::records::{event, request_of};
 use blackbox::{Vm, assert_api_error};
 use serde_json::{Value, json};
 
@@ -35,10 +35,17 @@ fn body(bundle: &str, migrations: &[Migration]) -> Value {
     body
 }
 
+struct Prepared {
+    next_body: Value,
+    versions_before: Vec<Value>,
+    pushes_before: Value,
+    source_before: Value,
+}
+
 /// Creates the Application, sends Version 1 with verified source, and returns
 /// a second verified body whose receipt is already valid for this Application,
 /// commit and User.
-fn prepare(vm: &Vm) -> (Value, Vec<Value>, Value, Value) {
+fn prepare(vm: &Vm) -> Prepared {
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     owner.create_application(APP).expect_status(201);
     let initial_migration = Migration::new(
@@ -80,7 +87,12 @@ fn prepare(vm: &Vm) -> (Value, Vec<Value>, Value, Value) {
     );
     assert_eq!(next_body["application_id"], source_before["application_id"]);
     assert_eq!(next_body["hosted_receipt"], source_before["receipt"]);
-    (next_body, versions_before, pushes_before, source_before)
+    Prepared {
+        next_body,
+        versions_before,
+        pushes_before,
+        source_before,
+    }
 }
 
 fn fault_target(vm: &Vm, fault: Fault) -> PathBuf {
@@ -101,7 +113,12 @@ fn fault_target(vm: &Vm, fault: Fault) -> PathBuf {
 
 fn run_case(fault: Fault) {
     let vm = admin::start();
-    let (next_body, versions_before, pushes_before, source_before) = prepare(&vm);
+    let Prepared {
+        next_body,
+        versions_before,
+        pushes_before,
+        source_before,
+    } = prepare(&vm);
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let db = OwnDatabase::find(vm.platform(), APP).expect("Version 1 made its own database");
     assert!(db.has_table(INITIAL_TABLE));
@@ -187,9 +204,15 @@ fn run_case(fault: Fault) {
         "restored-source"
     );
     let printed = vm.wait_for_record("the restored Version's load marker", |record| {
-        event(record) == "printed" && record["message"] == LOAD_MARKER
+        event(record) == "printed"
+            && record["application"] == json!(APP)
+            && record["message"] == LOAD_MARKER
     });
-    assert_eq!(printed["loading"], json!(true), "{printed}");
+    assert_eq!(printed["level"], "log", "{printed}");
+    assert!(
+        request_of(&printed).is_none(),
+        "the program-log `printed` record of a load has no request: {printed}"
+    );
 }
 
 fn target_segment(path: &Path) -> String {

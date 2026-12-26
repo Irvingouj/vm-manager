@@ -21,7 +21,13 @@
 //!   and immutable id, User, commit), because a receipt stays valid for
 //!   further Version submissions with the same facts. A deleted and recreated
 //!   Application has a new id, so the key misses and the fixture publishes to
-//!   the new repository.
+//!   the new repository;
+//! - publications of one hosted repository (Application name and immutable
+//!   id on that platform) take the same fixed lock stripe, so they read the
+//!   current push tip and post source one at a time. Different commits or
+//!   Users then do not contend on an expected tip read before another
+//!   publication committed; different repositories proceed independently
+//!   unless their deterministic hashes share a stripe.
 //!
 //! Tests whose subject is a malformed, legacy or mismatched submission use
 //! [`crate::Api::send_version_raw`], `Own::send_body_raw` or `post_raw` and
@@ -29,8 +35,8 @@
 //! body and fail loudly on a malformed one instead of guessing.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -114,39 +120,57 @@ struct CacheKey {
     commit: String,
 }
 
-/// The receipt cache belongs to one rig platform and vanishes with it.
+/// The receipt cache and publication locks belong to one rig platform and
+/// vanish with it.
 ///
 /// The receipt map holds at most [`MAX_SOURCE_RECEIPTS`] entries. Once full,
 /// existing entries keep being reused; a new key's receipt is returned to its
-/// caller but not cached, so that key publishes again next time. The per-key
-/// lock table keeps only live locks (pruned when no caller holds one) and at
-/// most [`MAX_SOURCE_KEY_LOCKS`] live keys; further concurrent keys share the
-/// overflow lock so same-key callers still serialize.
+/// caller but not cached, so that key publishes again next time.
+///
+/// Publication locks are a fixed array of [`SOURCE_LOCK_STRIPES`] stripes,
+/// one mutex per stripe. A hosted repository (Application name and immutable
+/// id on this platform) always hashes to the same stripe for the whole life
+/// of the platform, so same-repository callers serialize before reading the
+/// push tip and posting source; there is no overflow lock to change a key's
+/// lock. Distinct repositories proceed concurrently when their hashes differ
+/// and serialize in bounded fashion when they share a stripe. No cache mutex
+/// is held while an HTTP request runs.
 pub struct SourceCache {
     receipts: Mutex<HashMap<CacheKey, String>>,
-    key_locks: Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>,
-    overflow_lock: Arc<Mutex<()>>,
+    publication_locks: [Mutex<()>; SOURCE_LOCK_STRIPES],
 }
 
 /// Most receipts kept for one platform. A capacity-bound test fixture uses
 /// a handful of keys per Application; excess keys simply are not cached.
 const MAX_SOURCE_RECEIPTS: usize = 256;
 
-/// Most live per-key publication locks for one platform. Concurrent test
-/// workers normally number well below this; excess keys serialize through
-/// one shared lock.
-const MAX_SOURCE_KEY_LOCKS: usize = 128;
+/// Fixed deterministic publication-lock stripes for one platform. Same
+/// repositories always hash to the same stripe; repository hashes that share
+/// a stripe serialize on it, with no dynamic lock table or overflow lock.
+const SOURCE_LOCK_STRIPES: usize = 256;
 
 /// How long a fixture source publication waits out the installation's
 /// bounded Git-worker busy refusal (`503 unavailable`).
 const SOURCE_PUBLICATION_WAIT: Duration = Duration::from_secs(20);
 
+fn repository_stripe(application: &str, application_id: i64) -> usize {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let id_bytes = application_id.to_le_bytes();
+    for byte in application.as_bytes().iter().copied().chain(id_bytes) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    let stripe_count = u64::try_from(SOURCE_LOCK_STRIPES).expect("stripe count fits u64");
+    usize::try_from(hash % stripe_count).expect("stripe index fits usize")
+}
+
 impl SourceCache {
     pub(crate) fn new() -> Self {
         Self {
             receipts: Mutex::new(HashMap::new()),
-            key_locks: Mutex::new(HashMap::new()),
-            overflow_lock: Arc::new(Mutex::new(())),
+            publication_locks: std::array::from_fn(|_| Mutex::new(())),
         }
     }
 
@@ -168,21 +192,9 @@ impl SourceCache {
         }
     }
 
-    fn key_lock(&self, key: &CacheKey) -> Arc<Mutex<()>> {
-        let mut locks = self
-            .key_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
-            return lock;
-        }
-        if locks.len() >= MAX_SOURCE_KEY_LOCKS {
-            return Arc::clone(&self.overflow_lock);
-        }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(key.clone(), Arc::downgrade(&lock));
-        lock
+    fn repository_lock(&self, application: &str, application_id: i64) -> &Mutex<()> {
+        let stripe = repository_stripe(application, application_id);
+        &self.publication_locks[stripe]
     }
 }
 
@@ -251,6 +263,13 @@ fn fixture_commit_of(body: &Value) -> &str {
     commit
 }
 
+/// The immutable Application id and server receipt of a fixture source
+/// publication.
+pub struct PublishedSource {
+    pub application_id: i64,
+    pub receipt: String,
+}
+
 /// Retrieves (or publishes, if needed) a verified source receipt for
 /// `commit` of `application`, as the signed-in User `user_key`, through the
 /// given signed-in API accessors and the platform's receipt cache. Panics with
@@ -263,7 +282,7 @@ pub fn publish_with(
     post: impl Fn(&str, &Value) -> crate::http::Response,
     application: &str,
     commit: &str,
-) -> (i64, String) {
+) -> PublishedSource {
     assert!(
         is_fixture_commit(commit),
         "the verified-source fixture has no real Git commit {commit:?}; use commit_of(1..=15) or an explicit \
@@ -289,16 +308,23 @@ pub fn publish_with(
     let cache = platform.source_cache();
     let key = cache_key(application, application_id, user_key, commit);
     if let Some(receipt) = cache.receipt(&key) {
-        return (application_id, receipt);
+        return PublishedSource {
+            application_id,
+            receipt,
+        };
     }
-    // Only callers for this exact key wait for this publication. No cache
-    // mutex is held across the HTTP requests below.
-    let key_lock = cache.key_lock(&key);
-    let _guard = key_lock
+    // Serialize every publication of this hosted repository, whatever its
+    // User or commit, before reading the push tip and posting source. No
+    // cache mutex is held across the HTTP requests below.
+    let repository_lock = cache.repository_lock(application, application_id);
+    let _guard = repository_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(receipt) = cache.receipt(&key) {
-        return (application_id, receipt);
+        return PublishedSource {
+            application_id,
+            receipt,
+        };
     }
     let pushes = get(&format!("/v1/applications/{application}/pushes"));
     assert!(
@@ -354,12 +380,15 @@ pub fn publish_with(
         })
         .to_owned();
     cache.store_receipt(key, receipt.clone());
-    (application_id, receipt)
+    PublishedSource {
+        application_id,
+        receipt,
+    }
 }
 
 /// Retrieves (or publishes) a receipt through `api` (the stand-in User of a
 /// harness [`Api`]).
-pub fn publish(api: &crate::api::Api<'_>, application: &str, commit: &str) -> (i64, String) {
+pub fn publish(api: &crate::api::Api<'_>, application: &str, commit: &str) -> PublishedSource {
     publish_with(
         api.platform(),
         &api.user().id,
@@ -387,8 +416,10 @@ pub fn verified_version_body_with(
         "an earlier program predates verified source; send its legacy raw Version body instead"
     );
     let commit = fixture_commit_of(body);
-    let (application_id, receipt) =
-        publish_with(platform, user_key, get, post, application, commit);
+    let PublishedSource {
+        application_id,
+        receipt,
+    } = publish_with(platform, user_key, get, post, application, commit);
     let mut verified = body.clone();
     verified["application_id"] = json!(application_id);
     verified["hosted_receipt"] = Value::String(receipt);

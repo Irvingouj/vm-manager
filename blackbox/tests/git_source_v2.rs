@@ -8,7 +8,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
+use std::thread;
 use std::time::Duration;
 
 use blackbox::admin::{self, platform_sql};
@@ -1119,6 +1120,105 @@ fn hosted_publication_retries_return_the_server_receipt_even_after_restart() {
             .as_str()
             .is_some_and(|s| !s.is_empty() && s != receipt)
     );
+}
+
+#[test]
+fn concurrent_publications_of_one_repository_serialize_different_commits_and_users() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    contributors_ok(&owner, &vm, APP, &add(&[user("alice")]));
+    let dana_api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let alice_api = vm.api_as(&alice().in_groups(&[BUILDERS]));
+    let first_commit = blackbox::source::commit_of(1);
+    let second_commit = blackbox::source::commit_of(2);
+    let mut first_body = version_body(
+        "globalThis.default = { fetch() { return new Response('concurrent-one'); } };",
+    );
+    first_body["git_commit"] = json!(first_commit);
+    let mut second_body = version_body(
+        "globalThis.default = { fetch() { return new Response('concurrent-two'); } };",
+    );
+    second_body["git_commit"] = json!(second_commit);
+    let start = Barrier::new(2);
+    let (first, second) = thread::scope(|scope| {
+        let first_run = scope.spawn(|| {
+            start.wait();
+            dana_api.verified_version_body(APP, &first_body)
+        });
+        let second_run = scope.spawn(|| {
+            start.wait();
+            alice_api.verified_version_body(APP, &second_body)
+        });
+        (first_run.join().unwrap(), second_run.join().unwrap())
+    });
+    let id = owner.application(APP)["application_id"].clone();
+    for body in [&first, &second] {
+        assert_eq!(body["application_id"], id);
+        assert!(
+            body["hosted_receipt"]
+                .as_str()
+                .is_some_and(|receipt| !receipt.is_empty()),
+            "{body}"
+        );
+    }
+    let history = owner.get(PUSHES).expect_status(200).json();
+    let pushes = history["pushes"].as_array().expect("pushes array");
+    assert_eq!(pushes.len(), 2, "{history}");
+    let commits: BTreeSet<&str> = pushes
+        .iter()
+        .filter_map(|push| push["git_commit"].as_str())
+        .collect();
+    let expected_commits = BTreeSet::from([first_commit.as_str(), second_commit.as_str()]);
+    assert_eq!(commits, expected_commits, "{history}");
+    let users: BTreeSet<&str> = pushes
+        .iter()
+        .filter_map(|push| push["pushed_by"].as_str())
+        .collect();
+    let dana_id = dana().id;
+    let alice_id = alice().id;
+    let expected_users = BTreeSet::from([dana_id.as_str(), alice_id.as_str()]);
+    assert_eq!(users, expected_users, "{history}");
+    dana_api.send_version_raw(APP, &first).expect_status(201);
+    alice_api.send_version_raw(APP, &second).expect_status(201);
+}
+
+#[test]
+fn concurrent_publications_of_the_same_commit_share_one_push_and_receipt() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let commit = blackbox::source::commit_of(3);
+    const SENDERS: usize = 4;
+    let start = Barrier::new(SENDERS);
+    let bodies: Vec<Value> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..SENDERS)
+            .map(|n| {
+                let api = &api;
+                let start = &start;
+                let commit = commit.clone();
+                scope.spawn(move || {
+                    let mut body = version_body(&format!(
+                        "globalThis.default = {{ fetch() {{ return new Response('same-commit-{n}'); }} }};"
+                    ));
+                    body["git_commit"] = json!(commit);
+                    start.wait();
+                    api.verified_version_body(APP, &body)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let receipt = bodies[0]["hosted_receipt"].clone();
+    for body in &bodies {
+        assert_eq!(body["hosted_receipt"], receipt, "{body}");
+        assert_eq!(body["git_commit"], json!(commit), "{body}");
+    }
+    let history = owner.get(PUSHES).expect_status(200).json();
+    let pushes = history["pushes"].as_array().expect("pushes array");
+    assert_eq!(pushes.len(), 1, "{history}");
+    assert_eq!(pushes[0]["git_commit"], json!(commit), "{history}");
 }
 
 #[test]
