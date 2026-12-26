@@ -350,7 +350,7 @@ fn record_generations(records: &[Value]) -> Vec<i64> {
 fn audit_rows_of(db: &OwnDatabase) -> Vec<(i64, String, bool)> {
     db.rows(
         "SELECT generation::text, by_user, emitted::text
-           FROM vm.key_rotations ORDER BY generation",
+           FROM vm.key_rotations ORDER BY vm.key_rotations.generation",
     )
     .into_iter()
     .map(|row| {
@@ -1545,7 +1545,7 @@ fn a_committed_rotation_unknown_to_the_program_is_audited_on_start_and_not_logge
     assert_ne!(rotated_keys.k2, initial.k2);
     let pending = db.rows(
         "SELECT generation::text, by_user, emitted::text
-           FROM vm.key_rotations ORDER BY generation",
+           FROM vm.key_rotations ORDER BY vm.key_rotations.generation",
     );
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0][0].as_deref(), Some("2"));
@@ -1753,7 +1753,7 @@ fn rotating_one_application_changes_no_other_and_different_applications_rotate_i
     assert!(b_retired_before.is_empty());
     let b_rotations_before = b_db.rows(
         "SELECT generation::text, by_user, emitted::text
-           FROM vm.key_rotations ORDER BY generation",
+           FROM vm.key_rotations ORDER BY vm.key_rotations.generation",
     );
     assert!(b_rotations_before.is_empty());
 
