@@ -10,10 +10,10 @@
 //! limit row and existing CPU-limit `uncaught` record, and no top-level,
 //! handler, print or host call from the fixture), a new Version load (`422`
 //! `load-not-finished` with `limit: cpu`, `printed: []`, the
-//! `version-not-loaded` record (a limit-ended load adds no `uncaught`
-//! record), and no Version number used or state changed), the normal
-//! control on an ordinary child, and recovery on an ordinary child against
-//! the same platform.
+//! `version-not-loaded` record with no `uncaught` record, and no Version
+//! number used or state changed), the normal control on an ordinary child,
+//! and recovery on an ordinary child against the same platform after the
+//! limited child's failed load consumed no Version number.
 
 #![cfg(target_os = "linux")]
 
@@ -213,7 +213,25 @@ fn a_new_version_load_under_a_cpu_guard_failing_child_is_refused_before_any_code
     assert_eq!(not_loaded["reason"], "load-not-finished", "{not_loaded}");
     assert_eq!(not_loaded["limit"], "cpu", "{not_loaded}");
     assert_eq!(not_loaded["user"], "alice", "{not_loaded}");
-    // A load ended at a limit adds no `uncaught` record.
+    // A subsequent request is a barrier after the load: once its own
+    // `request` record is in the log, every earlier record of the refused
+    // load has settled.
+    let barrier = api.me();
+    barrier.expect_status(200);
+    vm.records_of(&barrier);
+    let uncaught_of_load: Vec<serde_json::Value> = vm
+        .records()
+        .into_iter()
+        .filter(|record| {
+            event(record) == "uncaught"
+                && application_of(record) == Some(APP)
+                && request_of(record).is_none()
+        })
+        .collect();
+    assert!(
+        uncaught_of_load.is_empty(),
+        "expected no `uncaught` record for a load ended at a limit, got {uncaught_of_load:?}"
+    );
     assert_no_fixture_print(&vm);
 
     let after = state_of(&api, APP);
@@ -228,14 +246,25 @@ fn a_new_version_load_under_a_cpu_guard_failing_child_is_refused_before_any_code
 
 /// After the limited child, an ordinary disposable child on the same
 /// platform serves the existing Version and a normal benign Version load
-/// advances the state without a redeploy of the old Version.
+/// advances the state without a redeploy of the old Version. The limited
+/// child's failed load consumed no Version number.
 #[test]
 fn an_ordinary_child_after_a_cpu_guard_failing_child_serves_and_loads_normally() {
     let platform = preinstall_fixture();
     {
         let limited = cpu_guard_failing_child(&platform);
+        let api = limited.api_as(&alice().in_groups(&["staff"]));
+        let before = state_of(&api, APP);
         let refused = limited.get_as(&alice(), APP, "/");
         assert_ended_at(&refused, "cpu", Some(2000));
+        let refused_load = api.send_bundle_verified(APP, &fixture_bundle(FIXTURE));
+        let error = assert_refused(&refused_load, "load-not-finished");
+        assert_eq!(error["limit"], "cpu", "{error}");
+        assert_eq!(
+            state_of(&api, APP),
+            before,
+            "the failed Version submission changes no state"
+        );
     }
 
     let vm = ordinary_child(Some(&platform));
