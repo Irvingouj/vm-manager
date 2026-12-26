@@ -18,7 +18,7 @@ use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, version_body_of};
 use blackbox::sql::Sql;
 use blackbox::storage::{
     CHUNK_BOUND, FILE_BOUND, FILE_WRITERS, MARKETING, Place, Storage, copy_storage_root, kill,
-    legacy_private_application, legacy_private_user, mkfifo, op, private_marker,
+    legacy_private_application, legacy_private_user, mkfifo, mode, op, private_marker,
     private_namespace_with_file, private_root, terminate, tree, version_body_with_kinds,
 };
 use blackbox::{User, VmOptions, wait};
@@ -1440,6 +1440,95 @@ fn cleanup_with_a_fifo_marker_keeps_the_application_claimed_and_other_storage_ru
         },
     );
     assert!(!namespace.exists());
+}
+
+#[test]
+fn the_marker_lands_with_mode_0640_and_keeps_an_existing_targets_bytes_and_mode() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let root = s.root();
+    let marker = private_marker(&root);
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"marker-whole",
+    );
+    assert_eq!(put.json()["size"], "marker-whole".len());
+    assert!(marker.is_file(), "the marker was not published");
+    let published = std::fs::read(&marker).unwrap();
+    assert!(!published.is_empty(), "the published marker is empty");
+    assert_eq!(
+        mode(&marker),
+        0o640,
+        "expected the private marker made with mode 0640, got {:o}",
+        mode(&marker)
+    );
+
+    // A later private operation never replaces the marker: neither its
+    // bytes nor a mode that was changed on it are touched.
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let before_bytes = std::fs::read(&marker).unwrap();
+    let before = std::fs::symlink_metadata(&marker).unwrap();
+    let second = upload(
+        request(&s, APP, &alice(), "/application/put?key=again.txt"),
+        b"again",
+    );
+    assert_eq!(second.json()["size"], "again".len());
+    assert_eq!(std::fs::read(&marker).unwrap(), before_bytes);
+    assert_eq!(mode(&marker), 0o600);
+    let after = std::fs::symlink_metadata(&marker).unwrap();
+    assert_eq!(after.ino(), before.ino(), "expected the marker file kept");
+    assert_eq!(after.mtime(), before.mtime());
+    assert_eq!(after.mtime_nsec(), before.mtime_nsec());
+}
+
+#[test]
+fn marker_publication_removes_only_old_matching_partials_and_keeps_young_and_foreign_ones() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let root = s.root();
+    let folder = private_root(&root);
+    std::fs::create_dir_all(&folder).unwrap();
+    let stale = folder.join("..vibe-installation.0123456789abcdef.partial");
+    let young = folder.join("..vibe-installation.fedcba9876543210.partial");
+    let unrelated = folder.join(".other.0123456789abcdef.partial");
+    let one_dot = folder.join(".vibe-installation.0123456789abcdef.partial");
+    let short_tag = folder.join("..vibe-installation.0123456789abcde.partial");
+    let not_hex = folder.join("..vibe-installation.0123456789abcdeg.partial");
+    for path in [&stale, &young, &unrelated, &one_dot, &short_tag, &not_hex] {
+        std::fs::write(path, b"half of an earlier write").unwrap();
+    }
+    let old = Duration::new(1_600_000_000, 123_456_789);
+    let old_time = SystemTime::UNIX_EPOCH + old;
+    for path in [&stale, &unrelated, &one_dot, &short_tag, &not_hex] {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(old_time).unwrap();
+    }
+    let stale_mtime = std::fs::symlink_metadata(&stale)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(
+        stale_mtime, old,
+        "expected the test filesystem to preserve the stale partial's timestamp exactly to nanosecond precision; set {old:?}, read back {stale_mtime:?}"
+    );
+
+    let put = upload(request(&s, APP, &bob(), "/application/put"), b"bound-data");
+    assert_eq!(put.json()["size"], "bound-data".len());
+    assert!(
+        private_marker(&root).is_file(),
+        "missing marker was not published"
+    );
+    assert!(!stale.exists(), "an old matching partial was not removed");
+    for kept in [&young, &unrelated, &one_dot, &short_tag, &not_hex] {
+        assert!(
+            kept.is_file(),
+            "expected {} to be kept",
+            kept.file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(std::fs::read(kept).unwrap(), b"half of an earlier write");
+    }
 }
 
 #[test]
