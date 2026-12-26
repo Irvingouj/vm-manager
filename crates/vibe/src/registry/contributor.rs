@@ -177,6 +177,27 @@ impl Registry {
         }))
     }
 
+    /// Recheck standing under the Application lock the caller already holds,
+    /// taking mutable platform Group membership as it is now.
+    pub(super) async fn recheck_standing(
+        &self,
+        contributor: &Contributor<'_, '_>,
+        user: &User,
+    ) -> Result<Decision<()>, DbError> {
+        let row = self
+            .current_standing(
+                contributor.transaction(),
+                contributor.id(),
+                user,
+                Purpose::Edit,
+            )
+            .await?;
+        Ok(match Standing::from_row(&row)?.edit_refusal() {
+            Some(why) => Decision::Refused(why),
+            None => Decision::Allowed(()),
+        })
+    }
+
     async fn current_standing(
         &self,
         transaction: &Transaction<'_>,

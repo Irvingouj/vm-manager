@@ -196,23 +196,20 @@ impl Registry {
                         )
                         .await?
                 {
+                    contributor.into_transaction().rollback().await?;
                     return Ok(SourceOutcome::Missing);
                 }
                 if super::commands::verify_repository(self, &contributor, commit)
                     .await?
                     .is_err()
                 {
+                    contributor.into_transaction().rollback().await?;
                     return Ok(SourceOutcome::Unavailable);
                 }
-                let transaction = contributor.into_transaction();
-                match self
-                    .contributor(transaction, name, sender, expected)
-                    .await?
-                {
-                    Decision::Allowed(contributor) => {
-                        contributor.into_transaction().commit().await?;
-                        Ok(SourceOutcome::Verified)
-                    }
+                let standing = self.recheck_standing(&contributor, sender).await?;
+                contributor.into_transaction().rollback().await?;
+                match standing {
+                    Decision::Allowed(()) => Ok(SourceOutcome::Verified),
                     Decision::Refused(why) => Ok(SourceOutcome::Denied(why)),
                 }
             })
@@ -462,6 +459,15 @@ impl Registry {
                         .is_err()
                     {
                         return Ok(Recording::SourceUnavailable);
+                    }
+                    // The Version is accepted only after the final bounded Git
+                    // validation returns and standing still holds under the
+                    // recording lock, including platform Group changes made
+                    // while that validation waited.
+                    if let Decision::Refused(why) =
+                        self.recheck_standing(&writer, sender).await?
+                    {
+                        return Ok(Recording::Refused(why));
                     }
                 }
                 let transaction = writer.transaction();
