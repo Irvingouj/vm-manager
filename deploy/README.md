@@ -478,6 +478,14 @@ Allow one transaction per affected Application. If startup fails at this step, c
 installation role's permissions and the recorded database owner with
 the DBA. Do not re-enable the old logins or discard the outbox.
 
+The worker also reports pending key rotations to the program log, up to
+64 records per cleanup turn. It checks again after the last writer leaves.
+If a record cannot be marked as reported, or a form 10 database is missing
+`vm.key_rotations`, the worker keeps the database and the Application name
+and retries. A retry can repeat a `history-keys-rotated` record. Ask the
+DBA to investigate the failure before attempting recovery. Creating an
+empty audit table would hide any unreported rotations.
+
 Keep backups of the installation, including the storage root with its
 hidden Storage directories and their extended attributes, and the
 `git-data` volume. Backup copies can still contain data removed from the
@@ -686,9 +694,11 @@ recover the matching backup before starting the platform.
 
    Check `steps_applied` for migrations, investigate startup errors and [verify sign-in and data](#verify-before-admitting-traffic). **Platform first, then the tool:** only after the platform passes, install the matching verified tool archive on each computer. Check `vibe --version` and `vibe whoami`.
 
-### Own database form 9 and partitioned-table writes
+### Own database form 10, partitioned-table writes and key rotation
 
-On its first start, the program upgrades ready own databases to form 9 before serving. Existing rows, keys and Change history are preserved; installing the schema and running migrations does not report an outside change. During migrations the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra trigger. The platform still needs only `CREATEDB` and `CREATEROLE`, with no superuser, event trigger, extension or template.
+On its first start, the program upgrades ready own databases to form 10 before serving. Existing rows, keys, key generation and Change history are preserved; installing the schema and running migrations does not report an outside change. During migrations the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra trigger. The platform still needs only `CREATEDB` and `CREATEROLE`, with no superuser, event trigger, extension or template.
+
+A Platform administrator can rotate an Application's Change history identity keys online with `POST /v1/applications/<name>/history-keys/rotate` (empty body or `{}`). The `200` answer is `{"application":"<name>","generation":<n>}`, and the program log gets `history-keys-rotated` naming the Application, administrator and generation. Existing rows, capture and Change history are untouched; retirement is ordered by PostgreSQL transaction id rather than wall-clock time, so in-flight transactions finish and commit with the retired key while new read-write transactions must use the new key (`VM001` for the old one). Up to 8 retired key pairs are retained and pruned safely when no transaction can need them; if all 8 are still needed a further rotation answers `503 unavailable` and changes nothing, and succeeds after older transactions end. Each committed rotation records its actor and generation durably with the rotation, so its audit log record is written at least once even after a lost API answer or restart. Draining is bounded: at start each reachable ready own database gets one turn of at most 64 unemitted records before serving (an unreachable one on its next successful use), and any remaining records stay unmarked for one bounded turn on later starts or uses until none remain. A committed rotation survives restart and a lost answer is reconciled without one. For recovery, stop writers before restoring a backup of an own database with the platform database from consistent points, restore both, and restart so cached pooled keys are dropped; backups contain identity keys and must be handled as sensitive.
 
 A migration statement that creates or attaches a partition under a table with history and changes its rows in the same statement is refused with `422 migration-refused` (`rule: "partition-capture"`); the whole Version is rolled back and the previous Version keeps serving. This includes populated tables attached by `DO`/dynamic SQL, rows changed and undone in the same statement, partitions at any depth, and partitions detached or dropped after being written in the same statement. A standalone `ALTER TABLE ... ATTACH PARTITION` is allowed only while it changes no rows.
 
@@ -722,7 +732,7 @@ ALTER TABLE events ATTACH PARTITION events_2026
 UPDATE events SET happened_at = '2026-05-02' WHERE id = 1;
 ```
 
-Do not disable platform triggers or move the write into dynamic SQL to avoid the refusal. Empty partition creation/attachment in `DO` blocks, ordinary changes to existing captured tables, and unrelated migrations remain allowed. If startup or `vibe deploy` reports `partition-capture`, edit the migration into the form above, commit it, and deploy again; nothing from the refused Version was applied. Rollback after form 9 requires restoring the pre-upgrade backup.
+Do not disable platform triggers or move the write into dynamic SQL to avoid the refusal. Empty partition creation/attachment in `DO` blocks, ordinary changes to existing captured tables, and unrelated migrations remain allowed. If startup or `vibe deploy` reports `partition-capture`, edit the migration into the form above, commit it, and deploy again; nothing from the refused Version was applied. Rollback after form 10 requires restoring the pre-upgrade backup.
 
 **Rollback:** stop the new installation and keep traffic blocked. Before any database or data change, restart with the saved Compose files, `.env` and old image. After migration, or if unsure, do not start an older image against the changed database. Restore the complete pre-upgrade backup in isolation with the old release. This loses later writes; preserve the failed installation for reconciliation. Repeat the verification above before switching traffic back and match the tool to the restored release.
 

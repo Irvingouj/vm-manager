@@ -1,9 +1,10 @@
 //! Drain one bounded outbox batch per turn. The installation login owns
 //! both disposable connections; neither uses an expired role's password.
 use super::known::Names;
-use super::{OwnDatabases, SETUP_TIMEOUT, relay};
+use super::{KEY_ROTATIONS_FORM, OwnDatabases, SETUP_TIMEOUT, drain_pending_key_rotations, relay};
 use crate::application_name::ApplicationName;
 use crate::calendar::Timestamp;
+use crate::executor::AuditMore;
 use crate::platform_db::{Client, DbError, FromRow, Ident, Transaction, column, sql};
 
 struct StartupScan {
@@ -238,14 +239,18 @@ impl OwnDatabases {
             .await?;
 
         let outbox = database.has_outbox(client).await?;
-        if outbox
+        let outbox_retry = outbox
             && matches!(
                 self.courier
                     .drain_once(client, names.number, application)
                     .await?,
                 relay::Drain::Retry
-            )
-        {
+            );
+        let rotations_more = matches!(
+            drain_rotations(application, &database, client).await?,
+            AuditMore::More
+        );
+        if outbox_retry || rotations_more {
             return Ok(false);
         }
         // Leave inspection possible during shipment failures and while an
@@ -264,11 +269,19 @@ impl OwnDatabases {
             )
             .await?;
         // Once the fence commits, recheck backends and prepared transactions.
-        // Read the outbox in a *fresh* snapshot after the last writer exited.
-        // A crash here is recovered by admit_installer on the next turn.
-        if !alone(client).await?
-            || (database.has_outbox(client).await? && relay::read_mark(client).await?.is_some())
-        {
+        // Read the outbox and whether pending rotation audits remain in a
+        // *fresh* snapshot after the last writer exited: a late committed
+        // rotation must be reported before the database is dropped. The
+        // bounded drain already ran above; only its leftover is checked here
+        // so this turn keeps to its batch bound and a retry drains it. A
+        // crash here is recovered by admit_installer on the next turn.
+        if !alone(client).await? {
+            return Ok(false);
+        }
+        let outbox_pending =
+            database.has_outbox(client).await? && relay::read_mark(client).await?.is_some();
+        let rotations_pending = has_pending_rotations(&database, client).await?;
+        if outbox_pending || rotations_pending {
             return Ok(false);
         }
         drop(target);
@@ -327,7 +340,7 @@ enum Connect {
 
 enum Provision {
     Partial,
-    Ready,
+    Ready { form: i32 },
 }
 
 impl FromRow for Database {
@@ -342,7 +355,9 @@ impl FromRow for Database {
                 Connect::Needed
             },
             ready: if column(row, "ready")? {
-                Provision::Ready
+                Provision::Ready {
+                    form: column(row, "form")?,
+                }
             } else {
                 Provision::Partial
             },
@@ -358,7 +373,10 @@ impl Database {
                         pg_catalog.has_database_privilege(d.oid, 'CONNECT') AS can_connect,
                         (SELECT o.ready FROM own_databases o
                            JOIN applications a ON a.id = o.application_id
-                          WHERE a.id = $1 AND a.retiring) AS ready
+                          WHERE a.id = $1 AND a.retiring) AS ready,
+                        (SELECT o.form FROM own_databases o
+                           JOIN applications a ON a.id = o.application_id
+                          WHERE a.id = $1 AND a.retiring) AS form
                    FROM pg_catalog.pg_database d WHERE d.datname = $2",
                 &[&names.number, &names.database],
             )
@@ -403,18 +421,63 @@ impl Database {
     }
 
     async fn has_outbox(&self, client: &Client) -> Result<bool, DbError> {
-        if matches!(self.ready, Provision::Ready) {
+        if matches!(self.ready, Provision::Ready { .. }) {
             return Ok(true); // A missing outbox is an error for a ready database.
         }
         // Provisioning may have stopped before the vm schema was installed.
-        let row = client
-            .query_one(
-                "SELECT pg_catalog.to_regclass('vm.outbox') IS NOT NULL AS present",
-                &[],
-            )
-            .await?;
-        column(&row, "present")
+        has_table(client, "vm.outbox").await
     }
+
+    async fn has_key_rotations(&self, client: &Client) -> Result<bool, DbError> {
+        match &self.ready {
+            // A ready form that added rotation support keeps its audit table;
+            // missing it is an error, as for the outbox.
+            Provision::Ready { form } if *form >= KEY_ROTATIONS_FORM => Ok(true),
+            // An earlier form has no rotation records to drain.
+            Provision::Ready { .. } => Ok(false),
+            // Provisioning may have stopped before the vm schema was installed.
+            Provision::Partial => has_table(client, "vm.key_rotations").await,
+        }
+    }
+}
+
+async fn has_table(client: &Client, table: &str) -> Result<bool, DbError> {
+    let row = client
+        .query_one(
+            "SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present",
+            &[&table],
+        )
+        .await?;
+    column(&row, "present")
+}
+
+/// One bounded turn of the pending rotation audit, when this own database
+/// has rotation support. An earlier database has none to drain.
+async fn drain_rotations(
+    application: &ApplicationName,
+    database: &Database,
+    client: &Client,
+) -> Result<AuditMore, DbError> {
+    if !database.has_key_rotations(client).await? {
+        return Ok(AuditMore::Done);
+    }
+    drain_pending_key_rotations(application, client).await
+}
+
+/// Whether an unemitted rotation audit remains, without draining or logging.
+/// An earlier form has none; a partial database without the table has none;
+/// a ready form with rotation support fails closed when its table is missing.
+async fn has_pending_rotations(database: &Database, client: &Client) -> Result<bool, DbError> {
+    if !database.has_key_rotations(client).await? {
+        return Ok(false);
+    }
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM vm.key_rotations WHERE NOT emitted) AS pending",
+            &[],
+        )
+        .await?;
+    column(&row, "pending")
 }
 
 async fn alone(client: &Client) -> Result<bool, DbError> {

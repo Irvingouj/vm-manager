@@ -18,10 +18,15 @@
 //! A connection serves one pool all its life, so it is never shared
 //! between a shared database's levels or between databases, and it goes
 //! back to its pool only shown
-//! clean: its transaction ended and its session state discarded (`DISCARD
-//! ALL`), both answered without error and the connection idle. Otherwise it
-//! is closed. The program never sends `SET ROLE` or `SET SESSION
-//! AUTHORIZATION`.
+//! clean: its transaction ended and its session reset according to the
+//! pool. A shared Resource pool sends `DISCARD ALL` (clearing cached plans
+//! too); an own database's runtime pool sends the selective reset that
+//! clears settings, search path, temp tables, prepared statements, cursors,
+//! advisory locks, `LISTEN` and any role change while keeping cached
+//! function plans. Both must be answered without error and leave the
+//! connection idle; otherwise it is closed. The program never sends
+//! `SET ROLE` or `SET SESSION AUTHORIZATION` except to reset the session to
+//! its default user.
 //!
 //! A transaction that stays open between operations (blackbox/CONTRACT.md,
 //! "Transactions") takes a connection with [`Pool::checkout`] and holds it
@@ -54,9 +59,12 @@ use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::platform_db::{Cause, sql};
 use crate::shares::Holding;
-pub use identity::{IdentityKey, LabelActor, RewriteToken, identity};
+pub use identity::{
+    AuditMore, ExclusiveKeys, IdentityKey, IdentityKeyLease, IdentityKeyState, IdentityKeys,
+    LabelActor, LeaseError, ReadTransaction, RewriteToken, identity,
+};
 pub use wire::PgBool;
-use wire::{Connection, Exchange, WireError};
+use wire::{Connection, Exchange, Reset, WireError};
 
 pub use crate::platform_db::Password;
 
@@ -130,6 +138,12 @@ pub const GRACE: Duration = Duration::from_secs(2);
 /// taken not to answer, and the connection is dropped from the program's
 /// side (`how` `dropped`).
 pub const END_FROM_OUTSIDE: Duration = Duration::from_secs(5);
+
+/// How long a new operation or a transaction's begin waits for a rotation of
+/// the own database's keys to commit. A rotation waits for operations already
+/// holding the read side, so this is above the default statement limit and
+/// bounded.
+const KEY_WAIT: Duration = Duration::from_secs(30);
 
 words! {
     /// Why a statement was cancelled: the `reason` of the program's
@@ -228,7 +242,7 @@ pub enum Level {
 /// Application's own database `vm.actor` too, sent as parameters. A label
 /// only: Application SQL can overwrite it in its own transaction, and
 /// nothing on the platform relies on it. On an own database whose pool
-/// has the keys ([`Pool::with_identity_key`]) the same values are also
+/// has the keys ([`Pool::with_identity_keys`]) the same values are also
 /// attached signed, as `vm.ctx`, which is what `vm.identity()` and the
 /// Change history rely on.
 #[derive(Clone, Copy, Debug)]
@@ -447,9 +461,14 @@ pub struct Pool {
     /// Connections not in use: at most `limits.size`, since each stands for
     /// a permit given back.
     idle: Mutex<Vec<Connection>>,
-    /// An own database's keys: with them, every operation whose label has
-    /// an actor gets the signed identity attached, not only the label.
-    key: Option<Arc<IdentityKey>>,
+    /// What every connection of this pool sends after a transaction before
+    /// it returns: `DISCARD ALL` for a shared Resource, the selective reset
+    /// that keeps cached function plans for an own database.
+    reset: Reset,
+    /// An own database's keys and rotation gate: with them, every operation
+    /// whose label has an actor gets the signed identity attached, not only
+    /// the label.
+    keys: Option<Arc<IdentityKeys>>,
     runtime_login: Option<Box<dyn RuntimeLogin>>,
 }
 
@@ -473,6 +492,10 @@ impl Pool {
         current: Arc<Current>,
     ) -> Self {
         let size = limits.size.max(1);
+        let reset = match &source {
+            Source::OwnDatabase(_) => Reset::KeepFunctionPlans,
+            Source::Resource(_) => Reset::DiscardAll,
+        };
         Self {
             source,
             levels,
@@ -481,7 +504,8 @@ impl Pool {
             current,
             permits: Semaphore::new(size),
             idle: Mutex::new(Vec::with_capacity(size)),
-            key: None,
+            reset,
+            keys: None,
             runtime_login: None,
         }
     }
@@ -494,11 +518,12 @@ impl Pool {
         RunLimits::of(self.current.now())
     }
 
-    /// The same pool, attaching a signed identity with `key` to every
-    /// operation on an own database (blackbox/CONTRACT.md, "Identity").
+    /// The same pool, attaching a signed identity with the own database's
+    /// shared keys to every operation on it (blackbox/CONTRACT.md,
+    /// "Identity"; ADR 0053).
     #[must_use]
-    pub fn with_identity_key(mut self, key: Arc<IdentityKey>) -> Self {
-        self.key = Some(key);
+    pub fn with_identity_keys(mut self, keys: Arc<IdentityKeys>) -> Self {
+        self.keys = Some(keys);
         self
     }
 
@@ -546,6 +571,40 @@ impl Pool {
             self.report("an operation of a level this login is not for");
             return Ok(unavailable());
         }
+        // A read admission on an own database's keys lives until the
+        // statement ends: a rotation waits for it, and new work waits for a
+        // rotation to commit before it uses a key.
+        let key_lease = match &self.keys {
+            Some(keys) => {
+                let deadline = Instant::now() + KEY_WAIT;
+                let leasing = keys.read_lease(deadline);
+                let leased = tokio::select! {
+                    biased;
+                    reason = stop.given_up() => return Err(reason),
+                    lease = leasing => lease,
+                };
+                match leased {
+                    Ok(lease) => Some(lease),
+                    Err(LeaseError::Stale) => {
+                        self.report("the own database's keys are being reconciled");
+                        return Ok(unavailable());
+                    }
+                    Err(LeaseError::Unavailable) => {
+                        self.report("the own database's keys are not known");
+                        return Ok(unavailable());
+                    }
+                    Err(LeaseError::TimedOut) => {
+                        self.report("the own database's keys were not free in time");
+                        return Ok(unavailable());
+                    }
+                    Err(LeaseError::Busy) => {
+                        self.report("the own database's keys have too many waiting admissions");
+                        return Ok(unavailable());
+                    }
+                }
+            }
+            None => None,
+        };
         let checkout = self.limits.checkout;
         let acquired = tokio::select! {
             biased;
@@ -572,8 +631,8 @@ impl Pool {
             params,
             values,
             label,
-            own: self.key.as_deref().map(|key| wire::Keyed {
-                key,
+            own: key_lease.as_ref().map(|lease| wire::Keyed {
+                key: lease.key(),
                 deadline: Instant::now() + limits.statement,
             }),
             results,
@@ -591,7 +650,8 @@ impl Pool {
                 return Err(reason);
             }
         };
-        if run.left == wire::Left::Stale && stage == Stage::Reused {
+        let stale_setup = run.sent.is_none() && matches!(run.result, Err(Failure::Unavailable));
+        if (run.left == wire::Left::Stale || stale_setup) && stage == Stage::Reused {
             // An idle connection the server had closed: the statement did
             // not reach it (and nothing is committed without the host's own
             // COMMIT), so it goes once more on a new one.
@@ -710,6 +770,7 @@ impl Pool {
             connection: Some(connection),
             stage,
             whose: None,
+            read_transaction: None,
         })
     }
 
@@ -722,18 +783,18 @@ impl Pool {
     /// stops waiting at any stage, before a statement can be sent.
     async fn new_connection(&self) -> Result<Connection, WireError> {
         let (Source::OwnDatabase(_), Some(login)) = (&self.source, &self.runtime_login) else {
-            return Connection::open(&self.target, self.limits.connect).await;
+            return Connection::open(&self.target, self.limits.connect, self.reset).await;
         };
         let deadline = Instant::now() + self.limits.connect;
         let repair = login.at_open(deadline);
         let open = async {
-            match Connection::open_now(&self.target).await {
+            match Connection::open_now(&self.target, self.reset).await {
                 Err(WireError::InvalidPassword) => match repair.await {
                     Repair::Restored => {
                         if deadline.saturating_duration_since(Instant::now()).is_zero() {
                             return Err(WireError::TimedOut);
                         }
-                        Connection::open_now(&self.target).await
+                        Connection::open_now(&self.target, self.reset).await
                     }
                     Repair::Failed => Err(WireError::InvalidPassword),
                 },
@@ -807,7 +868,8 @@ impl Pool {
     async fn end_from_outside(&self, stuck: wire::Stuck, whose: Option<&ApplicationName>) {
         let process_id = stuck.process_id;
         let ended = tokio::time::timeout(END_FROM_OUTSIDE, async {
-            let mut connection = Connection::open(&self.target, END_FROM_OUTSIDE).await?;
+            let mut connection =
+                Connection::open(&self.target, END_FROM_OUTSIDE, self.reset).await?;
             let sql = sql!(
                 "SELECT pg_terminate_backend({process_id})",
                 process_id = process_id
@@ -888,6 +950,9 @@ pub struct Held<'p> {
     /// [`Held::begin`], for a `statement-terminated` record; none for the
     /// Structure puller's.
     whose: Option<ApplicationName>,
+    /// A read-only transaction's registration in the shared keys, from its
+    /// start until it ends.
+    read_transaction: Option<ReadTransaction>,
 }
 
 /// Where a held connection is in its transaction. A transaction is begun
@@ -970,37 +1035,82 @@ impl Held<'_> {
         isolation: Option<Isolation>,
         label: Label<'_>,
     ) -> Result<Duration, Cause> {
-        let begin = wire::Begin {
-            level: self.level,
-            isolation,
-            label,
-            key: self.pool.key.as_deref(),
-        };
         let limit = self.pool.current.now().statement_time();
         let started = Instant::now();
+        let deadline = started + limit;
         // The name is an `Arc`: shared, not copied.
         self.whose = Some(label.application.clone());
-        let Some(connection) = self.connection.as_mut() else {
-            return Err(Cause::Connection);
+        // A transaction takes a read admission through its identity
+        // attachment and registers its read-only transaction key before
+        // releasing it, so a rotation that acquires the exclusive gate sees
+        // every open read-only transaction (ADR 0053).
+        let lease = match &self.pool.keys {
+            Some(keys) => match keys.read_lease(deadline).await {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    self.connection = None;
+                    let (message, cause) = match error {
+                        LeaseError::Stale => (
+                            "the own database's keys are being reconciled",
+                            Cause::Server(None),
+                        ),
+                        LeaseError::Unavailable => {
+                            ("the own database's keys are not known", Cause::Server(None))
+                        }
+                        LeaseError::TimedOut => (
+                            "the own database's keys were not free in time",
+                            Cause::TimedOut(limit),
+                        ),
+                        LeaseError::Busy => (
+                            "the own database's keys have too many waiting admissions",
+                            Cause::Server(None),
+                        ),
+                    };
+                    self.pool.report(message);
+                    return Err(cause);
+                }
+            },
+            None => None,
         };
-        let was_reused = self.stage == Stage::Reused;
-        self.stage = Stage::Begun;
-        // A stale checkout gets one replacement within the original begin
-        // deadline, including the time to connect and authenticate.
-        let deadline = started + limit;
-        let mut began = connection.begin_transaction(&begin, deadline).await;
-        if matches!(began, Err(Exchange::Stale | Exchange::Shutdown)) && was_reused {
-            self.connection = None;
-            let mut fresh = tokio::time::timeout_at(deadline, self.pool.open_or_cause())
-                .await
-                .map_err(|_| Cause::TimedOut(limit))??;
-            began = fresh.begin_transaction(&begin, deadline).await;
-            self.connection = Some(fresh);
-        }
+        let began = {
+            let begin = wire::Begin {
+                level: self.level,
+                isolation,
+                label,
+                key: lease.as_ref().map(IdentityKeyLease::key),
+            };
+            let Some(connection) = self.connection.as_mut() else {
+                return Err(Cause::Connection);
+            };
+            let was_reused = self.stage == Stage::Reused;
+            self.stage = Stage::Begun;
+            // A stale checkout gets one replacement within the original begin
+            // deadline, including the time to connect and authenticate.
+            let mut began = connection.begin_transaction(&begin, deadline).await;
+            if matches!(began, Err(Exchange::Stale | Exchange::Shutdown)) && was_reused {
+                self.connection = None;
+                let mut fresh = tokio::time::timeout_at(deadline, self.pool.open_or_cause())
+                    .await
+                    .map_err(|_| Cause::TimedOut(limit))??;
+                began = fresh.begin_transaction(&begin, deadline).await;
+                self.connection = Some(fresh);
+            }
+            began
+        };
         match began {
-            Ok(()) => Ok(started.elapsed()),
+            Ok(transaction_key) => {
+                if self.level == Level::Read
+                    && let Some(keys) = &self.pool.keys
+                    && let Some(transaction_key) = transaction_key
+                {
+                    self.read_transaction = Some(keys.register_read_transaction(transaction_key));
+                }
+                drop(lease);
+                Ok(started.elapsed())
+            }
             Err(exchange) => {
                 self.connection = None;
+                self.read_transaction = None;
                 self.pool.report("a transaction could not be begun");
                 Err(match exchange {
                     Exchange::TimedOut => Cause::TimedOut(limit),
@@ -1073,6 +1183,7 @@ impl Held<'_> {
     /// whose statement ran but whose answer cannot be given.
     pub fn close(&mut self) {
         self.connection = None;
+        self.read_transaction = None;
     }
 
     /// Whether the transaction is still open on its connection.
@@ -1154,6 +1265,7 @@ impl Held<'_> {
         let run = match ran {
             Ok(run) => run,
             Err(reason) => {
+                self.read_transaction = None;
                 if let Some(connection) = self.connection.take() {
                     self.pool
                         .halt(connection, reason, self.whose.as_ref())
@@ -1175,6 +1287,7 @@ impl Held<'_> {
             };
         } else {
             self.connection = None;
+            self.read_transaction = None;
             if let Some(stuck) = run.stuck {
                 self.pool.end_from_outside(stuck, self.whose.as_ref()).await;
             }
@@ -1187,10 +1300,11 @@ impl Held<'_> {
         })
     }
 
-    /// Ends the transaction: `COMMIT` for [`Finish::Commit`], else `ROLLBACK`, with
-    /// `DISCARD ALL`, within the grace period. The connection goes back to
-    /// its pool only if both were answered without error and it is idle;
-    /// otherwise it is closed. A `COMMIT` Postgres refused is its failure.
+    /// Ends the transaction: `COMMIT` for [`Finish::Commit`], else `ROLLBACK`,
+    /// with the session reset, within the grace period. The connection goes
+    /// back to its pool only if both were answered without error and it is
+    /// idle; otherwise it is closed. A `COMMIT` Postgres refused is its
+    /// failure.
     pub async fn finish(mut self, finish: Finish) -> Result<(), Failure> {
         let Some(mut connection) = self.connection.take() else {
             return Err(Failure::Unavailable);
@@ -1198,12 +1312,13 @@ impl Held<'_> {
         // A read-write transaction on an own database is committed only
         // after the check (blackbox/CONTRACT.md, "What a migration leaves
         // behind").
-        let checking = if self.pool.key.is_some() && self.level == Level::Write {
+        let checking = if self.pool.keys.is_some() && self.level == Level::Write {
             wire::Checking::Checked
         } else {
             wire::Checking::Unchecked
         };
         let ended = connection.end_transaction(finish, checking, GRACE).await;
+        self.read_transaction = None;
         if ended.left == wire::Left::Reusable {
             self.pool.give_back(connection);
         }
@@ -1215,6 +1330,7 @@ impl Held<'_> {
     /// back, and closes the connection; if it did not come back, it is
     /// ended from outside.
     pub async fn halt(mut self, reason: Cancelled) {
+        self.read_transaction = None;
         let Some(connection) = self.connection.take() else {
             return;
         };
@@ -1363,7 +1479,7 @@ fn probe_failure(error: WireError) -> ProbeFailure {
 /// Connects as `target` and closes: the check of a write login, which is
 /// asked nothing. The socket is read only by the wire's bounded parser.
 pub async fn reach(target: &Target, limit: Duration) -> Result<(), ProbeFailure> {
-    Connection::open(target, limit)
+    Connection::open(target, limit, Reset::DiscardAll)
         .await
         .map(|_| ())
         .map_err(probe_failure)
@@ -1389,7 +1505,7 @@ pub async fn probe(
         statement,
         ..RunLimits::of(LimitSet::DEFAULTS)
     };
-    let mut connection = Connection::open(target, connect)
+    let mut connection = Connection::open(target, connect, Reset::DiscardAll)
         .await
         .map_err(probe_failure)?;
     // The probe's time runs from when the login connected, and is one time
@@ -1430,7 +1546,7 @@ pub async fn probe(
         )
         .await;
     // A read-only transaction ends with ROLLBACK, and the connection is
-    // dropped: nothing is kept, so no DISCARD ALL is needed.
+    // dropped: nothing is kept, so no session reset is needed.
     let _ended = tokio::time::timeout(remaining(), connection.simple("ROLLBACK")).await;
     run.result.map_err(|_| ProbeFailure::Incomplete)
 }

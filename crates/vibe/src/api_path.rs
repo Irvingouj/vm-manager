@@ -60,6 +60,7 @@ words! {
         Restore => "/v1/admin/applications/{name}/restore",
         Disable => "/v1/applications/{name}/disable",
         Enable => "/v1/applications/{name}/enable",
+        RotateHistory => "/v1/applications/{name}/history-keys/rotate",
         AdminApplications => "/v1/admin/applications",
         AdminResources => "/v1/admin/resources",
         AdminResource => "/v1/admin/resources/{name}",
@@ -175,6 +176,15 @@ pub(crate) enum ApiPath<'a> {
     Restore(&'a str),
     Disable(&'a str),
     Enable(&'a str),
+    /// Rotates an Application's Change history identity keys.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the tool has no command for rotating history keys; the tests pin the path"
+        )
+    )]
+    RotateHistory(&'a str),
     AdminApplications,
     AdminResources,
     AdminResource(&'a str),
@@ -249,6 +259,7 @@ impl ApiPath<'_> {
             Self::Restore(_) => ApiPattern::Restore,
             Self::Disable(_) => ApiPattern::Disable,
             Self::Enable(_) => ApiPattern::Enable,
+            Self::RotateHistory(_) => ApiPattern::RotateHistory,
             Self::AdminApplications => ApiPattern::AdminApplications,
             Self::AdminResources => ApiPattern::AdminResources,
             Self::AdminResource(_) => ApiPattern::AdminResource,
@@ -338,6 +349,7 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Restore(a)
             | Self::Disable(a)
             | Self::Enable(a)
+            | Self::RotateHistory(a)
             | Self::AdminResource(a)
             | Self::Resource(a)
             | Self::Access(a)
@@ -574,6 +586,7 @@ mod tests {
             ApiPath::Disable(name),
             ApiPath::Enable(name),
             ApiPath::Restore(name),
+            ApiPath::RotateHistory(name),
             ApiPath::AdminApplications,
             ApiPath::AdminDrift,
             ApiPath::AdminResources,

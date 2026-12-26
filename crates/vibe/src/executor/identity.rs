@@ -16,7 +16,13 @@
 //! by the identity itself. What the log can show of it, sent again in any
 //! other transaction, has the wrong tag there.
 
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::application_name::ApplicationName;
 use crate::hidden::{Hidden, HiddenKey, HiddenText};
@@ -24,6 +30,10 @@ use crate::user::UserId;
 
 /// The length of each of the two keys, in bytes.
 const KEY_LENGTH: usize = 32;
+
+/// The most exclusive key admissions one own database may hold waiting at
+/// once. Read admissions wait behind them without joining this bound.
+const MAX_EXCLUSIVE_WAITERS: usize = 64;
 
 words! {
     /// Who acts, as the identity names it (`vm.ctx`'s `actor`) and, for the
@@ -110,6 +120,375 @@ impl IdentityKey {
             .finalize();
         crate::hex::encode(&tag)
     }
+}
+
+/// The current key pair and generation of one own database, as the host
+/// holds them in memory. No `Display`; its `Debug` shows nothing of the keys.
+#[derive(Debug)]
+pub struct IdentityKeyState {
+    key: IdentityKey,
+    generation: u64,
+}
+
+impl IdentityKeyState {
+    /// The pair read from, or made by a rotation in, `vm.keys`.
+    pub fn new(key: IdentityKey, generation: u64) -> Self {
+        Self { key, generation }
+    }
+
+    /// The key pair operations attach with.
+    pub fn key(&self) -> &IdentityKey {
+        &self.key
+    }
+
+    /// The generation the pair was made at.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// One own database's current keys and generation, shared by its runtime
+/// pool and its migrations. Admission permits, not a lock held across an
+/// await, allow reads while a rotation waits for them and an exclusive
+/// owner afterwards (ADR 0053). No key is copied: a lease holds an `Arc` of
+/// the current pair.
+#[derive(Debug)]
+pub struct IdentityKeys {
+    state: Mutex<KeysState>,
+    changed: watch::Sender<u64>,
+}
+
+impl Default for IdentityKeys {
+    fn default() -> Self {
+        let (changed, _) = watch::channel(0_u64);
+        Self {
+            state: Mutex::new(KeysState::default()),
+            changed,
+        }
+    }
+}
+
+impl IdentityKeys {
+    /// No keys read or rotated yet in this program's run.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the held keys may be behind a rotation whose outcome is not
+    /// known yet.
+    pub fn is_stale(&self) -> bool {
+        self.state.lock().freshness == Freshness::Stale
+    }
+
+    /// Whether a current key pair is held and not stale.
+    pub fn has_fresh_keys(&self) -> bool {
+        let state = self.state.lock();
+        state.current.is_some() && state.freshness == Freshness::Fresh
+    }
+
+    /// Whether a previous audit drain stopped with unemitted rotation rows
+    /// still to deliver.
+    pub fn has_pending_audit(&self) -> bool {
+        self.state.lock().audit == AuditMore::More
+    }
+
+    /// An `Arc` snapshot of the transaction keys of the open read-only
+    /// transactions registered with the host, to carry into the retired
+    /// pair of a rotation. At most 80 are registered for one own database:
+    /// at most 16 explicit transactions across the program
+    /// (`gateway::accounting::TRANSACTIONS_AT_ONCE`) and at most 64 history
+    /// reads from one Application's operations share. Each entry is
+    /// removed when its transaction ends, closes or is dropped; only the
+    /// reference count is copied into the snapshot, not the key text.
+    pub fn read_transactions(&self) -> Vec<Arc<str>> {
+        self.state
+            .lock()
+            .read_only_transactions
+            .iter()
+            .map(Arc::clone)
+            .collect()
+    }
+
+    /// Registers a read-only transaction's key until the returned token is
+    /// dropped at the end of that transaction. At most 80 keys are held for
+    /// one own database (16 explicit transactions plus 64 history reads);
+    /// the set stores one shared `Arc<str>` per registration and this path
+    /// copies no text bytes.
+    pub fn register_read_transaction(self: &Arc<Self>, transaction: String) -> ReadTransaction {
+        let transaction: Arc<str> = Arc::from(transaction);
+        {
+            let mut state = self.state.lock();
+            state
+                .read_only_transactions
+                .insert(Arc::clone(&transaction));
+            self.notify_locked();
+        }
+        ReadTransaction {
+            keys: Arc::clone(self),
+            transaction,
+        }
+    }
+
+    /// A read admission: waits while an exclusive owner holds the gate or
+    /// another exclusive owner is waiting, then takes one `Arc` of the
+    /// current pair and holds a reader count until the lease is dropped.
+    /// Cancelling a wait leaves no state changed.
+    pub async fn read_lease(
+        self: &Arc<Self>,
+        deadline: Instant,
+    ) -> Result<IdentityKeyLease, LeaseError> {
+        loop {
+            let mut changed = {
+                let mut state = self.state.lock();
+                let blocked = state.gate == Gate::Exclusive || !state.exclusive_waiters.is_empty();
+                if !blocked {
+                    if state.freshness == Freshness::Stale {
+                        return Err(LeaseError::Stale);
+                    }
+                    let Some(current) = state.current.as_ref() else {
+                        return Err(LeaseError::Unavailable);
+                    };
+                    let current = Arc::clone(current);
+                    state.readers = state.readers.saturating_add(1);
+                    return Ok(IdentityKeyLease {
+                        keys: Arc::clone(self),
+                        state: current,
+                    });
+                }
+                self.changed.subscribe()
+            };
+            match tokio::time::timeout_at(deadline, changed.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err(LeaseError::Unavailable),
+                Err(_) => return Err(LeaseError::TimedOut),
+            }
+        }
+    }
+
+    /// An exclusive admission: waits in FIFO order for all read leases and
+    /// any earlier exclusive owner to finish. While it waits, new read
+    /// leases wait too, so it cannot be starved. At most
+    /// [`MAX_EXCLUSIVE_WAITERS`] exclusive admissions wait per own database;
+    /// one past that is refused at once without changing any state.
+    /// Dropping the owner releases the gate and wakes waiters; it never
+    /// clears `stale`.
+    pub async fn exclusive(
+        self: &Arc<Self>,
+        deadline: Instant,
+    ) -> Result<ExclusiveKeys, LeaseError> {
+        let id = {
+            let mut state = self.state.lock();
+            if state.exclusive_waiters.len() >= MAX_EXCLUSIVE_WAITERS {
+                return Err(LeaseError::Busy);
+            }
+            let id = state.next_waiter;
+            state.next_waiter = state.next_waiter.wrapping_add(1);
+            state.exclusive_waiters.push_back(id);
+            self.notify_locked();
+            id
+        };
+        let mut pending = PendingExclusive {
+            keys: Arc::clone(self),
+            id: Some(id),
+        };
+        loop {
+            let mut changed = {
+                let mut state = self.state.lock();
+                if state.gate == Gate::Open
+                    && state.readers == 0
+                    && state.exclusive_waiters.front() == Some(&id)
+                {
+                    state.exclusive_waiters.pop_front();
+                    state.gate = Gate::Exclusive;
+                    pending.id = None;
+                    self.notify_locked();
+                    drop(state);
+                    return Ok(ExclusiveKeys {
+                        keys: Arc::clone(self),
+                    });
+                }
+                self.changed.subscribe()
+            };
+            match tokio::time::timeout_at(deadline, changed.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err(LeaseError::Unavailable),
+                Err(_) => return Err(LeaseError::TimedOut),
+            }
+        }
+    }
+
+    /// Wakes waiters after a state change; called while the state lock is
+    /// held so no subscription can miss it.
+    fn notify_locked(&self) {
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+}
+
+/// One short-locked state of [`IdentityKeys`]. No lock is held across an
+/// await; waiters subscribe under the lock and wait on the watch channel.
+#[derive(Debug, Default)]
+struct KeysState {
+    current: Option<Arc<IdentityKeyState>>,
+    freshness: Freshness,
+    readers: usize,
+    gate: Gate,
+    exclusive_waiters: VecDeque<u64>,
+    next_waiter: u64,
+    read_only_transactions: BTreeSet<Arc<str>>,
+    audit: AuditMore,
+}
+
+impl KeysState {
+    fn release_reader(&mut self) {
+        self.readers = self.readers.saturating_sub(1);
+    }
+
+    fn release_gate(&mut self) {
+        self.gate = Gate::Open;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Freshness {
+    #[default]
+    Fresh,
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Gate {
+    #[default]
+    Open,
+    Exclusive,
+}
+
+/// A waiting exclusive admission's place in the FIFO queue; dropping it
+/// before acquisition removes the place and wakes the queue.
+struct PendingExclusive {
+    keys: Arc<IdentityKeys>,
+    id: Option<u64>,
+}
+
+impl Drop for PendingExclusive {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let mut state = self.keys.state.lock();
+        if let Some(position) = state
+            .exclusive_waiters
+            .iter()
+            .position(|waiting| *waiting == id)
+        {
+            state.exclusive_waiters.remove(position);
+            self.keys.notify_locked();
+        }
+    }
+}
+
+/// A held read admission. While it lives, no exclusive owner can acquire;
+/// dropping it releases the reader count and wakes an exclusive waiter.
+pub struct IdentityKeyLease {
+    keys: Arc<IdentityKeys>,
+    state: Arc<IdentityKeyState>,
+}
+
+impl IdentityKeyLease {
+    /// The key pair this admission may use.
+    pub fn key(&self) -> &IdentityKey {
+        self.state.key()
+    }
+
+    /// The generation this admission's pair was made at.
+    pub fn generation(&self) -> u64 {
+        self.state.generation()
+    }
+}
+
+impl Drop for IdentityKeyLease {
+    fn drop(&mut self) {
+        let mut state = self.keys.state.lock();
+        state.release_reader();
+        self.keys.notify_locked();
+    }
+}
+
+/// A held exclusive admission. It gates all reads until dropped; `mark_stale`
+/// records that a rotation may have changed the database, and `publish`
+/// makes a new pair fresh. Its drop only releases the gate.
+pub struct ExclusiveKeys {
+    keys: Arc<IdentityKeys>,
+}
+
+impl ExclusiveKeys {
+    /// Marks the shared keys stale before any database work.
+    pub fn mark_stale(&self) {
+        let mut state = self.keys.state.lock();
+        state.freshness = Freshness::Stale;
+        self.keys.notify_locked();
+    }
+
+    /// Publishes a new current pair, marks the shared keys fresh and records
+    /// whether a later turn still has rotation audits to drain.
+    pub fn publish(&self, state: IdentityKeyState, audit: AuditMore) {
+        let mut held = self.keys.state.lock();
+        held.current = Some(Arc::new(state));
+        held.freshness = Freshness::Fresh;
+        held.audit = audit;
+        self.keys.notify_locked();
+    }
+}
+
+/// Whether a drain turn stopped with more rotation audits left for a later
+/// turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuditMore {
+    #[default]
+    Done,
+    More,
+}
+
+impl Drop for ExclusiveKeys {
+    fn drop(&mut self) {
+        let mut state = self.keys.state.lock();
+        state.release_gate();
+        self.keys.notify_locked();
+    }
+}
+
+/// A read-only transaction's registration in [`IdentityKeys`], removed when
+/// the transaction ends or the held connection is dropped.
+pub struct ReadTransaction {
+    keys: Arc<IdentityKeys>,
+    transaction: Arc<str>,
+}
+
+impl Drop for ReadTransaction {
+    fn drop(&mut self) {
+        let mut state = self.keys.state.lock();
+        state
+            .read_only_transactions
+            .remove(self.transaction.as_ref());
+        self.keys.notify_locked();
+    }
+}
+
+/// Why an admission could not be had within its deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LeaseError {
+    /// The held keys are stale and need reconciliation before use.
+    #[error("the own database's keys are stale")]
+    Stale,
+    /// No current key pair is held.
+    #[error("the own database's keys are not known")]
+    Unavailable,
+    /// The deadline passed while waiting for the gate.
+    #[error("the own database's keys were not free in time")]
+    TimedOut,
+    /// The queue of waiting exclusive admissions is full.
+    #[error("too many exclusive key admissions are waiting")]
+    Busy,
 }
 
 /// From [`IdentityKey::rewrite_token`]. No `Display`; its `Debug` shows
@@ -299,22 +678,105 @@ mod tests {
         }
     }
 
-    /// The expression the test above runs is the schema's: both functions
-    /// write it, with their own domain word.
+    /// The expression the test above runs is the schema's, and each
+    /// verification call looks up the transaction key once: `vm.attached()`
+    /// computes it into a call-local `v_key` and uses that for every hash
+    /// and retired-key comparison, while `vm.rewrite_who()` keeps its own
+    /// rewrite expression.
     #[test]
     fn the_schema_writes_the_expression_the_sql_test_runs() {
         let schema = include_str!("../own_db_schema.sql");
-        let expression = |domain: &str, who: &str| {
+        let function_body = move |declaration: &str| -> &'static str {
+            let (_, rest) = schema
+                .split_once(declaration)
+                .unwrap_or_else(|| panic!("the schema has no declaration {declaration:?}"));
+            let (_, body) = rest
+                .split_once("AS $f$")
+                .unwrap_or_else(|| panic!("{declaration} has no AS $f$ body"));
+            let (body, _) = body
+                .split_once("$f$;")
+                .unwrap_or_else(|| panic!("{declaration} has no closing $f$;"));
+            body
+        };
+        let squeezed = |text: &str| -> String { text.split_whitespace().collect() };
+        let expression = |domain: &str, key: &str, who: &str| {
             format!(
-                "pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to('{domain}' || pg_catalog.chr(10) || vm.transaction_key() || pg_catalog.chr(10) || {who}, 'UTF8'))), 'hex')"
+                "pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to('{domain}' || pg_catalog.chr(10) || {key} || pg_catalog.chr(10) || {who}, 'UTF8'))), 'hex')"
             )
         };
-        for (domain, who) in [("vm.ctx v1", "v_identity"), ("vm.rewrite v1", "v_who")] {
-            // Compared without any white space: the schema breaks its lines.
-            let squeezed: String = schema.split_whitespace().collect();
-            let wanted: String = expression(domain, who).split_whitespace().collect();
-            assert!(squeezed.contains(&wanted), "{domain}");
-        }
+
+        let attached = function_body("CREATE OR REPLACE FUNCTION vm.attached() RETURNS jsonb");
+        let (_, after_declare) = attached
+            .split_once("DECLARE")
+            .unwrap_or_else(|| panic!("vm.attached() has no DECLARE block:\n{attached}"));
+        let (declarations, _) = after_declare
+            .split_once("BEGIN")
+            .unwrap_or_else(|| panic!("vm.attached() has no BEGIN after DECLARE:\n{attached}"));
+        let declarations = squeezed(declarations);
+        let declares_v_key = declarations
+            .split(';')
+            .any(|declaration| declaration == "v_keytext");
+        assert!(
+            declares_v_key,
+            "One transaction-key lookup per verification call: vm.attached() must declare the call-local `v_key text;` in DECLARE, got {declarations:?}:\n{attached}"
+        );
+
+        let squeezed_attached = squeezed(attached);
+        let calls = squeezed_attached.matches("vm.transaction_key()").count();
+        assert_eq!(
+            calls, 1,
+            "One transaction-key lookup per verification call: vm.attached() must call vm.transaction_key() exactly once, found {calls}:\n{attached}"
+        );
+        let assignment = "v_key:=vm.transaction_key();";
+        let assignment_at = squeezed_attached.find(assignment).unwrap_or_else(|| panic!(
+            "One transaction-key lookup per verification call: vm.attached() must assign `v_key := vm.transaction_key();`:\n{attached}"
+        ));
+        assert_eq!(
+            squeezed_attached.matches("v_key:=").count(),
+            1,
+            "One transaction-key lookup per verification call: vm.attached() must assign v_key once:\n{attached}"
+        );
+        let call_at = squeezed_attached
+            .find("vm.transaction_key()")
+            .unwrap_or_else(|| panic!("the sole call disappeared:\n{attached}"));
+        assert_eq!(
+            call_at,
+            assignment_at + "v_key:=".len(),
+            "One transaction-key lookup per verification call: the sole vm.transaction_key() call in vm.attached() must be the right-hand side of `v_key := vm.transaction_key();`:\n{attached}"
+        );
+        let attached_hash = squeezed(&expression("vm.ctx v1", "v_key", "v_identity"));
+        assert!(
+            squeezed_attached.contains(&attached_hash),
+            "One transaction-key lookup per verification call: vm.attached()'s tag formula must use the call-local v_key, expected `{attached_hash}` in:\n{attached}"
+        );
+        assert!(
+            squeezed_attached.contains("v_key=ANY(h.read_only_transactions)"),
+            "One transaction-key lookup per verification call: vm.attached()'s read-only retired-key membership must use `v_key = ANY(h.read_only_transactions)`:\n{attached}"
+        );
+        let retained_hash_uses = squeezed_attached
+            .matches("||v_key||pg_catalog.chr(10)||v_identity")
+            .count();
+        assert!(
+            retained_hash_uses >= 3,
+            "One transaction-key lookup per verification call: vm.attached() must use v_key in the current and both retained-key tag hashes (found {retained_hash_uses} uses):\n{attached}"
+        );
+
+        let rewrite_who =
+            function_body("CREATE OR REPLACE FUNCTION vm.rewrite_who(p_token text) RETURNS jsonb");
+        let squeezed_rewrite = squeezed(rewrite_who);
+        let rewrite_hash = squeezed(&expression(
+            "vm.rewrite v1",
+            "vm.transaction_key()",
+            "v_who",
+        ));
+        assert!(
+            squeezed_rewrite.contains(&rewrite_hash),
+            "vm.rewrite_who() must keep the rewrite tag formula with vm.transaction_key() and v_who, expected `{rewrite_hash}` in:\n{rewrite_who}"
+        );
+        assert!(
+            !squeezed_rewrite.contains("v_key"),
+            "vm.rewrite_who() must keep using vm.transaction_key() itself, not vm.attached()'s v_key:\n{rewrite_who}"
+        );
     }
 
     #[test]

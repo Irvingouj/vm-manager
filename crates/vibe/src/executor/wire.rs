@@ -57,6 +57,20 @@ const READ_CHUNK: usize = 64 * 1024;
 const CHECKED_COMMIT: &str =
     "SET CONSTRAINTS ALL IMMEDIATE; CLOSE ALL; SELECT vm.before_commit(); COMMIT";
 
+/// What clears an own database's runtime session before its connection
+/// returns to the pool. It is the sequence of `DISCARD ALL` except
+/// `DISCARD PLANS`: settings and search path, temp tables, prepared
+/// statements, cursors, session advisory locks, `LISTEN` and any role change
+/// still go, while cached function plans stay. Shared Resource pools send
+/// `DISCARD ALL`, which clears every cached plan too.
+///
+/// `DISCARD ALL` makes the next transaction re-plan every statement of
+/// `vm.attached()` and its helpers (the first single-row verification);
+/// schema changes still invalidate plans through Postgres's shared cache.
+const RESET_SESSION: &str = "SET SESSION AUTHORIZATION DEFAULT; \
+     RESET ALL; DEALLOCATE ALL; CLOSE ALL; UNLISTEN *; \
+     SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+
 /// What went wrong with a connection. A kind only: it carries nothing of
 /// the connection, so it can be logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -273,8 +287,20 @@ pub(super) enum Heard {
     Something,
 }
 
+/// What a connection sends after ending a transaction before it may return
+/// to its pool. Shared Resource pools discard every cached plan; an own
+/// database's runtime pool keeps cached function plans and clears its
+/// session state selectively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reset {
+    DiscardAll,
+    KeepFunctionPlans,
+}
+
 pub(super) struct Connection {
     stream: TcpStream,
+    /// The pool's session reset strategy for when a transaction ends.
+    reset: Reset,
     /// Bytes read and not yet taken as a message. At most one message under
     /// its limit plus one [`READ_CHUNK`]: more is read only when the
     /// message at its front is incomplete.
@@ -290,14 +316,18 @@ pub(super) struct Connection {
 
 impl Connection {
     /// Connects and logs in, within `limit`.
-    pub(super) async fn open(target: &Target, limit: Duration) -> Result<Self, WireError> {
-        timeout(limit, Self::open_now(target))
+    pub(super) async fn open(
+        target: &Target,
+        limit: Duration,
+        reset: Reset,
+    ) -> Result<Self, WireError> {
+        timeout(limit, Self::open_now(target, reset))
             .await
             .map_err(|_| WireError::TimedOut)?
     }
 
     /// The pool supplies the outer deadline when a login can be repaired.
-    pub(super) async fn open_now(target: &Target) -> Result<Self, WireError> {
+    pub(super) async fn open_now(target: &Target, reset: Reset) -> Result<Self, WireError> {
         let stream = TcpStream::connect((target.host.as_str(), target.port))
             .await
             .map_err(io)?;
@@ -305,6 +335,7 @@ impl Connection {
         let peer = stream.peer_addr().map_err(io)?;
         let mut connection = Self {
             stream,
+            reset,
             buffer: BytesMut::with_capacity(READ_CHUNK),
             skip: 0,
             peer,
@@ -461,9 +492,10 @@ impl Connection {
     /// part fails, the Application's statement is skipped. Then, when the
     /// statement ended on its own, the transaction is ended, `COMMIT` if
     /// the statement succeeded and `ROLLBACK` if it failed, together with
-    /// `DISCARD ALL`; the connection is reusable only if both were answered
-    /// without error and it is idle again. A `COMMIT` that fails turns the
-    /// answer into that failure.
+    /// the pool's reset (`DISCARD ALL` for a shared Resource, or
+    /// [`RESET_SESSION`] for an own database); the connection is reusable
+    /// only if both were answered without error and it is idle again. A
+    /// `COMMIT` that fails turns the answer into that failure.
     ///
     /// The limits of `limits` are kept here: rows and bytes are counted as
     /// the result arrives; the statement has `limits.statement` from when
@@ -676,10 +708,10 @@ impl Connection {
         &mut self,
         begin: &Begin<'_>,
         deadline: Instant,
-    ) -> Result<(), Exchange> {
+    ) -> Result<Option<String>, Exchange> {
         let exchange = async {
             let mut out = BytesMut::new();
-            let answered = match (begin.key, begin.label.actor) {
+            let attached = match (begin.key, begin.label.actor) {
                 (Some(key), Some(actor)) => {
                     let transaction_key = self
                         .transaction_key(begin.level, begin.isolation, begin.label)
@@ -696,14 +728,15 @@ impl Connection {
                     let ctx = key.attach(&transaction_key, &who);
                     encode_host(HOST_ATTACH, &[ctx.as_str()], &mut out)
                         .map_err(|_| Exchange::Failed)?;
-                    true
+                    Some(transaction_key)
                 }
                 _ => {
                     encode_labelled_begin(begin.level, begin.isolation, begin.label, &mut out)
                         .map_err(|_| Exchange::Failed)?;
-                    false
+                    None
                 }
             };
+            let answered = attached.is_some();
             frontend::sync(&mut out);
             self.send(&mut out).await.map_err(|_| {
                 if answered {
@@ -720,7 +753,7 @@ impl Connection {
                 })
                 .await?
             {
-                b'T' => Ok(()),
+                b'T' => Ok(attached),
                 _ => Err(Exchange::Failed),
             }
         };
@@ -950,14 +983,16 @@ impl Connection {
         }
     }
 
-    /// `COMMIT` (or `ROLLBACK`) and `DISCARD ALL`, sent together, within
-    /// `limit`. Answers how the transaction ended (a `COMMIT` Postgres
-    /// refused is its failure; no answer is unavailable), and whether the
-    /// connection is shown clean: everything answered, nothing after the
-    /// ending with an error, and idle outside any transaction at the end.
-    /// `DISCARD ALL` ends what a session can hold: settings and the search
-    /// path, temporary tables, prepared statements, cursors (`WITH HOLD`
-    /// too), session advisory locks, `LISTEN`, and any change of role.
+    /// `COMMIT` (or `ROLLBACK`) and the connection's reset, sent together,
+    /// within `limit`. Answers how the transaction ended (a `COMMIT`
+    /// Postgres refused is its failure; no answer is unavailable), and
+    /// whether the connection is shown clean: everything answered, nothing
+    /// after the ending with an error, and idle outside any transaction at
+    /// the end. A shared Resource connection sends `DISCARD ALL`; an own
+    /// database's runtime connection sends [`RESET_SESSION`], which ends
+    /// settings and the search path, temporary tables, prepared statements,
+    /// cursors (`WITH HOLD` too), session advisory locks, `LISTEN`, and any
+    /// change of role while keeping cached function plans.
     ///
     /// `checked` (a read-write transaction on an own database,
     /// blackbox/CONTRACT.md, "What a migration leaves behind"): the commit
@@ -972,10 +1007,19 @@ impl Connection {
     ) -> TransactionEnded {
         let checked = checking.is_checked();
         let mut out = BytesMut::new();
-        let queries: &[&str] = match (finish, checking) {
-            (Finish::Commit, Checking::Checked) => &[CHECKED_COMMIT, "ROLLBACK", "DISCARD ALL"],
-            (Finish::Commit, Checking::Unchecked) => &["COMMIT", "DISCARD ALL"],
-            (Finish::Rollback, _) => &["ROLLBACK", "DISCARD ALL"],
+        let queries: &[&str] = match (finish, checking, self.reset) {
+            (Finish::Commit, Checking::Checked, Reset::KeepFunctionPlans) => {
+                &[CHECKED_COMMIT, "ROLLBACK", RESET_SESSION]
+            }
+            (Finish::Commit, Checking::Checked, Reset::DiscardAll) => {
+                &[CHECKED_COMMIT, "ROLLBACK", "DISCARD ALL"]
+            }
+            (Finish::Commit, Checking::Unchecked, Reset::KeepFunctionPlans) => {
+                &["COMMIT", RESET_SESSION]
+            }
+            (Finish::Commit, Checking::Unchecked, Reset::DiscardAll) => &["COMMIT", "DISCARD ALL"],
+            (Finish::Rollback, _, Reset::KeepFunctionPlans) => &["ROLLBACK", RESET_SESSION],
+            (Finish::Rollback, _, Reset::DiscardAll) => &["ROLLBACK", "DISCARD ALL"],
         };
         for query in queries {
             if frontend::query(query, &mut out).is_err() {
@@ -1262,7 +1306,7 @@ fn first_text(body: &DataRowBody) -> Option<String> {
 ///
 /// Request ISO output here on every transaction. A startup parameter wins
 /// before Postgres applies the database's DateStyle, losing e.g. DMY. Here
-/// ISO alone keeps that order, including on reuse after DISCARD ALL.
+/// ISO alone keeps that order, including on reuse after [`RESET_SESSION`].
 const HOST_FIRST_STATEMENT: &str = "SELECT pg_catalog.set_config('DateStyle', 'ISO', true), \
      set_config('vm.user', $1, true), \
      set_config('vm.application', $2, true), set_config('vm.request', $3, true)";

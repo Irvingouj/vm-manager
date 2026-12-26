@@ -65,21 +65,28 @@ pub const FORM_FIVE: Earlier = Earlier {
 };
 
 /// Form 6: an earlier program whose ready databases are brought to the
-/// current form (form 9).
+/// current form (form 10).
 pub const FORM_SIX: Earlier = Earlier {
     commit: "cc772feae313a52f382f3899e0248a09df54e90e",
     package: "vibe",
 };
 
 /// Form 7: an earlier program whose ready databases are brought to the
-/// current form (form 9). It has no strict partition audit.
+/// current form (form 10). It has no strict partition audit.
 pub const FORM_SEVEN: Earlier = Earlier {
     commit: "33423fbd6581b2a5a057f7d6365c1724c3336d71",
     package: "vibe",
 };
 
+/// Form 9: an earlier program whose ready databases are brought to the
+/// current form (form 10). It has no key generations or retired-key history.
+pub const FORM_NINE: Earlier = Earlier {
+    commit: "eef9e91d612ac83c07ff26d7fe7b16fd0fb0d778",
+    package: "vibe",
+};
+
 /// The own database form this program brings a ready database to.
-pub const CURRENT_FORM: i32 = 9;
+pub const CURRENT_FORM: i32 = 10;
 
 /// These fixtures each have one ready own database.
 pub fn assert_form(db: &OwnDatabase, expected: i32) {

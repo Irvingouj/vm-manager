@@ -94,7 +94,10 @@ use crate::credentials::{
     NotServed, Password as WhichPassword, Vault, is_sealed_own_password, open_own_password,
     seal_own_password,
 };
-use crate::executor::{self, IdentityKey, Level, Levels, Password, Source, Target};
+use crate::executor::{
+    self, AuditMore, IdentityKey, IdentityKeyLease, IdentityKeyState, LeaseError, Level, Levels,
+    Password, Source, Target,
+};
 use crate::hidden::HiddenText;
 use crate::log;
 use crate::platform_db::{
@@ -124,8 +127,10 @@ pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 
 /// The form of the platform's part of an own database this program brings
-/// every one to: 9 pairs partitioned table updates from the row trigger
-/// and refuses moves between partitions as `VM007`; 8 added the
+/// every one to: 10 adds key generations, transaction-id-ordered retired key
+/// history bounded to 8 pairs, and durable rotation audit; 9 pairs
+/// partitioned table updates from the row
+/// trigger and refuses moves between partitions as `VM007`; 8 added the
 /// partition-touch triggers and strict partition migration audit; 7 asks
 /// only whether a cast to json exists before checking its function in
 /// `vm.capture_guard()`; 6 preserves monitored structure across upgrades
@@ -133,14 +138,19 @@ pub(crate) use problem::{Mismatch, ProposedMigration, first_difference};
 /// (4 added reading a rewrite's rows; 2 kept the history in `vm.history`).
 /// Raise it whenever `own_db_schema.sql` or the roles change, so that
 /// every own database is brought to the new form at the next start.
-pub const FORM: i32 = 9;
+pub const FORM: i32 = 10;
+
+/// The form that added `vm.key_rotations` and the rotation functions
+/// (ADR 0053). A ready own database in an earlier form has no rotation
+/// records to drain; one in this form or later keeps the table.
+pub(super) const KEY_ROTATIONS_FORM: i32 = 10;
 
 /// The SHA-256 (hex) of `own_db_schema.sql` followed by [`vm_grants`] of two
 /// fixed names, as it was when [`FORM`] was last raised. A unit test holds
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "98fafa68a1a15f48398f2c6482db6720c4f582d20767a324d35ffa3e8c89da1f";
+const FORM_FINGERPRINT: &str = "d9ac39356fe6a9915d65dd4f6bf0f69ae7129aaf922de57af1e97b757f478b43";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,6 +217,19 @@ const MAX_IDENTIFIER: usize = crate::platform_db::IDENTIFIER_BYTES;
 /// The advisory lock every migration transaction, and every setting up of
 /// the platform's part, takes in its own database: "vmmigrat".
 const MIGRATIONS_LOCK: i64 = 0x766d_6d69_6772_6174;
+
+/// The longest a rotation of an own database's keys may take, waiting for an
+/// operation or a migration holding their read side included.
+const ROTATE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The longest a failed rotation's reconciliation with `vm.keys` and the
+/// pending key rotations may take.
+const RECONCILE_KEYS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most rotation audits one read selects, and the most reads one drain
+/// turn performs before leaving any remainder for a later turn.
+const ROTATION_AUDIT_BATCH: i64 = 16;
+const ROTATION_AUDIT_BATCHES_PER_TURN: usize = 4;
 
 /// The platform's schema `vm`, made sure of (idempotent).
 const PLATFORM_SCHEMA: &str = include_str!("../own_db_schema.sql");
@@ -281,13 +304,149 @@ SELECT x.s FROM (
                                            WHERE c.oid = t.typrelid AND c.relkind = 'c')))
 ) x ORDER BY x.o";
 
-/// The own database's keys, read as the platform's role.
-async fn read_key(client: &impl Prepared) -> Result<IdentityKey, Problem> {
+/// The own database's current keys and generation, read as the platform's
+/// role.
+async fn read_keys(client: &impl Prepared) -> Result<IdentityKeyState, Problem> {
     let row = client
-        .query_one("SELECT k1, k2 FROM vm.keys", &[])
+        .query_one("SELECT generation, k1, k2 FROM vm.keys", &[])
         .await
         .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
-    key_of(KeyParts::from_row(&row).map_err(|_| Problem::internal(steps::KEYS))?)
+    key_state_of(KeyParts::from_row(&row).map_err(|_| Problem::internal(steps::KEYS))?)
+}
+
+/// Replaces the current pair with a fresh one made inside the own database,
+/// retiring the previous pair with the open read-only transaction keys,
+/// recording the durable audit and answering the new pair and generation.
+/// Runs in its own transaction and parses the answer only after its commit.
+async fn rotate_on(
+    client: &mut Client,
+    by: &str,
+    readers: &[Arc<str>],
+) -> Result<IdentityKeyState, Problem> {
+    let transaction = client
+        .transaction()
+        .await
+        .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
+    let readers_text: Vec<&str> = readers.iter().map(AsRef::as_ref).collect();
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&by, &readers_text];
+    let row = transaction
+        .query_one(
+            "SELECT generation, k1, k2 FROM vm.rotate_keys($1, $2)",
+            &params,
+        )
+        .await
+        .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
+    key_state_of(KeyParts::from_row(&row).map_err(|_| Problem::internal(steps::ROTATE_KEYS))?)
+}
+
+/// Prunes retired key pairs no active transaction can need, as the platform
+/// role.
+async fn prune_keys(client: &impl Prepared) -> Result<(), Problem> {
+    client
+        .query_one("SELECT vm.prune_key_history() AS pruned", &[])
+        .await
+        .map(|_| ())
+        .map_err(|e| Problem::postgres(steps::KEYS, &e))
+}
+
+/// Whether another session still holds a row write lock on `vm.keys` in
+/// this database, as a rotation whose connection was lost or timed out may.
+/// `pg_locks.relation` is a database-local OID, so the lock's database must
+/// be this one too.
+async fn rotation_in_progress(client: &impl Prepared) -> Result<bool, Problem> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1
+                  FROM pg_catalog.pg_locks l
+                 WHERE l.locktype = 'relation'
+                   AND l.relation = pg_catalog.to_regclass('vm.keys')
+                   AND l.database = (
+                       SELECT oid FROM pg_catalog.pg_database
+                        WHERE datname = pg_catalog.current_database()
+                   )
+                   AND l.pid <> pg_catalog.pg_backend_pid()
+                   AND l.mode IN ('RowShareLock', 'RowExclusiveLock')
+            ) AS pending",
+            &[],
+        )
+        .await
+        .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
+    row.try_get("pending")
+        .map_err(|_| Problem::internal(steps::KEYS))
+}
+
+/// One unemitted rotation audit row of `vm.key_rotations`.
+struct PendingRotation {
+    generation: i64,
+    by_user: String,
+}
+
+impl FromRow for PendingRotation {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            generation: row.try_get("generation")?,
+            by_user: row.try_get("by_user")?,
+        })
+    }
+}
+
+/// Writes the program log record of unemitted rotations in bounded batches,
+/// marking each row emitted only after its record was written. Answers
+/// whether a full turn may have left more rows for a later turn.
+async fn drain_pending_key_rotations(
+    application: &ApplicationName,
+    client: &impl Prepared,
+) -> Result<AuditMore, DbError> {
+    for _ in 0..ROTATION_AUDIT_BATCHES_PER_TURN {
+        let rows = client
+            .query(
+                "SELECT generation, by_user
+                   FROM vm.key_rotations
+                  WHERE NOT emitted
+                  ORDER BY generation
+                  LIMIT $1",
+                &[&ROTATION_AUDIT_BATCH],
+            )
+            .await?;
+        for row in &rows {
+            let PendingRotation {
+                generation,
+                by_user,
+            } = PendingRotation::from_row(row)
+                .map_err(|_| DbError::unexpected("a pending rotation audit row"))?;
+            let number = u64::try_from(generation)
+                .map_err(|_| DbError::unexpected("a pending rotation generation"))?;
+            log::report(&HistoryKeysRotated {
+                application: application.as_str(),
+                by: &by_user,
+                generation: number,
+            });
+            client
+                .execute(
+                    "UPDATE vm.key_rotations SET emitted = true WHERE generation = $1",
+                    &[&generation],
+                )
+                .await?;
+        }
+        if usize::try_from(ROTATION_AUDIT_BATCH).ok() != Some(rows.len()) {
+            return Ok(AuditMore::Done);
+        }
+    }
+    Ok(AuditMore::More)
+}
+
+/// The current keys read (or rotated to) together with whether audit rows
+/// remain for a later turn.
+struct KeysWithAudit {
+    state: IdentityKeyState,
+    audit: AuditMore,
 }
 
 /// An own database that is ready, with its sealed passwords as the columns
@@ -328,8 +487,9 @@ impl FromRow for StoredPassword {
     }
 }
 
-/// The two halves of an own database's identity key: `k1` and `k2`.
+/// The two halves of an own database's identity key and its generation.
 struct KeyParts {
+    generation: i64,
     k1: Vec<u8>,
     k2: Vec<u8>,
 }
@@ -339,15 +499,18 @@ impl FromRow for KeyParts {
 
     fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
+            generation: row.try_get("generation")?,
             k1: row.try_get("k1")?,
             k2: row.try_get("k2")?,
         })
     }
 }
 
-fn key_of(parts: KeyParts) -> Result<IdentityKey, Problem> {
-    let KeyParts { k1, k2 } = parts;
-    IdentityKey::from_parts(&k1, &k2).ok_or_else(|| Problem::internal(steps::KEYS))
+fn key_state_of(parts: KeyParts) -> Result<IdentityKeyState, Problem> {
+    let KeyParts { generation, k1, k2 } = parts;
+    let key = IdentityKey::from_parts(&k1, &k2).ok_or_else(|| Problem::internal(steps::KEYS))?;
+    let generation = u64::try_from(generation).map_err(|_| Problem::internal(steps::KEYS))?;
+    Ok(IdentityKeyState::new(key, generation))
 }
 
 /// The runtime pools held, with when each was last used.
@@ -722,18 +885,28 @@ impl OwnDatabases {
             let Some(KnownOwn { known, .. }) = self.known(&name) else {
                 continue;
             };
-            match Facts::from_row(row) {
+            let in_form = match Facts::from_row(row) {
                 Ok(facts) if !facts.earlier() && !facts.open() => {
                     known.in_form.store(true, Ordering::Release);
+                    true
                 }
-                _ => {
-                    if let Err(problem) = self.ensure_form(&name, &known).await {
+                _ => match self.ensure_form(&name, &known).await {
+                    Ok(()) => true,
+                    Err(problem) => {
                         log::report(&OwnDatabaseNotInForm {
                             application: name.as_str(),
                             problem: problem.step(),
                         });
+                        false
                     }
-                }
+                },
+            };
+            if in_form {
+                // Read keys, prune safely and drain one bounded turn of
+                // unrecorded rotation audit before serving; any remaining
+                // rows stay for later uses or starts, and an unreachable
+                // own database is read again at its next use.
+                let _synced = self.ensure_identity_keys(&name, &known).await;
             }
         }
     }
@@ -1001,7 +1174,7 @@ impl OwnDatabases {
             },
         };
         self.ensure_form(application, &known).await?;
-        let identity = self.identity_key(&known).await?;
+        self.ensure_identity_keys(application, &known).await?;
         self.compare_at_use(application, &known, level).await;
         if let Some(pool) = self.held(application) {
             return Ok(Some(pool));
@@ -1024,6 +1197,7 @@ impl OwnDatabases {
             names.runtime,
             Password::new(known.runtime_password.expose().to_owned()),
         );
+        let keys = Arc::clone(&known.keys);
         let pool = Arc::new(
             executor::Pool::new(
                 Source::OwnDatabase(ApplicationName::clone(&key)),
@@ -1032,7 +1206,7 @@ impl OwnDatabases {
                 self.limits.clone(),
                 Arc::clone(&self.current),
             )
-            .with_identity_key(identity)
+            .with_identity_keys(keys)
             .with_runtime_login(provision::RestoreLogin {
                 platform: Arc::clone(&self.platform),
                 deriving: Arc::clone(&self.deriving),
@@ -1070,18 +1244,151 @@ impl OwnDatabases {
         Some(Arc::clone(&held.pool))
     }
 
-    /// The own database's keys: as known, or read as its platform role.
-    async fn identity_key(&self, known: &Known) -> Result<Arc<IdentityKey>, Problem> {
-        if let Some(key) = known.key.get() {
-            return Ok(Arc::clone(key));
+    /// Reads the own database's current keys and generation, pruning safely
+    /// and draining one bounded turn of pending rotation audit, if this
+    /// program has not yet or its state is stale or audit remains; later
+    /// uses or starts continue any remaining audit turns.
+    async fn ensure_identity_keys(
+        &self,
+        application: &ApplicationName,
+        known: &Known,
+    ) -> Result<(), Problem> {
+        if known.keys.has_fresh_keys() && !known.keys.has_pending_audit() {
+            return Ok(());
+        }
+        self.reconcile_keys(application, known).await
+    }
+
+    /// A read admission on the own database's keys for a migration, after
+    /// reconciling stale keys if needed; the lease stays held through the
+    /// transaction.
+    async fn keys_for_use(
+        &self,
+        application: &ApplicationName,
+        known: &Known,
+        deadline: tokio::time::Instant,
+    ) -> Result<IdentityKeyLease, Problem> {
+        for attempt in 0..2 {
+            self.ensure_identity_keys(application, known).await?;
+            match known.keys.read_lease(deadline).await {
+                Ok(lease) => return Ok(lease),
+                Err(LeaseError::Stale | LeaseError::Unavailable) if attempt == 0 => {}
+                Err(_) => return Err(Problem::internal(steps::KEYS)),
+            }
+        }
+        Err(Problem::internal(steps::KEYS))
+    }
+
+    /// Rotates `application`'s own database keys online and answers the new
+    /// generation; `Ok(None)` when it has no own database known to this
+    /// program (blackbox/CONTRACT.md, "Rotating the Change history identity
+    /// keys"; ADR 0053). Takes the exclusive admission, marks the keys stale
+    /// before any database work, and publishes the new pair and generation
+    /// only after the commit and audit drain succeed.
+    pub async fn rotate_keys(
+        &self,
+        application: &ApplicationName,
+        by: &str,
+    ) -> Result<Option<u64>, Problem> {
+        let Some(KnownOwn { known, .. }) = self.known(application) else {
+            return if self.unusable(application).is_some() {
+                Err(Problem::NotServed)
+            } else {
+                Ok(None)
+            };
+        };
+        if !known.in_form.load(Ordering::Acquire) {
+            return Err(Problem::NotServed);
         }
         let names = self.names(known.number)?;
-        let read = Problem::within(steps::KEYS, SETUP_TIMEOUT, async {
-            let connection = self.connect_platform(&names, known).await?;
-            read_key(connection.client()).await
+        let deadline = tokio::time::Instant::now() + ROTATE_TIMEOUT;
+        let owner = match known.keys.exclusive(deadline).await {
+            Ok(owner) => owner,
+            Err(LeaseError::TimedOut) => {
+                return Err(Problem::timed_out(steps::ROTATE_KEYS, ROTATE_TIMEOUT));
+            }
+            Err(LeaseError::Busy) => return Err(Problem::internal(steps::ROTATE_KEYS)),
+            Err(_) => return Err(Problem::internal(steps::ROTATE_KEYS)),
+        };
+        owner.mark_stale();
+        let readers = known.keys.read_transactions();
+        let rotated = tokio::time::timeout_at(deadline, async {
+            let mut connection = self.connect_platform(&names, &known).await?;
+            let state = rotate_on(connection.client_mut(), by, &readers).await?;
+            let audit = drain_pending_key_rotations(application, connection.client())
+                .await
+                .map_err(|error| Problem::unavailable(steps::KEYS, &error))?;
+            Ok::<KeysWithAudit, Problem>(KeysWithAudit { state, audit })
         })
-        .await??;
-        Ok(Arc::clone(known.key.get_or_init(|| Arc::new(read))))
+        .await;
+        match rotated {
+            Ok(Ok(KeysWithAudit { state, audit })) => {
+                let generation = state.generation();
+                owner.publish(state, audit);
+                drop(owner);
+                Ok(Some(generation))
+            }
+            Ok(Err(problem)) => {
+                drop(owner);
+                let _reconciled = self.reconcile_keys(application, &known).await;
+                Err(problem)
+            }
+            Err(_) => {
+                drop(owner);
+                let _reconciled = self.reconcile_keys(application, &known).await;
+                Err(Problem::timed_out(steps::ROTATE_KEYS, ROTATE_TIMEOUT))
+            }
+        }
+    }
+
+    /// Reconciles the held keys and pending audit with `vm.keys` and
+    /// `vm.key_rotations`: takes the exclusive admission, checks freshness
+    /// again, marks stale before any database work, prunes safely, reads the
+    /// current pair and generation, drains one bounded turn of pending audit
+    /// and then publishes the pair and marks the state fresh while recording
+    /// whether later audit turns remain. Leaves stale state untouched when
+    /// another rotation still holds `vm.keys` or the own database cannot be
+    /// reached (ADR 0053).
+    async fn reconcile_keys(
+        &self,
+        application: &ApplicationName,
+        known: &Known,
+    ) -> Result<(), Problem> {
+        let deadline = tokio::time::Instant::now() + RECONCILE_KEYS_TIMEOUT;
+        let owner = match known.keys.exclusive(deadline).await {
+            Ok(owner) => owner,
+            Err(LeaseError::TimedOut) => {
+                return Err(Problem::timed_out(steps::KEYS, RECONCILE_KEYS_TIMEOUT));
+            }
+            Err(LeaseError::Busy) => return Err(Problem::internal(steps::KEYS)),
+            Err(_) => return Err(Problem::internal(steps::KEYS)),
+        };
+        if known.keys.has_fresh_keys() && !known.keys.has_pending_audit() {
+            return Ok(());
+        }
+        owner.mark_stale();
+        let names = self.names(known.number)?;
+        let reconciled = tokio::time::timeout_at(deadline, async {
+            let connection = self.connect_platform(&names, known).await?;
+            if rotation_in_progress(connection.client()).await? {
+                return Err(Problem::internal(steps::KEYS));
+            }
+            prune_keys(connection.client()).await?;
+            let state = read_keys(connection.client()).await?;
+            let audit = drain_pending_key_rotations(application, connection.client())
+                .await
+                .map_err(|error| Problem::unavailable(steps::KEYS, &error))?;
+            Ok::<KeysWithAudit, Problem>(KeysWithAudit { state, audit })
+        })
+        .await;
+        match reconciled {
+            Ok(Ok(KeysWithAudit { state, audit })) => {
+                owner.publish(state, audit);
+                Ok(())
+            }
+            Ok(Err(problem)) => Err(problem),
+            Err(_) => Err(Problem::timed_out(steps::KEYS, RECONCILE_KEYS_TIMEOUT)),
+        }
     }
 
     fn known(&self, application: &ApplicationName) -> Option<KnownOwn> {
@@ -1136,6 +1443,16 @@ log::record_type! {
     }
 }
 
+log::record_type! {
+    /// A Platform administrator rotated an Application's Change history
+    /// identity keys.
+    HistoryKeysRotated<'a> = "history-keys-rotated", Info {
+        application: &'a str,
+        by: &'a str,
+        generation: u64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::migrate::changed;
@@ -1173,7 +1490,7 @@ mod tests {
         /// Functions of `vm` that no role is granted: the capture's own
         /// (reached through its triggers, which Postgres runs as their
         /// owner), and what only another function of `vm` calls.
-        const NOT_GRANTED_ON_PURPOSE: [&str; 13] = [
+        const NOT_GRANTED_ON_PURPOSE: [&str; 15] = [
             "attached",
             "capture",
             "capture_pair",
@@ -1184,7 +1501,9 @@ mod tests {
             "capture_whole",
             "restore_capture",
             "partition_history",
+            "prune_key_history",
             "record_attachment",
+            "rotate_keys",
             "rewrite_who",
             "rewrite_inherits",
         ];

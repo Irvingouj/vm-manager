@@ -288,6 +288,8 @@ pub(crate) enum Unavailable {
     OwnDatabase,
     /// The Application's own database is not served.
     OwnDatabaseNotServed,
+    /// The Application's own database did not rotate its history keys now.
+    HistoryKeys,
     /// Another change of the Resource holds its turn.
     ResourceBusy(Stopped),
     /// The Grants on the Resource (its name) are not known now.
@@ -371,6 +373,9 @@ pub(crate) enum ApiError {
     /// `404`: no Application of this name.
     #[error("no such Application")]
     NoApplication,
+    /// `404`: the Application has no own database.
+    #[error("the Application has no own database")]
+    NoOwnDatabase,
     #[error("no such Job")]
     NoJob,
     /// `404`: no Resource of this name.
@@ -667,6 +672,7 @@ impl ApiError {
             | Self::NoPath
             | Self::NoJob
             | Self::NoApplication
+            | Self::NoOwnDatabase
             | Self::NoResource
             | Self::NoGroup
             | Self::NoVersion
@@ -744,6 +750,7 @@ impl ApiError {
             | Self::NoPath
             | Self::NoJob
             | Self::NoApplication
+            | Self::NoOwnDatabase
             | Self::NoResource
             | Self::NoGroup
             | Self::NoVersion
@@ -825,7 +832,7 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/drift, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/source, /v1/applications/<name>/pushes, /v1/applications/<name>/git/<application_id>/info/refs, /v1/applications/<name>/git/<application_id>/git-upload-pack, /v1/applications/<name>/git/<application_id>/git-receive-pack, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/static/<application_id>/missing, /v1/applications/<name>/static/<application_id>/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/delete, /v1/admin/applications/<name>/restore, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/drift, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits, /v1/limits/<name> and /v1/retention".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/drift, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/source, /v1/applications/<name>/pushes, /v1/applications/<name>/git/<application_id>/info/refs, /v1/applications/<name>/git/<application_id>/git-upload-pack, /v1/applications/<name>/git/<application_id>/git-receive-pack, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/static/<application_id>/missing, /v1/applications/<name>/static/<application_id>/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/delete, /v1/admin/applications/<name>/restore, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/applications/<name>/history-keys/rotate, /v1/admin/applications, /v1/admin/drift, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits, /v1/limits/<name> and /v1/retention".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::NoSource => "No hosted source matches this request. Check the Application and commit with vibe pushes.".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
@@ -996,6 +1003,7 @@ impl ApiError {
             ),
             Self::Sha256Mismatch => "the bytes sent are not the file whose SHA-256 the path names: nothing was stored; send the file again (a file that changed on disk while it was read has a new SHA-256)".to_owned(),
             Self::Unavailable(Unavailable::OwnDatabase) => "the platform could not prepare the Application's own database: nothing was applied; try again shortly".to_owned(),
+            Self::Unavailable(Unavailable::HistoryKeys) => "the Application's own database did not rotate its Change history keys now: try again shortly".to_owned(),
             Self::Unavailable(Unavailable::OwnDatabaseNotServed) => "the Application's own database is not served now, so nothing of this Version was applied or recorded: the program was started without the installation's key, or the own database's passwords cannot be read. A Platform administrator starts the program with VIBE_SECRET_KEY (32 random bytes in base64); with another key, the own database gets new passwords at its next use, and the Version can be sent again".to_owned(),
             Self::Unavailable(Unavailable::ResourceBusy(Stopped::Changing)) => "another change of this Resource is running now: nothing was changed; try again shortly".to_owned(),
             Self::Unavailable(Unavailable::ResourceBusy(Stopped::Removing)) => "another change of this Resource is running now: nothing was removed; try again shortly".to_owned(),
@@ -1021,6 +1029,7 @@ impl ApiError {
             Self::NoApplication => {
                 "no such Application: create it with POST /v1/applications".to_owned()
             }
+            Self::NoOwnDatabase => "this Application has no own database".to_owned(),
             Self::NoResource => "no such Resource: list them at /v1/resources".to_owned(),
             Self::Database(_) => {
                 "the platform could not reach its database: try again shortly".to_owned()

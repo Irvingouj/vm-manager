@@ -55,6 +55,12 @@ fn a_method_a_path_does_not_have_is_405_and_allow_lists_the_ones_it_has() {
             "/v1/applications/board/disable",
             set(&["POST"]),
         ),
+        (
+            &admin_user,
+            "GET",
+            "/v1/applications/board/history-keys/rotate",
+            set(&["POST"]),
+        ),
         (&owner, "PUT", "/v1/applications/board/logs", set(&["GET"])),
         (&owner, "GET", "/v1/tool-credentials", set(&["POST"])),
         (

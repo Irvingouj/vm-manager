@@ -400,6 +400,14 @@ pub(crate) struct SwitchedView<'a> {
     pub changed: bool,
 }
 
+/// The answer of a rotation of an Application's Change history identity
+/// keys: the Application's name and the new generation.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct HistoryKeysRotatedView<'a> {
+    pub application: Cow<'a, ApplicationName>,
+    pub generation: u64,
+}
+
 /// A Version as the API answers it. `declared_access`, `migrations` and
 /// `structures` are what the platform database stores for the Version
 /// (jsonb), passed through; a reader names the shape it needs of them.

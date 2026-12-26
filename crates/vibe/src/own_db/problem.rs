@@ -192,6 +192,10 @@ pub mod steps {
     use super::Step;
 
     pub const KEYS: Step = Step::new("own-database-keys", "reading the own database's keys");
+    pub const ROTATE_KEYS: Step = Step::new(
+        "own-database-rotate-keys",
+        "rotating the own database's identity keys",
+    );
     pub const VERIFIERS: Step = Step::new(
         "own-database-verifiers",
         "deriving the own database's role verifiers",
