@@ -329,6 +329,95 @@ after its one-second grace period. The targeted capped run passed
 The installed session exercised Contributor standing. Source upload
 approval on a Git-hosting installation remains unverified here.
 
+## Linux real-archive deploy, source consent and clone (#52)
+
+**Existing evidence gap.** The [npm test](../../blackbox/tests/npm_tool.rs)
+and the sections above cover the installed launcher's local loop, missing-Git
+deployment refusal and MCP `not-a-contributor` refusal. They do not exercise
+the #52 signed-in `vibe deploy` with source approval or `vibe clone` through
+a Linux real npm archive installation.
+
+**Verified on Linux x64 glibc at main `8873f517` (`vibe 0.1.11` debug binary,
+SHA-256 `e47040909826a3b8f2b4e53c75f7a3930837c743e43d7eac763edda3cd291fa1`;
+`8873f517` differs from `5ce690a2` only in this research document).** In a
+capped single-thread scope, a disposable offline smoke packed local
+`tool.tgz`/`native.tgz` archives from the debug binary with
+[`scripts/npm-tool/pack.mjs`](../../scripts/npm-tool/pack.mjs), then installed
+the launcher in an empty project through the loopback-only fixture registry
+in [`blackbox/fixtures/npm_tool_registry.mjs`](../../blackbox/fixtures/npm_tool_registry.mjs).
+The registry saw only 4 GETs (metadata for `tool-darwin-arm64`,
+`tool-linux-x64`, `tool-win32-x64`, and `tool-linux-x64.tgz`), with no
+credentials or publication. The installed launcher and server executed
+`node_modules/@vibe-local/tool-linux-x64/vibe`, byte-identical to the debug
+binary. A disposable local Postgres 18.6 was started on loopback; the
+installed launcher served `npm52.test` on `127.0.0.1` with
+`--stand-in-sign-in --public-scheme http`, and the client used the installed
+launcher to sign in as synthetic `dana` in `builders`.
+
+Using `vibe new npm52-smoke-board` through the installed launcher, replacing
+`src/index.ts` with the existing synthetic fixture
+[`blackbox/fixtures/npm_cpu.ts`](../../blackbox/fixtures/npm_cpu.ts), and
+committing it (`8a33867aabcf513ce130b204fd9dc588e674c858`):
+
+- `vibe deploy --project ... --json` without approval exited `3`,
+  `source-upload-confirmation-required`, returned a `create-…` confirmation,
+  did not set `created`, and left the Application absent from
+  `vibe applications --json`.
+- `vibe deploy --project ... --allow-source-upload --confirm-source <confirmation> --json`
+  exited `0`, created `npm52-smoke-board` as Version `1` with `created: true`
+  and `git_commit` equal to the commit above.
+- `vibe pushes npm52-smoke-board --json` listed exactly one push for that
+  commit by `dana`; `vibe versions npm52-smoke-board --json` listed exactly
+  that Version.
+- `vibe clone npm52-smoke-board <directory> --json` succeeded with the same
+  commit; the checkout had HEAD at that commit, empty `git status
+  --porcelain`, `src/index.ts` matching the fixture, and no remote.
+
+The disposable server, Postgres, archive files and projects were removed
+after the run; the preserved log is `/tmp/opencode/issue40-npm52-smoke.log`.
+
+### Repeat the smoke (Linux x64 glibc)
+
+Use a current `vibe` debug build, an existing local Postgres 18 `bin`
+directory, Node 26.15.1/npm 11.21.3, and disposable directories. Pack the two
+local archives with `pack.mjs` using isolated offline npm settings as in
+[`scripts/npm-tool/README.md`](../../scripts/npm-tool/README.md). Install
+`tool.tgz` through `startRegistry` from
+[`blackbox/fixtures/npm_tool_registry.mjs`](../../blackbox/fixtures/npm_tool_registry.mjs)
+in a fresh project with `npm_config_registry` set to its loopback URL, then
+use that project's `node_modules/.bin/vibe` for all commands below. Start
+Postgres 18 with `initdb`/`pg_ctl` on `127.0.0.1` and start the installed
+launcher with disposable `HOME`/`XDG`/`TMPDIR`, `VIBE_DATABASE_URL`
+pointing at that Postgres, `VIBE_SECRET_KEY`, and `serve --domain npm52.test
+--listen 127.0.0.1:<port> --stand-in-sign-in --public-scheme http`.
+
+```sh
+"$VIBE" sign-in --domain npm52.test --connect 127.0.0.1:"$APP_PORT" \
+  --stand-in-user dana --stand-in-groups builders
+"$VIBE" new npm52-smoke-board --directory "$PROJECT" --json
+cp blackbox/fixtures/npm_cpu.ts "$PROJECT/src/index.ts"
+git -C "$PROJECT" init -q -b main
+git -C "$PROJECT" add -A
+git -C "$PROJECT" commit -q -m 'Initial synthetic fixture'
+# Expect exit 3, source-upload-confirmation-required, and create- confirmation:
+"$VIBE" deploy --project "$PROJECT" --json
+# Take CONFIRM from error.confirmation, then:
+"$VIBE" deploy --project "$PROJECT" --allow-source-upload \
+  --confirm-source "$CONFIRM" --json
+"$VIBE" pushes npm52-smoke-board --json
+"$VIBE" versions npm52-smoke-board --json
+"$VIBE" clone npm52-smoke-board "$CLONE" --json
+```
+
+**Limits.** This is Linux x64 glibc only, with a debug build (not a published
+release archive), Node 26.15.1/npm 11.21.3, local Postgres 18.6, loopback
+HTTP with stand-in sign-in (not OIDC/HTTPS), synthetic identity `dana` and the
+`npm_cpu.ts` fixture. The starter's Node packages resolved from the repository
+workspace `node_modules`; no registry install of project dependencies,
+Docker/Compose run, native macOS/Windows run, external Git remote or release
+publication was exercised. This section records a disposable smoke; the
+existing `npm_tool` test was not changed.
+
 ## POSIX launcher environment at the Node version boundaries
 
 **Verified on Linux x64 glibc, starting at `5abf1261`.** The private
