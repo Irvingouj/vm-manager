@@ -33,6 +33,11 @@ existing deadlines stay fixed.
   table (platform database step 31), with the setter's user id and time;
   putting it back deletes the row. Existing deployments need no data
   rewrite when that step is applied.
+- **Valid days outlive bad attribution.** A row whose `days` is 1 to 365
+  keeps that period even when its `set_by` is no valid user id; only the
+  attribution is unknown until an administrator rewrites the row. The
+  period never silently falls back to 30 on restart and shortens an
+  irreversible deletion.
 
 ## Consequences
 

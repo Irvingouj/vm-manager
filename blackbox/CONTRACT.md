@@ -6818,19 +6818,27 @@ that whole number of days of 24 hours.
   "set_by": null, "set_at": null }
 ```
 
-  `days` is what will hold for later deletions; `set_by` is the user id of
-  the Platform administrator who set the stored value and `set_at` the
-  RFC 3339 time; both are null while the default holds or after it is put
-  back. `GET` answers from memory and still answers while the platform
+  `days` is what will hold for later deletions. With no stored row (or
+  after it is put back), `days` is the default 30 and `set_by` and `set_at`
+  are both null. A stored row whose `days` is a whole number from 1 to 365
+  sets `days` and `set_at` (the RFC 3339 time it recorded), independent of
+  its attribution: `set_by` is the setter's user id when it is a valid user
+  id, else null with `set_at` still the stored time (unknown setter). An
+  invalid setter never changes a valid stored `days` to the default and
+  never shortens the period for a later deletion. A stored row whose `days`
+  is not a whole number from 1 to 365 sets nothing: the default holds with
+  both null. `GET` answers from memory and still answers while the platform
   database is out of reach.
 - `PUT /v1/retention`, by a Platform administrator, takes the body
   `{ "days": <whole number> }` and nothing else. `200` with that object and
   `"changed": true` when the stored row or its setter changed; when the
-  stored row already holds that number, `200` with `"changed": false` and
-  `set_by` and `set_at` as they were. Setting 30 when no row is stored
-  stores a row: `changed` true, and `set_by` is the administrator, not
-  null. A stored row whose setter is no valid user id is written anew (the
-  value is not treated as already set).
+  stored row already holds that number with a valid setter, `200` with
+  `"changed": false` and `set_by` and `set_at` as they were. Setting 30
+  when no row is stored stores a row: `changed` true, and `set_by` is the
+  administrator, not null. A stored row whose setter is no valid user id
+  is written anew with the current administrator and time, even when its
+  `days` already equals the value: `changed` true, not treated as already
+  set.
 - `DELETE /v1/retention`, by a Platform administrator, puts the period back
   to its default: `200` with the object above (`days` 30, `set_by` and
   `set_at` null) and `"changed": true`, or `"changed": false` when no row
@@ -6870,8 +6878,10 @@ vibe admin retention reset [--json]
 ```
 
   `vibe retention` prints the API's object (`--json`) or in words the number
-  of days and, when set, the user id of who set it and the date of `set_at`
-  (`YYYY-MM-DD`), otherwise that it is the default. `set` and `reset` print
+  of days and: when `set_by` and `set_at` are present, the user id of who
+  set it and the date of `set_at` (`YYYY-MM-DD`); when `set_by` is null and
+  `set_at` is present, that the setter is `unknown` and the date; otherwise
+  that it is the default. `set` and `reset` print
   the API's answer (`--json`) or in words what the period now is, in days,
   and whether it changed; when nothing changed, the words say it already
   was that period (or already was the default). `set` with a `<days>` that
@@ -6892,11 +6902,13 @@ vibe admin retention reset [--json]
   deletions.
 - The installation's page (`GET /admin/installation`) shows the period: one
   element `data-vm-retention` with `data-vm-days="<the number>"` and
-  `data-vm-default="30"`. Its text says the number of days, that it is the
-  default when no value is set, and when set who set it (the user id) and
-  when (the date `YYYY-MM-DD` of `set_at`). Words name `vibe admin retention
-  set`. It is read-only: no form, input or button in it, and no form of the
-  page changes the period.
+  `data-vm-default="30"`. Its text says the number of days. When
+  `set_at` is present, its text says who set it and when: the user id of
+  `set_by` when present, else the word `unknown`, and the date `YYYY-MM-DD`
+  of `set_at`, and it does not say it is the default even when `days` is
+  30. Only when `set_at` is null does it say it is the default. Words name
+  `vibe admin retention set`. It is read-only: no form, input or button in
+  it, and no form of the page changes the period.
 
 ## The tool as a local npm package
 
