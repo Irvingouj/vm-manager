@@ -4,8 +4,12 @@ use std::process::Command;
 use std::time::Duration;
 
 use blackbox::INSTALLER;
-use blackbox::history::{APP, Change, assert_change, history, history_where, send_later_ok};
-use blackbox::own_database::{Migration, Own, assert_ok, own_execute};
+use blackbox::history::{
+    APP, Change, assert_change, history, history_after, history_where, last_history_id, send_later,
+    send_later_ok,
+};
+use blackbox::history_rewrite::assert_refused;
+use blackbox::own_database::{Migration, Own, OwnDatabase, assert_ok, ident, own_execute};
 use blackbox::people::alice;
 use blackbox::program::run_to_exit;
 use blackbox::sdk::TempProject;
@@ -163,6 +167,65 @@ fn partitions() -> Vec<Migration> {
             "INSERT INTO parts VALUES (1, 7);",
         ],
     )]
+}
+
+fn assert_partition_capture_refused(
+    own: &Own,
+    db: &OwnDatabase,
+    sent: &mut Vec<Migration>,
+    migration: &str,
+    more: &[Migration],
+    line: &str,
+    partition: &str,
+    context: &str,
+) {
+    let before_database = db.fingerprint();
+    let before_history = history(db);
+    let before_versions = own.version_numbers(APP);
+    let before_serving = own.serving(&alice(), APP);
+    let response = send_later(own, sent, more);
+    assert_refused(
+        &response,
+        "partition-capture",
+        migration,
+        &[line, partition, "capture"],
+        context,
+    );
+    let body = response.json();
+    let message = body["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        (message.contains("split") || message.contains("separate"))
+            && message.contains("statement"),
+        "{context}: expected the message to say to split the work into statements, got {message:?}"
+    );
+    assert_eq!(
+        db.fingerprint(),
+        before_database,
+        "{context}: expected the whole Version rolled back: database unchanged"
+    );
+    assert_eq!(
+        history(db),
+        before_history,
+        "{context}: expected the whole Version rolled back: no history or structure entry"
+    );
+    assert_eq!(
+        own.version_numbers(APP),
+        before_versions,
+        "{context}: expected no Version recorded"
+    );
+    assert_eq!(
+        own.api().application(APP)["serving_version"],
+        json!(before_serving),
+        "{context}: expected the previous Version still serving"
+    );
+    assert_eq!(
+        own.serving(&alice(), APP),
+        before_serving,
+        "{context}: expected the previous Version still serving"
+    );
 }
 
 #[test]
@@ -327,54 +390,343 @@ fn a_partition_made_during_migration_captures_direct_changes_immediately() {
     );
 }
 
-fn create_partition_and_write_through_parent(migration: &str, write: &str) -> Value {
+#[test]
+fn a_parent_insert_in_the_block_that_creates_the_partition_is_refused_and_rolled_back() {
     let own = Own::start();
     let mut sent = partitions();
     let db = own.install(APP, &sent);
-    let block = format!(
-        "DO $$ BEGIN
-            CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
-            {write}
-        END $$;"
+    let migration = "0001_insert_in_block";
+    let block = r#"DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+  INSERT INTO parts VALUES (21, 7);
+END $$;"#;
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
+        migration,
+        &[Migration::new(migration, &[block])],
+        "line 1",
+        "public.high",
+        "a parent insert in the block that creates the partition",
     );
-    send_later_ok(&own, &mut sent, &[Migration::new(migration, &[&block])]);
-    let rows = history(&db);
-    assert_eq!(rows.len(), 1, "{block}: {rows:#?}");
-    rows.into_iter().next().unwrap()
+    assert!(
+        !db.has_table("high"),
+        "expected the new partition rolled back"
+    );
 }
 
 #[test]
-fn a_parent_insert_in_the_block_that_creates_the_partition_is_recorded_once() {
-    let migration = "0001_insert_in_block";
-    let row =
-        create_partition_and_write_through_parent(migration, "INSERT INTO parts VALUES (21, 7);");
+fn a_parent_move_in_the_block_that_creates_the_partition_is_refused_and_rolled_back() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    let migration = "0001_move_in_block";
+    let block = r#"DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+  UPDATE parts SET id = 21 WHERE id = 1;
+END $$;"#;
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
+        migration,
+        &[Migration::new(migration, &[block])],
+        "line 1",
+        "public.high",
+        "a parent move in the block that creates the partition",
+    );
+    assert!(
+        !db.has_table("high"),
+        "expected the new partition rolled back"
+    );
+}
+
+#[test]
+fn a_direct_update_or_a_cancelled_write_in_the_creating_statement_is_refused() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    for (migration, partition, write) in [
+        (
+            "0001_direct_update",
+            "high_update",
+            "INSERT INTO high_update VALUES (21, 7); UPDATE high_update SET v = 8 WHERE id = 21;",
+        ),
+        (
+            "0001_insert_delete",
+            "high_delete",
+            "INSERT INTO parts VALUES (21, 7); DELETE FROM parts WHERE id = 21;",
+        ),
+        (
+            "0001_move_restore",
+            "high_restore",
+            "UPDATE parts SET id = 21 WHERE id = 1; UPDATE parts SET id = 1 WHERE id = 21;",
+        ),
+    ] {
+        let statement = format!(
+            "DO $$ BEGIN\n  CREATE TABLE {partition} PARTITION OF parts FOR VALUES FROM (20) TO (30);\n  {write}\nEND $$;"
+        );
+        assert_partition_capture_refused(
+            &own,
+            &db,
+            &mut sent,
+            migration,
+            &[Migration::new(migration, &[statement.as_str()])],
+            "line 1",
+            &format!("public.{partition}"),
+            migration,
+        );
+        assert!(
+            !db.has_table(partition),
+            "{migration}: expected the new partition rolled back"
+        );
+    }
+}
+
+#[test]
+fn a_partition_capture_refusal_rolls_back_earlier_statements_and_migrations_of_the_version() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    execute(&own, "INSERT INTO parts VALUES (2, 8)");
+    let safe = "CREATE TABLE earlier_schema (id int PRIMARY KEY);";
+    let write = "INSERT INTO parts VALUES (3, 9);";
+    let unsafe_statement = r#"DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+  INSERT INTO parts VALUES (21, 9);
+END $$;"#;
+    let unsafe_migration = "0002_unsafe";
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
+        unsafe_migration,
+        &[
+            Migration::new("0001_safe", &[safe, write]),
+            Migration::new(unsafe_migration, &["SELECT 1;", unsafe_statement]),
+        ],
+        "line 3",
+        "public.high",
+        "earlier statements and migrations of the Version",
+    );
+    assert!(
+        !db.has_table("earlier_schema"),
+        "expected the earlier migration's table rolled back"
+    );
+}
+
+#[test]
+fn dynamic_attach_of_a_populated_table_is_refused_and_rolled_back() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    send_later_ok(
+        &own,
+        &mut sent,
+        &[Migration::new(
+            "0001_incoming",
+            &[
+                "CREATE TABLE incoming (id int PRIMARY KEY, v int);",
+                "INSERT INTO incoming VALUES (21, 8);",
+            ],
+        )],
+    );
+    let migration = "0002_dynamic_attach";
+    let statement = r#"DO $$ BEGIN
+  EXECUTE 'ALTER TABLE parts ATTACH PARTITION incoming FOR VALUES FROM (20) TO (30)';
+END $$;"#;
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
+        migration,
+        &[Migration::new(migration, &[statement])],
+        "line 1",
+        "public.incoming",
+        "dynamic ATTACH of a populated table",
+    );
+    assert_eq!(
+        db.superuser()
+            .value(
+                "SELECT relispartition::text FROM pg_class WHERE oid = 'public.incoming'::regclass"
+            )
+            .as_deref(),
+        Some("false"),
+        "expected incoming to remain an ordinary table"
+    );
+    assert_eq!(
+        db.column("SELECT count(*)::text FROM incoming"),
+        vec!["1".to_owned()],
+        "expected incoming's row kept"
+    );
+}
+
+#[test]
+fn dynamic_attach_of_an_empty_table_is_allowed_and_the_next_statement_is_captured() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    send_later_ok(
+        &own,
+        &mut sent,
+        &[Migration::new(
+            "0001_incoming",
+            &["CREATE TABLE incoming (id int PRIMARY KEY, v int);"],
+        )],
+    );
+    let last = last_history_id(&db);
+    let migration = "0002_dynamic_attach_empty";
+    let statements = [
+        r#"DO $$ BEGIN
+  EXECUTE 'ALTER TABLE parts ATTACH PARTITION incoming FOR VALUES FROM (20) TO (30)';
+END $$;"#,
+        "INSERT INTO parts VALUES (21, 9);",
+    ];
+    send_later_ok(&own, &mut sent, &[Migration::new(migration, &statements)]);
+    let rows: Vec<Value> = history_after(&db, last)
+        .into_iter()
+        .filter(|r| r["kind"] != "structure")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_change(
-        &row,
+        &rows[0],
         &Change::by_migration(INSTALLER, migration)
             .on("public", "parts")
-            .insert(json!({"id":21}), json!({"id":21,"v":7})),
-        "one insert through the parent",
+            .insert(json!({"id":21}), json!({"id":21,"v":9})),
+        "write in the statement after a dynamic empty attach",
     );
 }
 
 #[test]
-fn a_parent_move_in_the_block_that_creates_the_partition_is_one_update() {
-    let migration = "0001_move_in_block";
-    let row = create_partition_and_write_through_parent(
+fn a_partition_created_and_written_in_one_statement_is_refused_with_track_counts_off() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    db.superuser().batch(&format!(
+        "ALTER DATABASE {} SET track_counts = off",
+        ident(&db.name)
+    ));
+    let migration = "0001_counts_off";
+    let guard = r#"DO $d$ BEGIN IF current_setting('track_counts') <> 'off' THEN RAISE EXCEPTION 'track_counts is %', current_setting('track_counts'); END IF; END $d$;"#;
+    let block = r#"DO $d$
+BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+  INSERT INTO parts VALUES (21, 9);
+END
+$d$;"#;
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
         migration,
-        "UPDATE parts SET id = 21 WHERE id = 1;",
+        &[Migration::new(migration, &[guard, block])],
+        "line 3",
+        "public.high",
+        "a partition created and written in one statement with track_counts off",
     );
+    assert!(
+        !db.has_table("high"),
+        "expected the new partition rolled back"
+    );
+}
+
+#[test]
+fn a_partition_created_empty_is_captured_before_later_writes_in_separate_statements() {
+    for (migration, create) in [
+        (
+            "0001_statement",
+            "CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);",
+        ),
+        (
+            "0001_do",
+            r#"DO $$ BEGIN
+  EXECUTE 'CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30)';
+END $$;"#,
+        ),
+    ] {
+        let own = Own::start();
+        let mut sent = partitions();
+        let db = own.install(APP, &sent);
+        let last = last_history_id(&db);
+        send_later_ok(
+            &own,
+            &mut sent,
+            &[Migration::new(
+                migration,
+                &[
+                    create,
+                    "INSERT INTO parts VALUES (21, 9);",
+                    "UPDATE high SET v = 10 WHERE id = 21;",
+                ],
+            )],
+        );
+        let rows: Vec<Value> = history_after(&db, last)
+            .into_iter()
+            .filter(|r| r["kind"] != "structure")
+            .collect();
+        assert_eq!(rows.len(), 2, "{create}: {rows:#?}");
+        let change = || Change::by_migration(INSTALLER, migration).on("public", "parts");
+        assert_change(
+            &rows[0],
+            &change().insert(json!({"id":21}), json!({"id":21,"v":9})),
+            "insert after creating the empty partition",
+        );
+        assert_change(
+            &rows[1],
+            &change().update(
+                json!({"id":21}),
+                json!({"id":21,"v":9}),
+                json!({"id":21,"v":10}),
+                json!(["v"]),
+            ),
+            "update after creating the empty partition",
+        );
+    }
+}
+
+#[test]
+fn partition_words_in_text_comments_and_identifiers_are_not_refused() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    let last = last_history_id(&db);
+    let migration = "0001_benign";
+    let block = r#"DO $d$
+BEGIN
+  PERFORM length('CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30); ALTER TABLE parts ATTACH PARTITION high FOR VALUES FROM (20) TO (30); UPDATE parts SET v = 99;');
+  -- PARTITION OF high; ATTACH PARTITION high; UPDATE parts SET v = 99;
+  UPDATE parts SET v = 8 WHERE id = 1;
+END
+$d$;"#;
+    send_later_ok(
+        &own,
+        &mut sent,
+        &[Migration::new(
+            migration,
+            &[
+                r#"CREATE TABLE "PARTITION OF" ("ATTACH PARTITION" int, "UPDATE" int);"#,
+                r#"INSERT INTO "PARTITION OF" VALUES (1, 2);"#,
+                block,
+            ],
+        )],
+    );
+    let rows: Vec<Value> = history_after(&db, last)
+        .into_iter()
+        .filter(|r| r["kind"] != "structure")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_change(
-        &row,
+        &rows[0],
         &Change::by_migration(INSTALLER, migration)
             .on("public", "parts")
             .update(
                 json!({"id":1}),
                 json!({"id":1,"v":7}),
-                json!({"id":21,"v":7}),
-                json!(["id"]),
+                json!({"id":1,"v":8}),
+                json!(["v"]),
             ),
-        "one move through the parent with the original key",
+        "a DO block that only PERFORMs text and changes an existing captured table",
     );
 }
 
