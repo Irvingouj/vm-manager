@@ -44,6 +44,46 @@ native filesystem behavior or npm installation on macOS. The Linux host
 lacked the Apple SDK and `xcrun`. The full checks would involve native
 dependencies including V8 and `pg_query` and were not attempted.
 
+## Windows browser sign-in host name (2026-12-26)
+
+**Verified by cross-target type checking on Linux.** A scratch library
+copied the host name functions from [`tool/browser.rs`](../../crates/vibe/src/tool/browser.rs)
+and `MAX_MACHINE` from [`oidc/under_way.rs`](../../crates/vibe/src/oidc/under_way.rs).
+With Rust 1.99.1, rustix 1.1.6 and whoami 2.1.3, `cargo check --offline
+--locked --target x86_64-pc-windows-msvc` failed at `f233d745` with `E0433`:
+rustix excludes `system` on Windows. The same check passed at `3f410d97`.
+
+**Verified separately at `fdf4f3f4`:** the same offline Windows target check
+passed for the workspace's `authz` and `vibe-protocol` crates, the latter
+with default features, `--features sql` and `--all-features`. These checks
+used the unmodified crates and their locked dependencies. Cargo metadata
+confirmed that `vibe` depends directly on `whoami` only on Windows.
+On Linux the 46 browser sign-in tests and 81 structure checks passed.
+
+**Read from source.** The Windows build uses
+[`whoami::hostname`](https://docs.rs/whoami/2.1.3/whoami/fn.hostname.html)
+to call `GetComputerNameExW`. Unix keeps `uname`. The shared filter removes
+control characters, keeps up to 64 UTF-8 bytes at a character boundary and
+uses `machine` on lookup failure or a blank result.
+
+**Not verified:** Windows linking, native host name lookup, browser launch
+or a Windows build of the full tool.
+
+## Windows CPU timer interfaces (2026-12-26)
+
+**Verified at `fdf4f3f4`:** an offline Rust 1.99.1 check targeting
+`x86_64-pc-windows-msvc` compiled the vendored
+[`cpu_timer.rs`](../../vendor/openworkers-runtime-v8/src/security/cpu_timer.rs)
+and the Windows `sys` module extracted unchanged from
+[`cpu_enforcer.rs`](../../vendor/openworkers-runtime-v8/src/security/cpu_enforcer.rs#L457-L516).
+The scratch library used `windows-sys` 0.61.2 with `Win32_Foundation` and
+`Win32_System_Threading`, matching the runtime. This checked the thread
+handle and CPU time API calls without Windows API stubs.
+
+**Not verified:** the rest of the watchdog, its integration with V8 or
+whether exhausting a CPU budget stops an Application on Windows. Those
+checks require the full engine and a native run.
+
 ## What a Builder can expect from the evidence
 
 | Target | Read from source | Verified here | Not verified here |
