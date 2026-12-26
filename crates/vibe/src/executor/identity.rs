@@ -687,18 +687,16 @@ mod tests {
     fn the_schema_writes_the_expression_the_sql_test_runs() {
         let schema = include_str!("../own_db_schema.sql");
         let function_body = move |declaration: &str| -> &'static str {
-            let start = schema
-                .find(declaration)
+            let (_, rest) = schema
+                .split_once(declaration)
                 .unwrap_or_else(|| panic!("the schema has no declaration {declaration:?}"));
-            let rest = &schema[start + declaration.len()..];
-            let body_start = rest
-                .find("AS $f$")
+            let (_, body) = rest
+                .split_once("AS $f$")
                 .unwrap_or_else(|| panic!("{declaration} has no AS $f$ body"));
-            let body = &rest[body_start + "AS $f$".len()..];
-            let body_end = body
-                .find("$f$;")
+            let (body, _) = body
+                .split_once("$f$;")
                 .unwrap_or_else(|| panic!("{declaration} has no closing $f$;"));
-            &body[..body_end]
+            body
         };
         let squeezed = |text: &str| -> String { text.split_whitespace().collect() };
         let expression = |domain: &str, key: &str, who: &str| {
@@ -708,14 +706,13 @@ mod tests {
         };
 
         let attached = function_body("CREATE OR REPLACE FUNCTION vm.attached() RETURNS jsonb");
-        let declare_start = attached
-            .find("DECLARE")
+        let (_, after_declare) = attached
+            .split_once("DECLARE")
             .unwrap_or_else(|| panic!("vm.attached() has no DECLARE block:\n{attached}"));
-        let begin_at = attached[declare_start..]
-            .find("BEGIN")
-            .map(|at| declare_start + at)
+        let (declarations, _) = after_declare
+            .split_once("BEGIN")
             .unwrap_or_else(|| panic!("vm.attached() has no BEGIN after DECLARE:\n{attached}"));
-        let declarations = squeezed(&attached[declare_start..begin_at]);
+        let declarations = squeezed(declarations);
         let declares_v_key = declarations
             .split(';')
             .any(|declaration| declaration == "v_keytext");
