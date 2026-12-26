@@ -6,7 +6,7 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 Compose: only the image tag changed.
 
-Take a cold backup of the platform database, installation key and Storage tree before starting the new image. At startup the platform brings own databases to form 9 before serving. Existing rows, keys and Change history are preserved. During each migration transaction the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra partition-touch trigger. No event trigger, extension, database template or superuser is needed; the installation still requires only `CREATEDB` and `CREATEROLE`, and the migration role gains `EXECUTE` only on the internal partition-audit functions. Rollback after the upgrade requires the pre-upgrade backup.
+Take a cold backup of the platform database, installation key and Storage tree before starting the new image. At startup the platform brings own databases to form 10 before serving. Existing rows, keys, key generation and Change history are preserved. During each migration transaction the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra partition-touch trigger. No event trigger, extension, database template or superuser is needed; the installation still requires only `CREATEDB` and `CREATEROLE`, and the migration role gains `EXECUTE` only on the internal partition-audit functions. Rollback after the upgrade requires the pre-upgrade backup.
 
 ### Concrete migration edits for partitioned tables
 
@@ -75,3 +75,9 @@ COMMIT;
 ```
 
 An update that changes a partition-key value but leaves the row in the same partition is recorded as one ordinary update. No new column or permanent row identifier is required.
+
+### Rotating an Application's Change history identity keys
+
+A Platform administrator can rotate one Application's Change history identity keys online without stopping it: `POST /v1/applications/<name>/history-keys/rotate`, with an empty body or `{}`. The answer is `200 {"application":"<name>","generation":<n>}` (the first rotation moves generation 1 to 2), and the program log records `history-keys-rotated` with the Application, administrator and generation. No key is ever in the answer, log or error.
+
+The new key pair is made inside the Application's own database in one atomic change; existing rows, capture triggers, grants and Change history are preserved. Transactions already in flight continue and commit under their old key; transactions begun after rotation cannot use the old key (`VM001`). New work uses the new key, and the rotation can be repeated while the Application serves. A committed rotation survives a restart: the program reads the current key and generation from the own database. For recovery, stop writers before restoring a backup of an own database and the platform database from consistent points, restore them together, and restart the program so cached pooled keys are dropped; Change history rows are independent of the keys. Keep backups as sensitive because they contain identity keys, including retired keys until later rotations prune them.
