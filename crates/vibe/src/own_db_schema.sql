@@ -285,17 +285,20 @@ DECLARE
     v_k1 bytea;
     v_k2 bytea;
     v_matches boolean;
+    v_key text;
 BEGIN
     IF v_ctx IS NULL OR pg_catalog.length(v_ctx) <= 64 THEN
         RAISE EXCEPTION USING ERRCODE = 'VM001',
             MESSAGE = 'no verifiable identity is attached to this transaction';
     END IF;
     v_identity := pg_catalog.substr(v_ctx, 65);
+    -- Look the transaction key up once for this verification call.
+    v_key := vm.transaction_key();
     SELECT k.k1, k.k2 INTO v_k1, v_k2 FROM vm.keys k;
     IF v_k1 IS NOT NULL AND v_k2 IS NOT NULL
        AND pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(
                v_k1 || pg_catalog.convert_to(
-                   'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
+                   'vm.ctx v1' || pg_catalog.chr(10) || v_key
                    || pg_catalog.chr(10) || v_identity,
                    'UTF8'))), 'hex')
            = pg_catalog.substr(v_ctx, 1, 64) THEN
@@ -305,10 +308,10 @@ BEGIN
         SELECT EXISTS (
             SELECT 1
               FROM vm.key_history h
-             WHERE vm.transaction_key() = ANY(h.read_only_transactions)
+             WHERE v_key = ANY(h.read_only_transactions)
                AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
                        h.k1 || pg_catalog.convert_to(
-                           'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
+                           'vm.ctx v1' || pg_catalog.chr(10) || v_key
                            || pg_catalog.chr(10) || v_identity,
                            'UTF8'))), 'hex')
                    = pg_catalog.substr(v_ctx, 1, 64)
@@ -320,7 +323,7 @@ BEGIN
              WHERE h.retired_before_xid > pg_catalog.pg_current_xact_id()
                AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
                        h.k1 || pg_catalog.convert_to(
-                           'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
+                           'vm.ctx v1' || pg_catalog.chr(10) || v_key
                            || pg_catalog.chr(10) || v_identity,
                            'UTF8'))), 'hex')
                    = pg_catalog.substr(v_ctx, 1, 64)
