@@ -1,3 +1,5 @@
+> **Follow-up (2026-12-26):** [history-session-reset.md](../history-session-reset.md) replaces the product's `DISCARD ALL` reset with the same session cleanup without `DISCARD PLANS`. In a same-host comparison the first `vm.attached` on a reused backend fell from 95.5/112.5 to 41.2/56.4 µs (0/24 holders); the measurements below are the earlier study at c85fde1e, still above the 30 µs budget.
+>
 # Session and plan-cache costs for single-row Change history updates
 
 2026-12-25 · [Review findings: identity and capture](https://github.com/Irvingouj/vm-manager/issues/59)

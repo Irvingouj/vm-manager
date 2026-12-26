@@ -57,6 +57,17 @@ const READ_CHUNK: usize = 64 * 1024;
 const CHECKED_COMMIT: &str =
     "SET CONSTRAINTS ALL IMMEDIATE; CLOSE ALL; SELECT vm.before_commit(); COMMIT";
 
+/// What clears a session before its connection returns to a pool. It is the
+/// sequence of `DISCARD ALL` except `DISCARD PLANS`: settings and search
+/// path, temp tables, prepared statements, cursors, session advisory locks,
+/// `LISTEN` and any role change still go, while cached function plans stay.
+/// `DISCARD ALL` makes the next transaction re-plan every statement of
+/// `vm.attached()` and its helpers (the first single-row verification);
+/// schema changes still invalidate plans through Postgres's shared cache.
+const RESET_SESSION: &str = "SET SESSION AUTHORIZATION DEFAULT; \
+     RESET ALL; DEALLOCATE ALL; CLOSE ALL; UNLISTEN *; \
+     SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+
 /// What went wrong with a connection. A kind only: it carries nothing of
 /// the connection, so it can be logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -461,9 +472,9 @@ impl Connection {
     /// part fails, the Application's statement is skipped. Then, when the
     /// statement ended on its own, the transaction is ended, `COMMIT` if
     /// the statement succeeded and `ROLLBACK` if it failed, together with
-    /// `DISCARD ALL`; the connection is reusable only if both were answered
-    /// without error and it is idle again. A `COMMIT` that fails turns the
-    /// answer into that failure.
+    /// [`RESET_SESSION`]; the connection is reusable only if both were
+    /// answered without error and it is idle again. A `COMMIT` that fails
+    /// turns the answer into that failure.
     ///
     /// The limits of `limits` are kept here: rows and bytes are counted as
     /// the result arrives; the statement has `limits.statement` from when
@@ -950,12 +961,12 @@ impl Connection {
         }
     }
 
-    /// `COMMIT` (or `ROLLBACK`) and `DISCARD ALL`, sent together, within
+    /// `COMMIT` (or `ROLLBACK`) and [`RESET_SESSION`], sent together, within
     /// `limit`. Answers how the transaction ended (a `COMMIT` Postgres
     /// refused is its failure; no answer is unavailable), and whether the
     /// connection is shown clean: everything answered, nothing after the
     /// ending with an error, and idle outside any transaction at the end.
-    /// `DISCARD ALL` ends what a session can hold: settings and the search
+    /// `RESET_SESSION` ends what a session can hold: settings and the search
     /// path, temporary tables, prepared statements, cursors (`WITH HOLD`
     /// too), session advisory locks, `LISTEN`, and any change of role.
     ///
@@ -973,9 +984,9 @@ impl Connection {
         let checked = checking.is_checked();
         let mut out = BytesMut::new();
         let queries: &[&str] = match (finish, checking) {
-            (Finish::Commit, Checking::Checked) => &[CHECKED_COMMIT, "ROLLBACK", "DISCARD ALL"],
-            (Finish::Commit, Checking::Unchecked) => &["COMMIT", "DISCARD ALL"],
-            (Finish::Rollback, _) => &["ROLLBACK", "DISCARD ALL"],
+            (Finish::Commit, Checking::Checked) => &[CHECKED_COMMIT, "ROLLBACK", RESET_SESSION],
+            (Finish::Commit, Checking::Unchecked) => &["COMMIT", RESET_SESSION],
+            (Finish::Rollback, _) => &["ROLLBACK", RESET_SESSION],
         };
         for query in queries {
             if frontend::query(query, &mut out).is_err() {
@@ -1262,7 +1273,7 @@ fn first_text(body: &DataRowBody) -> Option<String> {
 ///
 /// Request ISO output here on every transaction. A startup parameter wins
 /// before Postgres applies the database's DateStyle, losing e.g. DMY. Here
-/// ISO alone keeps that order, including on reuse after DISCARD ALL.
+/// ISO alone keeps that order, including on reuse after [`RESET_SESSION`].
 const HOST_FIRST_STATEMENT: &str = "SELECT pg_catalog.set_config('DateStyle', 'ISO', true), \
      set_config('vm.user', $1, true), \
      set_config('vm.application', $2, true), set_config('vm.request', $3, true)";

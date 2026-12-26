@@ -18,10 +18,12 @@
 //! A connection serves one pool all its life, so it is never shared
 //! between a shared database's levels or between databases, and it goes
 //! back to its pool only shown
-//! clean: its transaction ended and its session state discarded (`DISCARD
-//! ALL`), both answered without error and the connection idle. Otherwise it
-//! is closed. The program never sends `SET ROLE` or `SET SESSION
-//! AUTHORIZATION`.
+//! clean: its transaction ended and its session state discarded (settings,
+//! search path, temp tables, prepared statements, cursors, advisory locks,
+//! `LISTEN` and any role change; cached function plans stay), both answered
+//! without error and the connection idle. Otherwise it is closed. The
+//! program never sends `SET ROLE` or `SET SESSION AUTHORIZATION` except to
+//! reset the session to its default user.
 //!
 //! A transaction that stays open between operations (blackbox/CONTRACT.md,
 //! "Transactions") takes a connection with [`Pool::checkout`] and holds it
@@ -1277,10 +1279,11 @@ impl Held<'_> {
         })
     }
 
-    /// Ends the transaction: `COMMIT` for [`Finish::Commit`], else `ROLLBACK`, with
-    /// `DISCARD ALL`, within the grace period. The connection goes back to
-    /// its pool only if both were answered without error and it is idle;
-    /// otherwise it is closed. A `COMMIT` Postgres refused is its failure.
+    /// Ends the transaction: `COMMIT` for [`Finish::Commit`], else `ROLLBACK`,
+    /// with the session reset, within the grace period. The connection goes
+    /// back to its pool only if both were answered without error and it is
+    /// idle; otherwise it is closed. A `COMMIT` Postgres refused is its
+    /// failure.
     pub async fn finish(mut self, finish: Finish) -> Result<(), Failure> {
         let Some(mut connection) = self.connection.take() else {
             return Err(Failure::Unavailable);
@@ -1520,7 +1523,7 @@ pub async fn probe(
         )
         .await;
     // A read-only transaction ends with ROLLBACK, and the connection is
-    // dropped: nothing is kept, so no DISCARD ALL is needed.
+    // dropped: nothing is kept, so no session reset is needed.
     let _ended = tokio::time::timeout(remaining(), connection.simple("ROLLBACK")).await;
     run.result.map_err(|_| ProbeFailure::Incomplete)
 }
