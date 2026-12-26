@@ -155,7 +155,7 @@ fn the_period_survives_a_restart_and_a_deletion_after_it_uses_the_stored_period(
 }
 
 #[test]
-fn upgrading_from_step_30_applies_only_step_31_uses_the_default_and_keeps_deadlines() {
+fn upgrading_from_step_30_applies_steps_31_and_32_uses_the_default_and_keeps_deadlines() {
     let vm = admin::start();
     let sql = admin::platform_sql(&vm);
     let api = vm.api_as(&alice());
@@ -173,8 +173,8 @@ fn upgrading_from_step_30_applies_only_step_31_uses_the_default_and_keeps_deadli
         .filter(|record| event(record) == "platform-database")
         .collect();
     assert_eq!(starts.len(), 1, "{starts:?}");
-    assert_eq!(starts[0]["steps_applied"], json!([31]), "{starts:?}");
-    assert_eq!(starts[0]["structure_step"], 31, "{starts:?}");
+    assert_eq!(starts[0]["steps_applied"], json!([31, 32]), "{starts:?}");
+    assert_eq!(starts[0]["structure_step"], 32, "{starts:?}");
     retention::assert_default(&retention::read(&vm, &alice()));
     assert_eq!(
         retention::application_expiry(&sql, "board"),

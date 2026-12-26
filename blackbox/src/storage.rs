@@ -1009,6 +1009,49 @@ pub fn legacy_private_user(root: &Path, application: &str, user: &str) -> PathBu
     private_root(root).join(crate::body::sha256_hex(&input))
 }
 
+/// The portable marker inside a storage root's reserved private subtree
+/// that matches the root to the installation's durable identity.
+pub fn private_marker(root: &Path) -> PathBuf {
+    private_root(root).join(".vibe-installation")
+}
+
+/// The private namespace directory holding one `docs/file` of `text`.
+pub fn private_namespace_with_file(root: &Path, text: &str) -> PathBuf {
+    let needle = format!("/docs/file ({} bytes)", text.len());
+    let stored = tree(root);
+    let matching: Vec<&String> = stored
+        .iter()
+        .filter(|line| line.ends_with(&needle))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected one private file of {} bytes in {stored:?}",
+        text.len()
+    );
+    root.join(matching[0].strip_suffix(&needle).unwrap())
+}
+
+/// Copies the whole storage root, hidden entries, modes and extended
+/// attributes included, to a new path as an offline backup or restore.
+pub fn copy_storage_root(from: &Path, to: &Path) {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .unwrap_or_else(|e| panic!("cannot create {}: {e}", parent.display()));
+    }
+    let mut cp = Command::new("/usr/bin/cp");
+    cp.env_clear().args(["-a", "--"]).arg(from).arg(to);
+    let finished = run_to_exit(cp, Duration::from_secs(60))
+        .unwrap_or_else(|problem| panic!("cannot copy {}: {problem}", from.display()));
+    assert!(
+        finished.status.is_some_and(|status| status.success()),
+        "cp -a {} {} failed: {}",
+        from.display(),
+        to.display(),
+        finished.stderr
+    );
+}
+
 /// Every entry under `dir`, not following links, as `<relative path>` plus
 /// `/` for a folder, ` -> <target>` for a link, ` |` for a FIFO, sorted;
 /// with each file's size and an empty list when `dir` is not there.

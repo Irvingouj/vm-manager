@@ -639,9 +639,27 @@ pub fn create_when_free(create: impl Fn() -> Response) {
     );
 }
 
-/// Undo the retention period setting step (31) on a stopped, disposable
+/// Undo the private Storage root binding step (32) on a stopped,
+/// disposable installation.
+pub fn revert_private_storage_step(sql: &Sql) {
+    sql.batch(
+        "BEGIN;
+         DROP TABLE private_storage_root;
+         DELETE FROM structure_steps WHERE number=32;
+         COMMIT",
+    );
+    assert_eq!(
+        sql.value("SELECT max(number) FROM structure_steps")
+            .as_deref(),
+        Some("31")
+    );
+}
+
+/// Undo the retention period setting step (31), together with the
+/// private Storage root binding step above it, on a stopped, disposable
 /// installation.
 pub fn revert_retention_setting_step(sql: &Sql) {
+    revert_private_storage_step(sql);
     sql.batch(
         "BEGIN;
          DROP TABLE retention;

@@ -1673,6 +1673,7 @@ fn check_private_namespaces(namespace: Namespace) {
     assert_eq!(std::fs::read(&shared).unwrap(), b"shared-data");
 
     let new = storage.vm.api_as(&carol());
+    new.create_application(APP).expect_status(201);
     new.share_with_everyone(APP);
     new.send_version(APP, &version).expect_status(201);
     storage

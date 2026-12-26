@@ -13,8 +13,9 @@ use blackbox::logs::{from_to, go_back};
 use blackbox::people::{alice, bob, carol, installer};
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, version_body_of};
 use blackbox::storage::{
-    CHUNK_BOUND, FILE_BOUND, FILE_WRITERS, MARKETING, Place, Storage, kill, legacy_private_user,
-    op, tree, version_body_with_kinds,
+    CHUNK_BOUND, FILE_BOUND, FILE_WRITERS, MARKETING, Place, Storage, copy_storage_root, kill,
+    legacy_private_application, legacy_private_user, op, private_marker,
+    private_namespace_with_file, tree, version_body_with_kinds,
 };
 use blackbox::{User, VmOptions, wait};
 use serde_json::{Value, json};
@@ -624,4 +625,581 @@ fn failed_private_storage_removal_keeps_the_name_reserved_and_retries() {
     s.vm.api_as(&carol())
         .create_application(APP)
         .expect_status(201);
+}
+
+fn missing_root_until_restored(legacy: bool) {
+    let mut s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    if legacy {
+        let Storage { vm, place } = s;
+        let stopped = kill(vm);
+        sql.batch("UPDATE applications SET private_by_id=false WHERE name='private-files'");
+        s = Storage {
+            vm: stopped.start(),
+            place,
+        };
+    }
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let root = s.root();
+    let namespace = private_namespace_with_file(&root, "private-data");
+    if legacy {
+        assert_eq!(namespace, legacy_private_application(&root, APP));
+    } else {
+        assert_ne!(namespace, legacy_private_application(&root, APP));
+    }
+    assert!(
+        private_marker(&root).is_file(),
+        "using private Storage did not write the portable marker"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("1"),
+        "using private Storage did not bind the root to the installation"
+    );
+    let relative = namespace.strip_prefix(&root).unwrap().to_path_buf();
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    let moved = s.place.base.join(if legacy {
+        "missed-root-legacy"
+    } else {
+        "missed-root-current"
+    });
+    std::fs::rename(&root, &moved).unwrap();
+    admin::expire(&sql, APP);
+    wait::until(
+        "the expired Application claimed while the root is away",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some()
+                .then_some(())
+        },
+    );
+    let carol_api = s.vm.api_as(&carol());
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some(),
+            "cleanup released an Application whose storage root is away"
+        );
+        assert_eq!(
+            carol_api.create_application(APP).status,
+            409,
+            "the name was released while the storage root is away"
+        );
+        assert!(
+            moved.join(&relative).join("docs/file").exists(),
+            "the moved private file disappeared"
+        );
+    });
+    std::fs::rename(&moved, &root).unwrap();
+    wait::until(
+        "name released after the storage root returns",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !root.join(&relative).exists())
+            .then_some(())
+        },
+    );
+    assert!(
+        !namespace.exists(),
+        "restored cleanup kept the private namespace"
+    );
+    let replacement = s.vm.api_as(&carol());
+    replacement.create_application(APP).expect_status(201);
+    replacement.share_with_everyone(APP);
+    replacement
+        .send_version(APP, &version_body_with_kinds(&built(APP).bundle, &[]))
+        .expect_status(201);
+    s.vm.get_as(&bob(), APP, "/application/serve")
+        .expect_status(404);
+}
+
+#[test]
+fn missing_private_storage_root_keeps_the_current_namespace_claimed_until_restored() {
+    missing_root_until_restored(false);
+}
+
+#[test]
+fn missing_private_storage_root_keeps_the_legacy_namespace_claimed_until_restored() {
+    missing_root_until_restored(true);
+}
+
+#[test]
+fn missing_private_storage_root_survives_restarts_until_the_original_root_is_back() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let root = s.root();
+    let namespace = private_namespace_with_file(&root, "private-data");
+    assert!(
+        private_marker(&root).is_file(),
+        "using private Storage did not write the portable marker"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("1"),
+        "using private Storage did not bind the root to the installation"
+    );
+    let relative = namespace.strip_prefix(&root).unwrap().to_path_buf();
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    let moved = s.place.base.join("missing-across-restart");
+    std::fs::rename(&root, &moved).unwrap();
+    let Storage { vm, place } = s;
+    let stopped = kill(vm);
+    admin::set_expiry_in_past(&sql, APP, 1);
+    let vm = stopped.start();
+    let s = Storage { vm, place };
+    wait::until(
+        "the expired Application claimed after a restart without its root",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some()
+                .then_some(())
+        },
+    );
+    let carol_api = s.vm.api_as(&carol());
+    wait::rounds(5, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some()
+        );
+        assert_eq!(carol_api.create_application(APP).status, 409);
+        assert!(moved.join(&relative).join("docs/file").exists());
+    });
+    let Storage { vm, place } = s;
+    let stopped = kill(vm);
+    let vm = stopped.start();
+    let _s = Storage { vm, place };
+    wait::rounds(4, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some(),
+            "a second restart without the root released the Application"
+        );
+        assert!(moved.join(&relative).join("docs/file").exists());
+    });
+    std::fs::rename(&moved, &root).unwrap();
+    wait::until(
+        "name released after the root was restored",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !root.join(&relative).exists())
+            .then_some(())
+        },
+    );
+    assert!(!namespace.exists());
+}
+
+#[test]
+fn starting_without_a_storage_root_after_binding_keeps_the_claim_until_the_original_root() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let root = s.root();
+    let namespace = private_namespace_with_file(&root, "private-data");
+    assert!(
+        private_marker(&root).is_file(),
+        "using private Storage did not write the portable marker"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("1"),
+        "using private Storage did not bind the root to the installation"
+    );
+    let relative = namespace.strip_prefix(&root).unwrap().to_path_buf();
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    let Storage { vm, place } = s;
+    let stopped = kill(vm);
+    admin::set_expiry_in_past(&sql, APP, 1);
+    let vm = stopped.start_with_root(None);
+    let s = Storage { vm, place };
+    wait::until(
+        "the expired Application claimed without a storage root",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some()
+                .then_some(())
+        },
+    );
+    let carol_api = s.vm.api_as(&carol());
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some(),
+            "cleanup released the Application without a configured storage root"
+        );
+        assert_eq!(carol_api.create_application(APP).status, 409);
+        assert!(root.join(&relative).join("docs/file").exists());
+    });
+    let Storage { vm, place } = s;
+    let stopped = kill(vm);
+    let vm = stopped.start_with_root(Some(&root));
+    let _s = Storage { vm, place };
+    wait::until(
+        "name released after the original storage root returned",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !root.join(&relative).exists())
+            .then_some(())
+        },
+    );
+    assert!(!namespace.exists());
+}
+
+#[test]
+fn empty_substituted_root_at_the_same_path_is_not_adopted_and_runtime_restore_works() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let root = s.root();
+    let namespace = private_namespace_with_file(&root, "private-data");
+    assert!(
+        private_marker(&root).is_file(),
+        "using private Storage did not write the portable marker"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("1"),
+        "using private Storage did not bind the root to the installation"
+    );
+    let relative = namespace.strip_prefix(&root).unwrap().to_path_buf();
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    let Storage { vm, place } = s;
+    let moved = place.base.join("original-root-substituted");
+    let stopped = kill(vm);
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let vm = stopped.start();
+    let s = Storage { vm, place };
+    let empty = tree(&root);
+    assert!(
+        empty.is_empty(),
+        "expected an empty substituted root: {empty:?}"
+    );
+    wait::until(
+        "the expired Application claimed with an empty substituted root",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some()
+                .then_some(())
+        },
+    );
+    let carol_api = s.vm.api_as(&carol());
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some(),
+            "an empty substituted root let cleanup release the Application"
+        );
+        assert_eq!(carol_api.create_application(APP).status, 409);
+        assert_eq!(tree(&root), empty, "the substituted root was written");
+        assert!(
+            !private_marker(&root).exists(),
+            "the substituted root was adopted and got a marker"
+        );
+        assert!(moved.join(&relative).join("docs/file").exists());
+    });
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+    wait::until(
+        "name released after restoring the original root at the same path",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !root.join(&relative).exists())
+            .then_some(())
+        },
+    );
+    assert!(!namespace.exists());
+}
+
+#[test]
+fn a_different_storage_root_path_is_not_adopted_while_the_original_root_is_bound() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let root = s.root();
+    let namespace = private_namespace_with_file(&root, "private-data");
+    assert!(
+        private_marker(&root).is_file(),
+        "using private Storage did not write the portable marker"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("1"),
+        "using private Storage did not bind the root to the installation"
+    );
+    let relative = namespace.strip_prefix(&root).unwrap().to_path_buf();
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    let Storage { vm, place } = s;
+    let wrong = place.base.join("different-empty-root");
+    std::fs::create_dir(&wrong).unwrap();
+    let stopped = kill(vm);
+    let vm = stopped.start_with_root(Some(&wrong));
+    let s = Storage { vm, place };
+    let empty = tree(&wrong);
+    wait::until(
+        "the expired Application claimed with a different root path",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some()
+                .then_some(())
+        },
+    );
+    let carol_api = s.vm.api_as(&carol());
+    wait::rounds(6, Duration::from_millis(250), |_| {
+        assert!(
+            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                .is_some(),
+            "a different root path let cleanup release the Application"
+        );
+        assert_eq!(carol_api.create_application(APP).status, 409);
+        assert_eq!(tree(&wrong), empty, "the different root path was written");
+        assert!(!private_marker(&wrong).exists());
+        assert!(root.join(&relative).join("docs/file").exists());
+    });
+    let Storage { vm, place } = s;
+    let stopped = kill(vm);
+    let vm = stopped.start_with_root(Some(&root));
+    let _s = Storage { vm, place };
+    wait::until(
+        "name released after returning to the bound root path",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !root.join(&relative).exists())
+            .then_some(())
+        },
+    );
+    assert!(!namespace.exists());
+}
+
+#[test]
+fn recovered_offline_storage_copy_at_a_new_path_deletes_the_expired_namespace() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let root = s.root();
+    let namespace = private_namespace_with_file(&root, "private-data");
+    let relative = namespace.strip_prefix(&root).unwrap().to_path_buf();
+    let marker = private_marker(&root);
+    assert!(
+        marker.is_file(),
+        "private Storage must bind a portable marker inside .vibe-staging/private-v1"
+    );
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    let Storage { vm, place } = s;
+    let stopped = kill(vm);
+    let recovered = place.base.join("recovered-root");
+    copy_storage_root(&root, &recovered);
+    assert!(private_marker(&recovered).is_file());
+    assert_eq!(
+        std::fs::read(private_marker(&recovered)).unwrap(),
+        std::fs::read(&marker).unwrap(),
+        "the offline copy did not carry the portable marker"
+    );
+    assert_eq!(
+        std::fs::read(recovered.join(&relative).join("docs/file")).unwrap(),
+        b"private-data"
+    );
+    admin::set_expiry_in_past(&sql, APP, 1);
+    let vm = stopped.start_with_root(Some(&recovered));
+    let s = Storage { vm, place };
+    wait::until(
+        "name released from the recovered storage copy",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !recovered.join(&relative).exists())
+            .then_some(())
+        },
+    );
+    assert!(
+        !recovered.join(&relative).exists(),
+        "the recovered namespace survived expiry"
+    );
+    assert!(
+        root.join(&relative).join("docs/file").exists(),
+        "cleanup changed the offline original"
+    );
+    s.vm.api_as(&carol())
+        .create_application(APP)
+        .expect_status(201);
+}
+
+#[test]
+fn an_installation_that_never_used_private_storage_expires_without_a_root() {
+    let s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    let root = s.root();
+    assert!(
+        !private_marker(&root).exists(),
+        "sending a Version without using private Storage bound a marker"
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("0"),
+        "an installation that never used private Storage has a binding"
+    );
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    let Storage { vm, place } = s;
+    let moved = place.base.join("unused-root-moved");
+    std::fs::rename(&root, &moved).unwrap();
+    let stopped = kill(vm);
+    admin::set_expiry_in_past(&sql, APP, 1);
+    let vm = stopped.start_with_root(None);
+    let s = Storage { vm, place };
+    wait::until(
+        "name released without any storage root",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+            .then_some(())
+        },
+    );
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("0")
+    );
+    s.vm.api_as(&carol())
+        .create_application(APP)
+        .expect_status(201);
+}
+
+#[test]
+fn pre_marker_private_files_are_bound_on_upgrade_when_the_original_root_is_present() {
+    // Before platform step 32 only the original root (with hidden entries)
+    // can be tied to the existing private files; this test has that root.
+    let s = Storage::start();
+    install_private(&s, APP);
+    let sql = platform_sql(&s.vm);
+    let put = upload(
+        request(&s, APP, &bob(), "/application/put"),
+        b"private-data",
+    );
+    assert_eq!(put.json()["size"], "private-data".len());
+    let root = s.root();
+    let namespace = private_namespace_with_file(&root, "private-data");
+    let relative = namespace.strip_prefix(&root).unwrap().to_path_buf();
+    let marker = private_marker(&root);
+    assert!(marker.is_file());
+    let Storage { vm, place } = s;
+    let stopped = kill(vm);
+    std::fs::remove_file(&marker).unwrap();
+    admin::revert_private_storage_step(&sql);
+    assert!(!private_marker(&root).exists());
+    let vm = stopped.start();
+    let s = Storage { vm, place };
+    let answer = s.vm.get_as(&bob(), APP, "/application/serve");
+    assert_eq!(
+        answer.expect_status(200).body(),
+        b"private-data",
+        "existing pre-marker files must stay usable on the original root"
+    );
+    assert!(
+        private_marker(&root).is_file(),
+        "the upgrade or first use did not bind the original root"
+    );
+    let owner = s.vm.api_as(&installer());
+    admin::delete(&owner, APP);
+    admin::expire(&sql, APP);
+    wait::until(
+        "name released after pre-marker cleanup",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        || {
+            (sql.value(
+                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
+            )
+            .is_some()
+                && !root.join(&relative).exists())
+            .then_some(())
+        },
+    );
+    assert!(!namespace.exists());
 }
