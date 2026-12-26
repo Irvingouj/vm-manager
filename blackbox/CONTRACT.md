@@ -1736,7 +1736,7 @@ vibe deploy [--project <directory>] [--allow-data-loss] [--timeout <seconds>] [-
 The project, `node`, the packages, the folder of its own in `TMPDIR`, the process groups, an interruption and the way a tool's words are quoted are as for `vibe check`. `--timeout` (300 seconds without it; `deploy-timed-out`, the message naming what it was doing) holds everything the command does on the machine; sending the Version has its own end, below. What is looked at, in this order, each ending the command when it does not hold:
 
 1. The command line (`2`), the project (`not-a-project`), the sign-in (`4`).
-2. **Git.** `git` on the `PATH` (`git-missing`, exit code `1`); the project directory is the working-tree root of a Git repository with at least one commit (`not-a-repository`, exit code `1`; also a repository whose commits are not named by 40 hex digits, the SHA-256 object format, since the platform records a commit by them); a project in a strict subdirectory of a repository is refused as `nested-project` (see "A dedicated repository rooted at the project" under "Git hosting"); and **nothing of the project's folder is uncommitted**: no file changed, staged, removed or untracked (ignored files do not count), else reason `uncommitted-changes`, exit code `1`, with `"files": [ "<path relative to the project>", ... ]` (each file by its own path, also those of a folder git does not know and those whose names have spaces or other letters, a file renamed by both its names, in the order of their paths; at most 50, and `"more": <n>` when there are more), and a message that says to commit them and deploy again. The Version's commit is the repository's `HEAD`.
+2. **Git.** `git` on the `PATH` (`git-missing`, exit code `1`); the project directory is the working-tree root of a Git repository with at least one commit as Git itself reports it through read-only discovery (`not-a-repository`, exit code `1` for missing or invalid repository metadata or no commit; also a repository whose commits are not named by 40 hex digits, the SHA-256 object format, since the platform records a commit by them); a project for which Git reports a different working-tree root, including a stale `.git` marker inside an enclosing repository, `core.worktree` elsewhere or a strict subdirectory is refused as `nested-project` (see "A dedicated repository rooted at the project" under "Git hosting"); and **nothing of the project's folder is uncommitted**: no file changed, staged, removed or untracked (ignored files do not count), else reason `uncommitted-changes`, exit code `1`, with `"files": [ "<path relative to the project>", ... ]` (each file by its own path, also those of a folder git does not know and those whose names have spaces or other letters, a file renamed by both its names, in the order of their paths; at most 50, and `"more": <n>` when there are more), and a message that says to commit them and deploy again. The Version's commit is the repository's `HEAD`.
 3. `node` and the packages, as for `vibe check`.
 4. **The Application.** A Manifest that cannot be read has no name to look for: this step is left out and the checks of step 6 end the deploy. When the installation has an Application of the Manifest's name and the User is not a Contributor of it: exit code `3`, reason `not-a-contributor`; the message names its Contributors and says to ask one of them, or to choose another `name` in `manifest.ts`. Nothing is built or sent. When it has none, the deploy will create it.
 5. **Each declared Resource is pulled again**, as `vibe pull` does. A structure that has changed since it was pulled is written into `resources/<name>/` (the only files a deploy changes in the project). A Resource the User holds no Grant on cannot be pulled, and neither can one whose shared database does not answer (`structure-unavailable`): the pulled definition in the project is used as it is, with the fingerprint its second line gives, and the deploy warns (below). A declared Resource that is not registered, or not pulled, is left to the checks.
@@ -6096,21 +6096,30 @@ Choices made by the agent for this ticket:
 - **A dedicated repository rooted at the project.** `vibe deploy`,
   `vibe push` and `vibe source-target` (including plain Git through
   `--application`, and their MCP tool calls) accept a project only when
-  the project directory is the working-tree root of its Git repository:
-  the nearest enclosing repository's working-tree top is the project
-  directory itself. A project in a strict subdirectory of a repository is
+  the project directory is the working-tree root of its Git repository as
+  Git itself reports it through read-only discovery: the reported
+  top-level working-tree directory is the project directory itself. The
+  mere presence of a `.git` directory or file is not evidence: a stale or
+  empty `.git` marker inside a project that Git discovers in an enclosing
+  repository, and a repository whose `core.worktree` makes Git report
+  another working-tree root, are refused. A project in a strict
+  subdirectory of a repository or reporting another working-tree root is
   refused with exit code `1`, reason `nested-project`, before packing,
   building, creating an Application, publishing source, recording a push
-  or Version, or asking for source confirmation. The message says that the
-  project is inside a larger repository, to separate it into its own
+  or Version, or asking for source confirmation. If Git cannot resolve a
+  working tree and a committed HEAD from the project (missing or invalid
+  repository metadata, or an invalid working-tree root), the project
+  fails closed as `not-a-repository` with exit code `1`. The message for
+  `nested-project` says that the project is inside a larger repository or
+  outside its reported working-tree root, to separate it into its own
   repository at the project root, and that nothing was built or sent. No
-  flag overrides this, and the tool never selects a subdirectory, filters
-  objects, rewrites history or makes a new commit. A project whose own
-  working-tree root is the project directory (including a linked worktree)
-  is accepted even if another repository encloses it. A dedicated
-  repository at the root can still contain sensitive history; this refusal
-  grants no permission to upload source, and each publication still needs
-  the Builder's explicit approval.
+  flag overrides these refusals, and the tool never selects a
+  subdirectory, filters objects, rewrites history or makes a new commit. A
+  project whose own working-tree root Git reports as the project directory
+  (including a linked worktree) is accepted even if another repository
+  encloses it. A dedicated repository at the root can still contain
+  sensitive history; this refusal grants no permission to upload source,
+  and each publication still needs the Builder's explicit approval.
 - For every target require both `--allow-source-upload` and
   `--confirm-source <confirmation>` in the CLI and MCP. Return exit 3
   `source-upload-confirmation-required` and `error.confirmation` for
