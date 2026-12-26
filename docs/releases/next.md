@@ -4,7 +4,9 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 ## Built-in Git and deployment (platform database step 30)
 
-Use the updated Compose files. They add a persistent `git-data` volume.
+Before replacing the Compose files, follow the
+[upgrade instructions](../../deploy/README.md#upgrading) for the installed
+version. The updated files add a persistent `git-data` volume.
 Back it up and restore it together with PostgreSQL as described in the
 [backup instructions](../../deploy/README.md#backing-up-and-restoring).
 
