@@ -607,6 +607,9 @@ pub(crate) enum Then {
     ApplicationVersion,
     /// A Platform administrator, then `404` for an Application not there.
     ApplicationSwitch,
+    /// A Platform administrator, then `404` for an Application or its own
+    /// database not there.
+    ApplicationHistoryKeys,
     /// `404` for a Resource that is not there.
     Resource,
     /// A Platform administrator, then `404` for a Resource not there.
@@ -642,6 +645,7 @@ impl<H: ApiHost> ApiRoute<H> {
             Then::Application => self.on_wrong(applications::standing_then_405::<H>),
             Then::ApplicationVersion => self.on_wrong(applications::version_then_405::<H>),
             Then::ApplicationSwitch => self.on_wrong(applications::switch_then_405::<H>),
+            Then::ApplicationHistoryKeys => self.on_wrong(applications::history_keys_then_405::<H>),
             Then::Resource => self.on_wrong(resources::found_then_405::<H>),
             Then::ResourceGrants => self.on_wrong(resources::grants_then_405::<H>),
         }

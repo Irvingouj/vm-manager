@@ -375,6 +375,7 @@ impl Ready<'_> {
             tls: endpoint.tls.is_some(),
             outbound_private: self.outbound_words,
         });
+        let own = Arc::clone(&loaded.own);
         let api = Api::new(
             loaded.registry,
             loaded.resources,
@@ -393,6 +394,7 @@ impl Ready<'_> {
                 public: endpoint.public,
                 everyone_write_page: crate::dashboard::everyone_write_page,
             },
+            own,
         );
         Ok(Installation {
             installed: Arc::new(Installed::new(

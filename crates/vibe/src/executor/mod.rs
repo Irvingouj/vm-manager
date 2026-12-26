@@ -54,7 +54,9 @@ use crate::limits::{Current, LimitSet};
 use crate::log;
 use crate::platform_db::{Cause, sql};
 use crate::shares::Holding;
-pub use identity::{IdentityKey, LabelActor, RewriteToken, identity};
+pub use identity::{
+    IdentityKey, IdentityKeyState, IdentityKeys, LabelActor, RewriteToken, identity,
+};
 pub use wire::PgBool;
 use wire::{Connection, Exchange, WireError};
 
@@ -130,6 +132,12 @@ pub const GRACE: Duration = Duration::from_secs(2);
 /// taken not to answer, and the connection is dropped from the program's
 /// side (`how` `dropped`).
 pub const END_FROM_OUTSIDE: Duration = Duration::from_secs(5);
+
+/// How long a new operation or a transaction's begin waits for a rotation of
+/// the own database's keys to commit. A rotation waits for operations already
+/// holding the read side, so this is above the default statement limit and
+/// bounded.
+const KEY_WAIT: Duration = Duration::from_secs(30);
 
 words! {
     /// Why a statement was cancelled: the `reason` of the program's
@@ -228,7 +236,7 @@ pub enum Level {
 /// Application's own database `vm.actor` too, sent as parameters. A label
 /// only: Application SQL can overwrite it in its own transaction, and
 /// nothing on the platform relies on it. On an own database whose pool
-/// has the keys ([`Pool::with_identity_key`]) the same values are also
+/// has the keys ([`Pool::with_identity_keys`]) the same values are also
 /// attached signed, as `vm.ctx`, which is what `vm.identity()` and the
 /// Change history rely on.
 #[derive(Clone, Copy, Debug)]
@@ -447,9 +455,10 @@ pub struct Pool {
     /// Connections not in use: at most `limits.size`, since each stands for
     /// a permit given back.
     idle: Mutex<Vec<Connection>>,
-    /// An own database's keys: with them, every operation whose label has
-    /// an actor gets the signed identity attached, not only the label.
-    key: Option<Arc<IdentityKey>>,
+    /// An own database's keys and rotation gate: with them, every operation
+    /// whose label has an actor gets the signed identity attached, not only
+    /// the label.
+    keys: Option<Arc<IdentityKeys>>,
     runtime_login: Option<Box<dyn RuntimeLogin>>,
 }
 
@@ -481,7 +490,7 @@ impl Pool {
             current,
             permits: Semaphore::new(size),
             idle: Mutex::new(Vec::with_capacity(size)),
-            key: None,
+            keys: None,
             runtime_login: None,
         }
     }
@@ -494,11 +503,12 @@ impl Pool {
         RunLimits::of(self.current.now())
     }
 
-    /// The same pool, attaching a signed identity with `key` to every
-    /// operation on an own database (blackbox/CONTRACT.md, "Identity").
+    /// The same pool, attaching a signed identity with the own database's
+    /// shared keys to every operation on it (blackbox/CONTRACT.md,
+    /// "Identity"; ADR 0051).
     #[must_use]
-    pub fn with_identity_key(mut self, key: Arc<IdentityKey>) -> Self {
-        self.key = Some(key);
+    pub fn with_identity_keys(mut self, keys: Arc<IdentityKeys>) -> Self {
+        self.keys = Some(keys);
         self
     }
 
@@ -546,6 +556,47 @@ impl Pool {
             self.report("an operation of a level this login is not for");
             return Ok(unavailable());
         }
+        // The read side of an own database's keys is held until the
+        // statement ends: a rotation waits for it, and new work waits for a
+        // rotation to commit before it uses a key.
+        let key_guard = match &self.keys {
+            Some(keys) => {
+                let waiting = tokio::time::timeout(KEY_WAIT, keys.read());
+                let guard = tokio::select! {
+                    biased;
+                    reason = stop.given_up() => return Err(reason),
+                    guard = waiting => guard,
+                };
+                match guard {
+                    Ok(guard) => {
+                        if keys.is_stale() {
+                            self.report("the own database's keys are being reconciled");
+                            return Ok(unavailable());
+                        }
+                        Some(guard)
+                    }
+                    Err(_) => {
+                        self.report("the own database's keys were not free in time");
+                        return Ok(unavailable());
+                    }
+                }
+            }
+            None => None,
+        };
+        let own_key = match (&self.keys, &key_guard) {
+            (None, _) => None,
+            (Some(_), Some(guard)) => match guard.as_ref() {
+                Some(state) => Some(state.key()),
+                None => {
+                    self.report("the own database's keys are not known");
+                    return Ok(unavailable());
+                }
+            },
+            (Some(_), None) => {
+                self.report("the own database's keys are not known");
+                return Ok(unavailable());
+            }
+        };
         let checkout = self.limits.checkout;
         let acquired = tokio::select! {
             biased;
@@ -572,7 +623,7 @@ impl Pool {
             params,
             values,
             label,
-            own: self.key.as_deref().map(|key| wire::Keyed {
+            own: own_key.map(|key| wire::Keyed {
                 key,
                 deadline: Instant::now() + limits.statement,
             }),
@@ -970,16 +1021,56 @@ impl Held<'_> {
         isolation: Option<Isolation>,
         label: Label<'_>,
     ) -> Result<Duration, Cause> {
+        let limit = self.pool.current.now().statement_time();
+        let started = Instant::now();
+        let deadline = started + limit;
+        // The name is an `Arc`: shared, not copied.
+        self.whose = Some(label.application.clone());
+        // A transaction releases the read side after its identity is
+        // attached, so a rotation can proceed while it stays open
+        // (ADR 0051).
+        let key_guard = match &self.pool.keys {
+            Some(keys) => match tokio::time::timeout_at(deadline, keys.read()).await {
+                Ok(guard) => {
+                    if keys.is_stale() {
+                        self.connection = None;
+                        self.pool
+                            .report("the own database's keys are being reconciled");
+                        return Err(Cause::Server(None));
+                    }
+                    Some(guard)
+                }
+                Err(_) => {
+                    self.connection = None;
+                    self.pool
+                        .report("the own database's keys were not free in time");
+                    return Err(Cause::TimedOut(limit));
+                }
+            },
+            None => None,
+        };
+        let own_key = match (&self.pool.keys, &key_guard) {
+            (None, _) => None,
+            (Some(_), Some(guard)) => match guard.as_ref() {
+                Some(state) => Some(state.key()),
+                None => {
+                    self.connection = None;
+                    self.pool.report("the own database's keys are not known");
+                    return Err(Cause::Server(None));
+                }
+            },
+            (Some(_), None) => {
+                self.connection = None;
+                self.pool.report("the own database's keys are not known");
+                return Err(Cause::Server(None));
+            }
+        };
         let begin = wire::Begin {
             level: self.level,
             isolation,
             label,
-            key: self.pool.key.as_deref(),
+            key: own_key,
         };
-        let limit = self.pool.current.now().statement_time();
-        let started = Instant::now();
-        // The name is an `Arc`: shared, not copied.
-        self.whose = Some(label.application.clone());
         let Some(connection) = self.connection.as_mut() else {
             return Err(Cause::Connection);
         };
@@ -987,7 +1078,6 @@ impl Held<'_> {
         self.stage = Stage::Begun;
         // A stale checkout gets one replacement within the original begin
         // deadline, including the time to connect and authenticate.
-        let deadline = started + limit;
         let mut began = connection.begin_transaction(&begin, deadline).await;
         if matches!(began, Err(Exchange::Stale | Exchange::Shutdown)) && was_reused {
             self.connection = None;
@@ -1198,7 +1288,7 @@ impl Held<'_> {
         // A read-write transaction on an own database is committed only
         // after the check (blackbox/CONTRACT.md, "What a migration leaves
         // behind").
-        let checking = if self.pool.key.is_some() && self.level == Level::Write {
+        let checking = if self.pool.keys.is_some() && self.level == Level::Write {
             wire::Checking::Checked
         } else {
             wire::Checking::Unchecked

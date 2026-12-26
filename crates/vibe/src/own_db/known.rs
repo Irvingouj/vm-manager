@@ -1,12 +1,12 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio_postgres::Row;
 
 use crate::application_name::ApplicationName;
 use crate::credentials::NotServed;
-use crate::executor::IdentityKey;
+use crate::executor::IdentityKeys;
 use crate::hidden::HiddenText;
 use crate::log;
 use crate::platform_db::FromRow;
@@ -88,8 +88,9 @@ pub(super) struct Known {
     pub(super) runtime_password: Secret,
     /// Shared even across eviction and recreation of the runtime pool.
     pub(super) repair: parking_lot::Mutex<Arc<tokio::sync::OnceCell<crate::executor::Repair>>>,
-    /// Its keys, once read.
-    pub(super) key: OnceLock<Arc<IdentityKey>>,
+    /// Its current keys and generation, shared across its pools and
+    /// migrations and with a rotation (ADR 0051).
+    pub(super) keys: Arc<IdentityKeys>,
     /// Brought to [`FORM`], its migration role closed, in this program's
     /// run.
     pub(super) in_form: AtomicBool,
@@ -119,7 +120,7 @@ impl Known {
             platform_password,
             runtime_password,
             repair: parking_lot::Mutex::default(),
-            key: OnceLock::new(),
+            keys: Arc::new(IdentityKeys::new()),
             in_form: AtomicBool::new(false),
             turn: tokio::sync::Mutex::new(()),
             comparing: tokio::sync::Mutex::new(()),

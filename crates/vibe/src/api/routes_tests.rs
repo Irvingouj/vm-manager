@@ -325,7 +325,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 46] = {
+const POLICY: [Policy; 47] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -469,6 +469,12 @@ const POLICY: [Policy; 46] = {
         Policy {
             uri: "/v1/applications/a/enable",
             pattern: "/v1/applications/{name}/enable",
+            taken: &[("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/applications/a/history-keys/rotate",
+            pattern: "/v1/applications/{name}/history-keys/rotate",
             taken: &[("POST", Admin)],
             others: Admin,
         },

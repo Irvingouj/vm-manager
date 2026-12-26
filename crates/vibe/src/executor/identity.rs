@@ -16,7 +16,10 @@
 //! by the identity itself. What the log can show of it, sent again in any
 //! other transaction, has the wrong tag there.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use sha2::{Digest, Sha256};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::application_name::ApplicationName;
 use crate::hidden::{Hidden, HiddenKey, HiddenText};
@@ -109,6 +112,80 @@ impl IdentityKey {
             .chain_update(inner)
             .finalize();
         crate::hex::encode(&tag)
+    }
+}
+
+/// The current key pair and generation of one own database, as the host
+/// holds them in memory. No `Display`; its `Debug` shows nothing of the keys.
+#[derive(Debug)]
+pub struct IdentityKeyState {
+    key: IdentityKey,
+    generation: u64,
+}
+
+impl IdentityKeyState {
+    /// The pair read from, or made by a rotation in, `vm.keys`.
+    pub fn new(key: IdentityKey, generation: u64) -> Self {
+        Self { key, generation }
+    }
+
+    /// The key pair operations attach with.
+    pub fn key(&self) -> &IdentityKey {
+        &self.key
+    }
+
+    /// The generation the pair was made at.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// One own database's current keys and generation, shared by its runtime
+/// pool and its migrations. A read side is held while a key is used through
+/// the `BEGIN` or operation it attaches; a rotation takes the write side,
+/// changes the own database's keys and then publishes the new state
+/// (ADR 0051).
+#[derive(Debug, Default)]
+pub struct IdentityKeys {
+    current: RwLock<Option<IdentityKeyState>>,
+    /// Whether a rotation whose answer was lost or failed after it was sent
+    /// may have changed `vm.keys` without the held state being updated; a
+    /// stale state is reconciled before any new own-database work uses it.
+    stale: AtomicBool,
+}
+
+impl IdentityKeys {
+    /// No keys read or rotated yet in this program's run.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The read side: waits while a rotation holds the write side.
+    pub async fn read(&self) -> RwLockReadGuard<'_, Option<IdentityKeyState>> {
+        self.current.read().await
+    }
+
+    /// The write side: held by a rotation while it changes the own database
+    /// and publishes the new pair and generation.
+    pub async fn write(&self) -> RwLockWriteGuard<'_, Option<IdentityKeyState>> {
+        self.current.write().await
+    }
+
+    /// Whether the held keys may be behind a rotation whose outcome is not
+    /// known yet.
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
+    }
+
+    /// Marks the held keys as possibly behind a rotation (called before a
+    /// failed or timed-out rotation releases the write side).
+    pub fn mark_stale(&self) {
+        self.stale.store(true, Ordering::Release);
+    }
+
+    /// Marks the held keys as reconciled with `vm.keys`.
+    pub fn mark_fresh(&self) {
+        self.stale.store(false, Ordering::Release);
     }
 }
 
