@@ -79,6 +79,11 @@ unicode-normalization.workspace = true
 # Every error type derives `thiserror::Error` (AGENTS.md, Rust rules).
 thiserror.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# The machine's host name for the browser sign-in (src/tool/browser.rs), from
+# the system rather than an environment variable or command.
+whoami.workspace = true
+
 [build-dependencies]
 base64.workspace = true
 flate2.workspace = true
