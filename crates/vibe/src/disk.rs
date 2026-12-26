@@ -285,7 +285,7 @@ pub(crate) fn write_new_atomic_at(
     folder: BorrowedFd<'_>,
     name: &str,
     content: &[u8],
-    mode: Option<u32>,
+    mode: Option<RawMode>,
 ) -> Result<(), WriteNew> {
     let prefix = format!(".{name}.");
     remove_leftovers_at(folder, &prefix);
@@ -310,7 +310,7 @@ fn create_new_at(
     folder: BorrowedFd<'_>,
     name: &str,
     content: &[u8],
-    mode: Option<u32>,
+    mode: Option<RawMode>,
 ) -> io::Result<()> {
     let fd = rustix::fs::openat(
         folder,

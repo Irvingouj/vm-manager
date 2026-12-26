@@ -42,10 +42,12 @@ pub fn unix_seconds_of(time: SystemTime) -> Option<i64> {
 
 /// A file's modification time from its `st_mtime` seconds and
 /// `st_mtime_nsec` nanoseconds: `None` for a malformed or overflowing pair
-/// rather than a time near the epoch that would look stale.
-pub(crate) fn unix_time_of(seconds: i64, nanos: u64) -> Option<SystemTime> {
+/// rather than a time near the epoch that would look stale. The nanosecond
+/// field's integer type differs by target (a signed `c_long` on Apple), so
+/// it is converted once here and a negative value is refused.
+pub(crate) fn unix_time_of(seconds: i64, nanos: impl TryInto<u32>) -> Option<SystemTime> {
     let seconds = u64::try_from(seconds).ok()?;
-    let nanos = u32::try_from(nanos).ok()?;
+    let nanos: u32 = nanos.try_into().ok()?;
     if nanos >= 1_000_000_000 {
         return None;
     }
