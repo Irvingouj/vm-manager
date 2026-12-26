@@ -15,6 +15,7 @@ use blackbox::Vm;
 use blackbox::deploy::{
     BUILDERS, Deployed, commit_all, deploy, deploy_approved, deploy_in_words, deploy_project,
     deploy_with_env, git_ok, head, init_repository, path_without_git, project_tree, signed_in,
+    toplevel,
 };
 use blackbox::people::dana;
 use blackbox::project::{manifest_ts, write_checked};
@@ -249,7 +250,7 @@ fn at_most_50_files_are_named_and_then_how_many_more() {
 }
 
 #[test]
-fn a_project_in_a_sub_folder_of_a_repository_counts_only_its_own_folder() {
+fn a_project_in_a_sub_folder_of_a_repository_is_refused_as_nested_project() {
     let vm = vm();
     let machine = signed_in(&vm);
     let root = TempProject::new("deploy-sub-folder");
@@ -258,31 +259,76 @@ fn a_project_in_a_sub_folder_of_a_repository_counts_only_its_own_folder() {
     fs::write(app.join("manifest.ts"), manifest_ts("sub-board", "{}")).unwrap();
     root.write("README.md", "The repository's own file.\n");
     init_repository(&root.dir);
-    let commit = commit_all(&root.dir, "first");
+    let _commit = commit_all(&root.dir, "first");
+    assert_ne!(
+        toplevel(&app).canonicalize().unwrap(),
+        app.canonicalize().unwrap(),
+        "the harness's own check: the app is nested in the repository"
+    );
 
-    // Outside the project's folder: changed and untracked. They do not count.
+    // Changes outside the project's folder do not change the refusal, and
+    // nothing of the project or the repository is written.
     root.write("README.md", "Changed outside the project.\n");
     root.write("other.txt", "Untracked outside the project.\n");
-    let deployed = Deployed::of(&deploy_approved(&machine, &app, &[]));
-    assert_eq!(deployed.version, 1);
+    let before = project_tree(&app);
+    let message = deploy(&machine, &app, &[]).json_error(1, "nested-project");
+    let lower = message.to_lowercase();
+    let enclosing = lower.contains("repository")
+        && (lower.contains("inside")
+            || lower.contains("within")
+            || lower.contains("subdirectory")
+            || lower.contains("subfolder")
+            || lower.contains("larger")
+            || lower.contains("enclosing")
+            || lower.contains("outer"));
+    let separate =
+        (lower.contains("separate") || lower.contains("own") || lower.contains("dedicated"))
+            && lower.contains("repository");
+    let nothing = (lower.contains("nothing") || lower.contains("not ") || lower.contains("no "))
+        && (lower.contains("built") || lower.contains("build"))
+        && (lower.contains("sent") || lower.contains("send") || lower.contains("upload"));
+    assert!(
+        lower.contains("project")
+            && enclosing
+            && separate
+            && (lower.contains("root")
+                || lower.contains("top level")
+                || lower.contains("top-level")
+                || lower.contains("project directory"))
+            && nothing,
+        "expected the message to say the project is inside a larger repository, to separate it into its own repository at the project root, and that nothing was built or sent, got {message:?}"
+    );
+    assert_not_created(&vm, "sub-board", "nested project");
     assert_eq!(
-        deployed.git_commit, commit,
-        "expected the repository's HEAD"
+        before.differences(&project_tree(&app)),
+        Vec::<String>::new()
     );
 
-    // Inside it: named relative to the project, not to the repository.
+    // No flag overrides the refusal.
+    let confirmation = "0".repeat(64);
+    deploy(
+        &machine,
+        &app,
+        &[
+            "--allow-source-upload",
+            "--confirm-source",
+            confirmation.as_str(),
+            "--allow-data-loss",
+        ],
+    )
+    .json_error(1, "nested-project");
+    assert_not_created(&vm, "sub-board", "nested project with approvals");
+
+    // Uncommitted changes inside the project still end as nested-project,
+    // and the tool writes nothing in the project.
     fs::write(app.join("src/index.ts"), "// changed\nexport {};\n").unwrap();
-    assert_uncommitted(
-        &deploy(&machine, &app, &[]),
-        &["src/index.ts"],
-        "a change inside the project's folder",
-    );
+    let inside = project_tree(&app);
+    deploy(&machine, &app, &[]).json_error(1, "nested-project");
     assert_eq!(
-        vm.api_as(&dana().in_groups(&[BUILDERS]))
-            .versions("sub-board")
-            .len(),
-        1
+        inside.differences(&project_tree(&app)),
+        Vec::<String>::new()
     );
+    assert_not_created(&vm, "sub-board", "nested project with uncommitted changes");
 }
 
 #[test]

@@ -683,7 +683,7 @@ fn data_loss_comes_first_and_a_later_migration_failure_keeps_the_consented_push(
 }
 
 #[test]
-fn subdirectory_consent_covers_deleted_files_but_no_unrelated_branch() {
+fn nested_subdirectory_is_refused_before_consent_and_sends_no_history() {
     let vm = vm();
     let machine = signed_in(&vm);
     let root = TempProject::new("hosted-nested");
@@ -693,7 +693,7 @@ fn subdirectory_consent_covers_deleted_files_but_no_unrelated_branch() {
     root.write("outside.txt", "Other project\n");
     root.write("deleted.txt", "Earlier contents\n");
     init_repository(&root.dir);
-    let ancestor = commit_all(&root.dir, "Original tree");
+    commit_all(&root.dir, "Original tree");
     fs::remove_file(root.path("deleted.txt")).unwrap();
     let selected = commit_all(&root.dir, "Remove old file");
     git_ok(&root.dir, &["switch", "--orphan", "unrelated"]);
@@ -701,10 +701,115 @@ fn subdirectory_consent_covers_deleted_files_but_no_unrelated_branch() {
     let unrelated = commit_all(&root.dir, "Independent history");
     let blob = git_ok(&root.dir, &["rev-parse", "HEAD:unrelated.txt"]);
     git_ok(&root.dir, &["switch", "main"]);
+    let head_before = head(&root.dir);
+    let refs_before = git_ok(
+        &root.dir,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let objects_before = git_ok(&root.dir, &["count-objects", "-v"]);
+    let status_before = git_ok(&root.dir, &["status", "--porcelain"]);
 
-    asks_for_source(&deploy(&machine, &app, &[]));
+    // Nested mode is refused before asking for source consent, and no
+    // approval overrides it.
+    let message = deploy(&machine, &app, &[]).json_error(1, "nested-project");
+    let lower = message.to_lowercase();
+    let enclosing = lower.contains("repository")
+        && (lower.contains("inside")
+            || lower.contains("within")
+            || lower.contains("subdirectory")
+            || lower.contains("subfolder")
+            || lower.contains("larger")
+            || lower.contains("enclosing")
+            || lower.contains("outer"));
+    let separate =
+        (lower.contains("separate") || lower.contains("own") || lower.contains("dedicated"))
+            && lower.contains("repository");
+    let nothing = (lower.contains("nothing") || lower.contains("not ") || lower.contains("no "))
+        && (lower.contains("built") || lower.contains("build"))
+        && (lower.contains("sent") || lower.contains("send") || lower.contains("upload"));
+    assert!(
+        lower.contains("project")
+            && enclosing
+            && separate
+            && (lower.contains("root")
+                || lower.contains("top level")
+                || lower.contains("top-level")
+                || lower.contains("project directory"))
+            && nothing,
+        "expected a nested-project refusal that names the enclosing repository, the project root and that nothing was built or sent, got {message:?}"
+    );
+    let confirmation = "0".repeat(64);
+    deploy(
+        &machine,
+        &app,
+        &[UPLOAD, "--confirm-source", confirmation.as_str(), LOSS],
+    )
+    .json_error(1, "nested-project");
+
+    // Nothing was hosted: no Application, no clone.
+    vm.api_as(&dana().in_groups(&[BUILDERS]))
+        .get_application(APP)
+        .expect_status(404);
+    let dest = machine.root().join("not-hosted");
+    assert_ne!(clone_into(&machine, &dest).code, Some(0));
+    assert!(!dest.join(".git").exists());
+
+    // The repository, including its deleted history and unrelated branch,
+    // is as it was; nothing was committed, rewritten or published.
+    assert_eq!(head(&root.dir), head_before);
+    assert_eq!(head(&root.dir), selected);
     assert_eq!(
-        Deployed::of(&approved_deploy(&machine, &app)).git_commit,
+        git_ok(
+            &root.dir,
+            &["for-each-ref", "--format=%(refname) %(objectname)"]
+        ),
+        refs_before
+    );
+    assert_eq!(git_ok(&root.dir, &["count-objects", "-v"]), objects_before);
+    assert_eq!(git_ok(&root.dir, &["status", "--porcelain"]), status_before);
+    assert_eq!(
+        git_ok(&root.dir, &["rev-parse", "HEAD:unrelated.txt"]),
+        blob
+    );
+    assert_eq!(
+        git_ok(&root.dir, &["cat-file", "-t", &unrelated]).trim(),
+        "commit"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path("outside.txt")).unwrap(),
+        "Other project\n"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("manifest.ts")).unwrap(),
+        manifest_ts(APP, "{}")
+    );
+}
+
+#[test]
+fn root_consent_covers_deleted_files_but_no_unrelated_branch() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let project = TempProject::new("hosted-root-history");
+    write_checked(&project.dir);
+    project.write("manifest.ts", &manifest_ts(APP, "{}"));
+    project.write("outside.txt", "Other project\n");
+    project.write("deleted.txt", "Earlier contents\n");
+    init_repository(&project.dir);
+    let ancestor = commit_all(&project.dir, "Original tree");
+    fs::remove_file(project.path("deleted.txt")).unwrap();
+    let selected = commit_all(&project.dir, "Remove old file");
+    git_ok(&project.dir, &["switch", "--orphan", "unrelated"]);
+    project.write("unrelated.txt", "Other branch only\n");
+    let unrelated = commit_all(&project.dir, "Independent history");
+    let blob = git_ok(&project.dir, &["rev-parse", "HEAD:unrelated.txt"]);
+    git_ok(&project.dir, &["switch", "main"]);
+
+    // At the repository's own root, consent covers the whole history
+    // reachable from the selected commit, including deleted files, but
+    // no unrelated branch.
+    asks_for_source(&deploy(&machine, &project.dir, &[]));
+    assert_eq!(
+        Deployed::of(&approved_deploy(&machine, &project.dir)).git_commit,
         selected
     );
     let dest = machine.root().join("whole");
@@ -725,11 +830,13 @@ fn subdirectory_consent_covers_deleted_files_but_no_unrelated_branch() {
     assert_ne!(clone_into(&machine, &dest).code, Some(0));
     assert_eq!(fs::read_to_string(dest.join("keep")).unwrap(), "Untouched");
 
-    root.write("outside.txt", "Updated outside the Application\n");
-    let next = commit_all(&root.dir, "Another change");
-    asks_for_source(&push(&machine, &app, &[]));
+    // A later push still sends only the selected commit's reachable
+    // history, never the unrelated branch.
+    project.write("outside.txt", "Updated outside the Application\n");
+    let next = commit_all(&project.dir, "Another change");
+    asks_for_source(&push(&machine, &project.dir, &[]));
     history(&machine, &[(&selected, "dana")]);
-    published(&approved_push(&machine, &app), &next);
+    published(&approved_push(&machine, &project.dir), &next);
     let updated = machine.root().join("updated");
     checkout(&machine, &updated, &next);
     assert_eq!(
