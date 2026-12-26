@@ -17,7 +17,7 @@ use blackbox::own_database::{Migration, Own, OwnDatabase, comment_of, literal, m
 use blackbox::people::{dana, installer};
 use blackbox::records::{event, request_of};
 use blackbox::sql::Sql;
-use blackbox::{Vm, VmOptions, assert_api_error, wait};
+use blackbox::{Response, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const APP: &str = "source-availability";
@@ -253,6 +253,12 @@ fn checkpoint_bundle(marker: &str) -> String {
     format!("globalThis.default = {{ fetch() {{ return new Response('{marker}'); }} }};")
 }
 
+struct SourceLossAttempt {
+    waiting: Option<String>,
+    answer: Response,
+    displaced: DisplacedPath,
+}
+
 fn held_own_database_name(postgres: &HeldPostgres, application: &str) -> String {
     postgres
         .superuser()
@@ -336,7 +342,11 @@ fn source_loss_after_committed_migration_refuses_without_version_and_retry_recor
         .data_home()
         .join("checkpoint-source-repository");
     held.hold();
-    let (waiting, answer, displaced) = thread::scope(|scope| {
+    let SourceLossAttempt {
+        waiting,
+        answer,
+        displaced,
+    } = thread::scope(|scope| {
         let request = owner
             .request(&format!("/v1/applications/{APP}/versions"))
             .method("POST")
@@ -362,7 +372,11 @@ fn source_loss_after_committed_migration_refuses_without_version_and_retry_recor
             .join()
             .expect("the Version request thread ended")
             .expect("the Version request was answered");
-        (waiting, answer, displaced)
+        SourceLossAttempt {
+            waiting,
+            answer,
+            displaced,
+        }
     });
     assert!(
         waiting.is_some(),

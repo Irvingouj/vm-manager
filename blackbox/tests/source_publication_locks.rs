@@ -13,11 +13,22 @@ use std::time::Duration;
 use blackbox::http::Response;
 use blackbox::people::{alice, dana};
 use blackbox::postgres::Platform;
-use blackbox::source::{commit_of, publish_with};
+use blackbox::source::{PublishedSource, commit_of, publish_with};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
 const LOCK_GRACE: Duration = Duration::from_millis(400);
+
+struct SerializedPublication {
+    first: std::thread::Result<PublishedSource>,
+    second: std::thread::Result<PublishedSource>,
+    early: bool,
+}
+
+struct StripePublicationPair {
+    first: std::thread::Result<PublishedSource>,
+    second: std::thread::Result<PublishedSource>,
+}
 
 struct FakeRepository {
     application_id: i64,
@@ -113,7 +124,11 @@ fn different_commits_and_users_of_one_repository_serialize_and_use_the_latest_ti
     let released = Arc::new(AtomicBool::new(false));
     let shared_platform = &platform;
 
-    let (first, second, early) = thread::scope(|scope| {
+    let SerializedPublication {
+        first,
+        second,
+        early,
+    } = thread::scope(|scope| {
         let first_state = Arc::clone(&state);
         let first_user = dana().id;
         let first_commit_for_thread = first_commit.clone();
@@ -179,7 +194,11 @@ fn different_commits_and_users_of_one_repository_serialize_and_use_the_latest_ti
         let early = second_early_post_rx.recv_timeout(LOCK_GRACE).is_ok();
         released.store(true, Ordering::SeqCst);
         release_tx.send(()).expect("release the first source POST");
-        (first.join(), second.join(), early)
+        SerializedPublication {
+            first: first.join(),
+            second: second.join(),
+            early,
+        }
     });
     assert!(
         !early,
@@ -196,7 +215,7 @@ fn different_commits_and_users_of_one_repository_serialize_and_use_the_latest_ti
     let repository = state.lock().unwrap();
     assert_eq!(
         repository.published,
-        vec![first_commit.clone(), second_commit.clone()]
+        vec![first_commit, second_commit.clone()]
     );
     assert_eq!(repository.tip.as_deref(), Some(second_commit.as_str()));
 }
@@ -214,7 +233,11 @@ fn same_commit_callers_wait_for_one_publication_and_reuse_its_receipt() {
     let released = Arc::new(AtomicBool::new(false));
     let shared_platform = &platform;
 
-    let (first, second, early) = thread::scope(|scope| {
+    let SerializedPublication {
+        first,
+        second,
+        early,
+    } = thread::scope(|scope| {
         let first_state = Arc::clone(&state);
         let first_user = dana().id;
         let first_commit = commit.clone();
@@ -285,7 +308,11 @@ fn same_commit_callers_wait_for_one_publication_and_reuse_its_receipt() {
         let early = second_early_rx.recv_timeout(LOCK_GRACE).is_ok();
         released.store(true, Ordering::SeqCst);
         release_tx.send(()).expect("release the first source POST");
-        (first.join(), second.join(), early)
+        SerializedPublication {
+            first: first.join(),
+            second: second.join(),
+            early,
+        }
     });
     assert!(
         !early,
@@ -316,7 +343,7 @@ fn different_repositories_publish_on_different_stripes() {
     let (release_tx, release_rx) = sync_channel(1);
     let shared_platform = &platform;
 
-    let (first, second) = thread::scope(|scope| {
+    let StripePublicationPair { first, second } = thread::scope(|scope| {
         let state = Arc::clone(&first_state);
         let user = dana().id;
         let commit_for_thread = first_commit.clone();
@@ -363,7 +390,10 @@ fn different_repositories_publish_on_different_stripes() {
         release_tx
             .send(())
             .expect("release the first repository POST");
-        (first.join(), second)
+        StripePublicationPair {
+            first: first.join(),
+            second,
+        }
     });
     let first = first.unwrap_or_else(|_| panic!("the first publication panicked"));
     let second = second.unwrap_or_else(|_| panic!("the second publication panicked"));

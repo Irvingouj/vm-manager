@@ -360,7 +360,17 @@ bounded checks and Git reads to observe missing, unreadable or invalid
 files; it does not promise to detect silent bit rot, external disk
 corruption that still reads as valid, forged filesystem results, tampering
 on paths never read, or corruption after recording. Restoring matching
-Postgres and Git backups from the same point remains required. Versions
+Postgres and Git backups from the same point remains required.
+
+Cost measured on the local Linux development machine (2026-12-26): a
+generated representative repository of 165 files, 3 commits and 178
+objects installed a 3,941,137-byte pack, still under the 5 MiB and 50,000
+object bounds. On one capped core, a CLI deploy (publish plus the three
+bounded source checks) took about 3.01–3.16 s and a direct API Version
+submission with the same commit and receipt took 195–209 ms. After CLI
+success, direct API success and a source-unavailable refusal, the server's
+own TMPDIR contained no `vibe-git-*` work directory. These are local
+single-core observations, not a production latency guarantee. Versions
 already recorded keep their original source status and remain available:
 historical unverified Versions stay readable as `unverified`, and no new
 Version may be unverified. Local runs create local Versions without an
