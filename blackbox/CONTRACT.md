@@ -5931,7 +5931,7 @@ Confirmation of write access for everyone applies to one command, the exact Reso
 
 If a request to change Contributors or sharing, go back or record a Version has waited for the Application write lock, the program checks the User's standing again after the wait. A completed removal from the Contributors or from the only Group of the platform granting that standing leaves the User unable to make the change. The response is the existing 403 `not-a-contributor`. Remaining a Contributor in another way still suffices. An earlier check for the route keeps the same refusal order, including before reading the body.
 
-Recording also checks the latest Version's migrations after the wait. A later send cannot truncate a list that was extended while it waited. The existing `migrations-diverged` refusal applies. An own database migration committed before a refusal stays committed and the next send must still match it. An accepted change may finish after a later change of standing.
+Recording also checks the latest Version's migrations after the wait. A later send cannot truncate a list that was extended while it waited. The existing `migrations-diverged` refusal applies. An own database migration committed before a refusal stays committed and the next send must still match it. For a Version submission, acceptance occurs only after all pre-recording validation (including any bounded Git source validation) has finished and current standing has been checked again under the recording lock, before recording; while that final Git validation still awaits its outcome the submission is not yet accepted, and a standing change completed before this final check refuses it. Once accepted, a later change of standing does not cancel the accepted change's completion, as before.
 
 ### Shared Application commands
 
@@ -6221,6 +6221,17 @@ to, push to, synchronize with or back up those remotes.
     the own database's migrations, restore the matching Git store and
     Postgres from the same backup point, and retry; a `503` found at
     recording does not mean the own database was unchanged.
+- **Acceptance point.** While the final bounded Git source validation
+  still awaits its outcome, the Version is not yet accepted. After that
+  wait and before recording, the program checks current standing again
+  under the recording lock, including mutable platform Group membership
+  changes that can complete during the Git wait. A standing change
+  completed before that check refuses the submission as `403
+  not-a-contributor` without recording a Version or changing serving
+  (migrations already committed at the recording checkpoint stay
+  committed). Once this final standing check has accepted the
+  submission, a later change of standing does not cancel completion of
+  that accepted recording, per the existing accepted-change rule.
   A receipt mismatch stays `404 no-source` and is decided before reading
   the repository. Existing source-publication retry semantics stay exact:
   a request whose `request_id` already has a committed receipt still

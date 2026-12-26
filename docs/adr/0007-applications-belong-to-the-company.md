@@ -344,6 +344,16 @@ the repository. Source publication retries keep their existing semantics:
 a publication whose `request_id` already has a committed receipt returns
 the prior receipt without reading or modifying the repository.
 
+A Version is not accepted while the final bounded Git validation still
+waits for its outcome. After that validation and before recording, current
+standing is checked again under the recording lock, including mutable
+platform Group membership that can change during the wait. A standing
+change completed before this check refuses the Version (`403
+not-a-contributor`) without recording it or changing serving; migrations
+already committed stay committed. Once this final check accepts the
+submission, a later standing change does not cancel completion of the
+accepted recording, preserving the existing accepted-change rule.
+
 This verifies source availability at those checks, not how the submitted
 bundle was built and not continuous monitoring. It relies on the existing
 bounded checks and Git reads to observe missing, unreadable or invalid
