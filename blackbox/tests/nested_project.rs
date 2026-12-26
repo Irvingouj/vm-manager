@@ -20,7 +20,7 @@ use blackbox::deploy::{
 };
 use blackbox::mcp::Client;
 use blackbox::people::dana;
-use blackbox::project::{manifest_ts, write_checked};
+use blackbox::project::{Tree, manifest_ts, write_checked};
 use blackbox::sdk::TempProject;
 use blackbox::tool::{Machine, Run};
 use blackbox::vm::vm;
@@ -172,12 +172,12 @@ fn assert_nested_message(message: &str, context: &str) {
     );
 }
 
-fn assert_refused_nested(run: &Run, context: &str) -> String {
-    let message = run.json_error(1, "nested-project");
+fn assert_refused_reason(run: &Run, reason: &str, context: &str) -> String {
+    let message = run.json_error(1, reason);
     let body = run.json();
     assert!(
         body["error"].get("confirmation").is_none(),
-        "{context}: expected no source confirmation for a nested project, got\n{}",
+        "{context}: expected no source confirmation for a refusal, got\n{}",
         run.describe()
     );
     assert_ne!(
@@ -186,6 +186,11 @@ fn assert_refused_nested(run: &Run, context: &str) -> String {
         "{context}: expected no Application creation claim, got\n{}",
         run.describe()
     );
+    message
+}
+
+fn assert_refused_nested(run: &Run, context: &str) -> String {
+    let message = assert_refused_reason(run, "nested-project", context);
     assert_nested_message(&message, context);
     message
 }
@@ -219,6 +224,101 @@ fn assert_unchanged_before_after(before: &RepoState, dir: &Path, context: &str) 
         repo_state(dir),
         "{context}: expected the repository's HEAD, refs, history, reflog, objects and status unchanged"
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GitStoreState {
+    head: String,
+    refs: String,
+    history: String,
+    reflog: String,
+    objects: String,
+    unreachable: String,
+}
+
+fn git_store_state(dir: &Path) -> GitStoreState {
+    GitStoreState {
+        head: git_ok(dir, &["rev-parse", "HEAD"]),
+        refs: git_ok(dir, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+        history: git_ok(dir, &["rev-list", "--objects", "--all"]),
+        reflog: git_ok(dir, &["reflog", "show", "--all", "--format=%H %gs"]),
+        objects: git_ok(dir, &["count-objects", "-v"]),
+        unreachable: git_ok(dir, &["fsck", "--full", "--unreachable", "--no-reflogs"]),
+    }
+}
+
+fn assert_store_unchanged(before: &GitStoreState, dir: &Path, context: &str) {
+    assert_eq!(
+        *before,
+        git_store_state(dir),
+        "{context}: expected the repository's HEAD, refs, history, reflog and objects unchanged"
+    );
+}
+
+fn existing_application(vm: &Vm, name: &str) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(name).expect_status(201);
+    let pushes = owner
+        .get(&format!("/v1/applications/{name}/pushes"))
+        .expect_status(200)
+        .json();
+    let versions = owner.versions(name);
+    (pushes, versions)
+}
+
+fn assert_existing_application_unchanged(
+    vm: &Vm,
+    name: &str,
+    pushes_before: &serde_json::Value,
+    versions_before: &[serde_json::Value],
+    context: &str,
+) {
+    let after = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    assert_eq!(
+        after
+            .get(&format!("/v1/applications/{name}/pushes"))
+            .expect_status(200)
+            .json(),
+        *pushes_before,
+        "{context}: expected the existing Application's pushes unchanged"
+    );
+    assert_eq!(
+        after.versions(name),
+        versions_before.to_vec(),
+        "{context}: expected the existing Application's Versions unchanged"
+    );
+}
+
+fn assert_project_refused(
+    vm: &Vm,
+    machine: &Machine,
+    project: &Path,
+    new_name: &str,
+    existing_name: &str,
+    reason: &str,
+    context: &str,
+) {
+    assert_refused_reason(
+        &source_target_run(machine, project, None),
+        reason,
+        &format!("{context}: source-target in project mode"),
+    );
+    assert_refused_reason(
+        &source_target_run(machine, project, Some(existing_name)),
+        reason,
+        &format!("{context}: source-target in plain Git mode"),
+    );
+    assert_refused_reason(
+        &deploy_run(machine, project, &[]),
+        reason,
+        &format!("{context}: deploy"),
+    );
+    assert_refused_reason(
+        &push_run(machine, existing_name, project, &[]),
+        reason,
+        &format!("{context}: push"),
+    );
+    assert_application_absent(vm, new_name, context);
 }
 
 #[test]
@@ -467,6 +567,452 @@ fn nested_source_target_is_refused_in_project_and_plain_git_modes() {
         "nested source-target wrote inside the project"
     );
     assert_unchanged_before_after(&repo_before, &root.dir, "nested source-target");
+}
+
+fn stale_git_marker_project(
+    label: &str,
+    name: &str,
+) -> (TempProject, std::path::PathBuf, std::path::PathBuf) {
+    let root = TempProject::new(label);
+    let app = root.path("app");
+    write_checked(&app);
+    fs::write(app.join("manifest.ts"), manifest_ts(name, "{}")).unwrap();
+    root.write("README.md", "The enclosing repository's own file.\n");
+    root.write(
+        "plain/note.txt",
+        "A plain Git project in a strict subdirectory.\n",
+    );
+    init_repository(&root.dir);
+    commit_all(&root.dir, "Enclosing repository");
+    // Empty stale markers added after the commit are not independent
+    // repositories: Git still discovers the enclosing committed repository.
+    fs::create_dir_all(app.join(".git")).unwrap();
+    let plain = root.path("plain");
+    fs::create_dir_all(plain.join(".git")).unwrap();
+    assert!(
+        fs::read_dir(app.join(".git")).unwrap().next().is_none(),
+        "the harness's own check: the stale .git directory is empty"
+    );
+    assert_eq!(
+        toplevel(&app).canonicalize().unwrap(),
+        root.dir.canonicalize().unwrap()
+    );
+    assert_eq!(
+        toplevel(&plain).canonicalize().unwrap(),
+        root.dir.canonicalize().unwrap()
+    );
+    assert_eq!(
+        git_ok(&root.dir, &["status", "--porcelain"]),
+        "",
+        "the harness's own check: the enclosing repository is clean"
+    );
+    (root, app, plain)
+}
+
+#[test]
+fn stale_empty_git_directory_is_refused_by_source_target_project_mode() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let new_name = "stale-git-target-project-new";
+    let (root, app, _plain) = stale_git_marker_project("stale-git-target-project", new_name);
+    let repo_before = repo_state(&root.dir);
+    let app_before = Tree::of(&app);
+
+    assert_refused_nested(
+        &source_target_run(&machine, &app, None),
+        "stale .git source-target in project mode",
+    );
+    let words = source_target_words(&machine, &app);
+    words.text_error(1);
+    assert_nested_message(&words.stderr, "stale .git source-target in words");
+
+    assert_application_absent(&vm, new_name, "stale .git source-target");
+    assert_eq!(
+        Tree::of(&app).differences(&app_before),
+        Vec::<String>::new(),
+        "stale .git source-target wrote inside the project"
+    );
+    assert_unchanged_before_after(&repo_before, &root.dir, "stale .git source-target");
+}
+
+#[test]
+fn stale_empty_git_directory_is_refused_by_plain_source_target() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let existing_name = "stale-git-target-plain-existing";
+    let new_name = "stale-git-target-plain-new";
+    let (pushes_before, versions_before) = existing_application(&vm, existing_name);
+    let (root, app, plain) = stale_git_marker_project("stale-git-target-plain", new_name);
+    let repo_before = repo_state(&root.dir);
+    let app_before = Tree::of(&app);
+    let plain_before = Tree::of(&plain);
+
+    assert_refused_nested(
+        &source_target_run(&machine, &app, Some(existing_name)),
+        "stale .git source-target in plain Git mode with --application",
+    );
+    assert_refused_nested(
+        &source_target_run(&machine, &plain, Some(existing_name)),
+        "stale .git plain directory source-target with --application",
+    );
+
+    assert_application_absent(&vm, new_name, "stale .git plain source-target");
+    assert_existing_application_unchanged(
+        &vm,
+        existing_name,
+        &pushes_before,
+        &versions_before,
+        "stale .git plain source-target",
+    );
+    assert_eq!(
+        Tree::of(&app).differences(&app_before),
+        Vec::<String>::new(),
+        "stale .git plain source-target wrote inside the project"
+    );
+    assert_eq!(
+        Tree::of(&plain).differences(&plain_before),
+        Vec::<String>::new(),
+        "stale .git plain source-target wrote inside the plain directory"
+    );
+    assert_unchanged_before_after(&repo_before, &root.dir, "stale .git plain source-target");
+}
+
+#[test]
+fn stale_empty_git_directory_is_refused_by_deploy() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let new_name = "stale-git-deploy-new";
+    let (root, app, _plain) = stale_git_marker_project("stale-git-deploy", new_name);
+    let repo_before = repo_state(&root.dir);
+    let app_before = Tree::of(&app);
+    let confirmation = "0".repeat(64);
+    let overriding = [
+        "--allow-data-loss",
+        "--allow-source-upload",
+        "--confirm-source",
+        confirmation.as_str(),
+    ];
+
+    assert_refused_nested(
+        &deploy_run(&machine, &app, &[]),
+        "stale .git deploy without approvals",
+    );
+    assert_refused_nested(
+        &deploy_run(&machine, &app, &overriding),
+        "stale .git deploy with every approval flag",
+    );
+    let words = deploy_words(&machine, &app, &[]);
+    words.text_error(1);
+    assert_nested_message(&words.stderr, "stale .git deploy in words");
+
+    assert_application_absent(&vm, new_name, "stale .git deploy");
+    assert_eq!(
+        Tree::of(&app).differences(&app_before),
+        Vec::<String>::new(),
+        "stale .git deploy wrote inside the project"
+    );
+    assert_unchanged_before_after(&repo_before, &root.dir, "stale .git deploy");
+}
+
+#[test]
+fn stale_empty_git_directory_is_refused_by_push() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let existing_name = "stale-git-push-existing";
+    let new_name = "stale-git-push-new";
+    let (pushes_before, versions_before) = existing_application(&vm, existing_name);
+    let (root, app, _plain) = stale_git_marker_project("stale-git-push", new_name);
+    let repo_before = repo_state(&root.dir);
+    let app_before = Tree::of(&app);
+    let confirmation = "0".repeat(64);
+
+    assert_refused_nested(
+        &push_run(&machine, existing_name, &app, &[]),
+        "stale .git push without approvals",
+    );
+    assert_refused_nested(
+        &push_run(
+            &machine,
+            existing_name,
+            &app,
+            &[
+                "--allow-source-upload",
+                "--confirm-source",
+                confirmation.as_str(),
+            ],
+        ),
+        "stale .git push with every approval flag",
+    );
+
+    assert_application_absent(&vm, new_name, "stale .git push");
+    assert_existing_application_unchanged(
+        &vm,
+        existing_name,
+        &pushes_before,
+        &versions_before,
+        "stale .git push",
+    );
+    assert_eq!(
+        Tree::of(&app).differences(&app_before),
+        Vec::<String>::new(),
+        "stale .git push wrote inside the project"
+    );
+    assert_unchanged_before_after(&repo_before, &root.dir, "stale .git push");
+}
+
+#[test]
+fn core_worktree_reporting_another_existing_worktree_is_nested_project() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let existing_name = "core-worktree-existing-board";
+    let new_name = "core-worktree-new-board";
+    let (pushes_before, versions_before) = existing_application(&vm, existing_name);
+
+    let holder = TempProject::new("core-worktree-diff");
+    let repo = holder.path("repo");
+    let other = holder.path("other");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    write_checked(&repo);
+    fs::write(repo.join("manifest.ts"), manifest_ts(new_name, "{}")).unwrap();
+    init_repository(&repo);
+    let commit = commit_all(&repo, "Project repository");
+    holder.write("other/other.txt", "Another existing worktree.\n");
+    git_ok(&repo, &["config", "core.worktree", other.to_str().unwrap()]);
+    // Deterministic construct: Git 2.44+ reports the existing alternate
+    // worktree root, while the valid repository metadata still lives in
+    // `repo/.git`.
+    assert_eq!(
+        toplevel(&repo).canonicalize().unwrap(),
+        other.canonicalize().unwrap()
+    );
+    let store_before = git_store_state(&repo);
+    let repo_files_before = blackbox::deploy::project_tree(&repo);
+    let other_before = Tree::of(&other);
+    let config_before = fs::read_to_string(repo.join(".git/config")).unwrap();
+    let confirmation = "0".repeat(64);
+    let overriding = [
+        "--allow-data-loss",
+        "--allow-source-upload",
+        "--confirm-source",
+        confirmation.as_str(),
+    ];
+
+    assert_refused_reason(
+        &source_target_run(&machine, &repo, None),
+        "nested-project",
+        "core.worktree source-target in project mode",
+    );
+    assert_refused_reason(
+        &source_target_run(&machine, &repo, Some(existing_name)),
+        "nested-project",
+        "core.worktree source-target in plain Git mode",
+    );
+    assert_refused_reason(
+        &deploy_run(&machine, &repo, &[]),
+        "nested-project",
+        "core.worktree deploy without approvals",
+    );
+    assert_refused_reason(
+        &deploy_run(&machine, &repo, &overriding),
+        "nested-project",
+        "core.worktree deploy with every approval flag",
+    );
+    assert_refused_reason(
+        &push_run(&machine, existing_name, &repo, &[]),
+        "nested-project",
+        "core.worktree push without approvals",
+    );
+    assert_refused_reason(
+        &push_run(
+            &machine,
+            existing_name,
+            &repo,
+            &[
+                "--allow-source-upload",
+                "--confirm-source",
+                confirmation.as_str(),
+            ],
+        ),
+        "nested-project",
+        "core.worktree push with every approval flag",
+    );
+
+    assert_application_absent(&vm, new_name, "core.worktree deploy");
+    assert_existing_application_unchanged(
+        &vm,
+        existing_name,
+        &pushes_before,
+        &versions_before,
+        "core.worktree push",
+    );
+    assert_store_unchanged(&store_before, &repo, "core.worktree refusal");
+    assert_eq!(head(&repo), commit);
+    assert_eq!(
+        blackbox::deploy::project_tree(&repo).differences(&repo_files_before),
+        Vec::<String>::new(),
+        "core.worktree refusal wrote inside the project worktree"
+    );
+    assert_eq!(
+        Tree::of(&other).differences(&other_before),
+        Vec::<String>::new(),
+        "core.worktree refusal wrote inside the alternate worktree"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/config")).unwrap(),
+        config_before,
+        "core.worktree refusal changed repository configuration"
+    );
+}
+
+#[test]
+fn invalid_or_unresolvable_repository_metadata_fails_closed_as_not_a_repository() {
+    let vm = vm();
+    let machine = signed_in(&vm);
+    let existing_name = "invalid-meta-existing-board";
+    let (pushes_before, versions_before) = existing_application(&vm, existing_name);
+
+    // An empty .git directory outside any repository is not repository
+    // metadata Git can discover.
+    let empty_git = machine.root().join("invalid-empty-git");
+    write_checked(&empty_git);
+    fs::write(
+        empty_git.join("manifest.ts"),
+        manifest_ts("invalid-empty-git-board", "{}"),
+    )
+    .unwrap();
+    fs::create_dir_all(empty_git.join(".git")).unwrap();
+    let before = Tree::of(&empty_git);
+    assert_project_refused(
+        &vm,
+        &machine,
+        &empty_git,
+        "invalid-empty-git-board",
+        existing_name,
+        "not-a-repository",
+        "empty .git directory outside a repository",
+    );
+    assert_eq!(
+        Tree::of(&empty_git).differences(&before),
+        Vec::<String>::new(),
+        "empty .git directory refusal changed the project"
+    );
+
+    // A .git file pointing to a missing gitdir cannot resolve.
+    let broken = machine.root().join("invalid-broken-gitfile");
+    write_checked(&broken);
+    fs::write(
+        broken.join("manifest.ts"),
+        manifest_ts("invalid-broken-gitfile-board", "{}"),
+    )
+    .unwrap();
+    let pointer = "gitdir: /nonexistent/vibe-gitdir-for-test\n";
+    fs::write(broken.join(".git"), pointer).unwrap();
+    let before = Tree::of(&broken);
+    assert_project_refused(
+        &vm,
+        &machine,
+        &broken,
+        "invalid-broken-gitfile-board",
+        existing_name,
+        "not-a-repository",
+        "broken .git gitdir pointer",
+    );
+    assert_eq!(
+        Tree::of(&broken).differences(&before),
+        Vec::<String>::new(),
+        "broken .git pointer refusal changed the project"
+    );
+    assert_eq!(fs::read_to_string(broken.join(".git")).unwrap(), pointer);
+
+    // A repository missing its HEAD metadata still fails closed.
+    let missing_head = machine.root().join("invalid-missing-head");
+    write_checked(&missing_head);
+    fs::write(
+        missing_head.join("manifest.ts"),
+        manifest_ts("invalid-missing-head-board", "{}"),
+    )
+    .unwrap();
+    init_repository(&missing_head);
+    commit_all(&missing_head, "Base commit");
+    fs::remove_file(missing_head.join(".git/HEAD")).unwrap();
+    let before = Tree::of(&missing_head);
+    assert_project_refused(
+        &vm,
+        &machine,
+        &missing_head,
+        "invalid-missing-head-board",
+        existing_name,
+        "not-a-repository",
+        "missing HEAD metadata",
+    );
+    assert!(
+        fs::metadata(missing_head.join(".git/HEAD")).is_err(),
+        "missing HEAD refusal must not recreate HEAD"
+    );
+    assert_eq!(
+        Tree::of(&missing_head).differences(&before),
+        Vec::<String>::new(),
+        "missing HEAD refusal changed the project or repository metadata"
+    );
+
+    // A core.worktree path that does not resolve is not a valid project
+    // root, so it fails closed rather than being accepted.
+    let holder = TempProject::new("invalid-core-worktree-fixture");
+    let repo = holder.path("repo");
+    let missing_worktree = holder.path("missing-worktree");
+    fs::create_dir_all(&repo).unwrap();
+    write_checked(&repo);
+    fs::write(
+        repo.join("manifest.ts"),
+        manifest_ts("invalid-core-worktree-board", "{}"),
+    )
+    .unwrap();
+    init_repository(&repo);
+    commit_all(&repo, "Project repository");
+    git_ok(
+        &repo,
+        &[
+            "config",
+            "core.worktree",
+            missing_worktree.to_str().unwrap(),
+        ],
+    );
+    assert!(!missing_worktree.exists());
+    let store_before = git_store_state(&repo);
+    let files_before = blackbox::deploy::project_tree(&repo);
+    let config_before = fs::read_to_string(repo.join(".git/config")).unwrap();
+    assert_project_refused(
+        &vm,
+        &machine,
+        &repo,
+        "invalid-core-worktree-board",
+        existing_name,
+        "not-a-repository",
+        "unresolvable core.worktree",
+    );
+    assert!(
+        !missing_worktree.exists(),
+        "unresolvable core.worktree refusal created the worktree"
+    );
+    assert_store_unchanged(&store_before, &repo, "unresolvable core.worktree");
+    assert_eq!(
+        blackbox::deploy::project_tree(&repo).differences(&files_before),
+        Vec::<String>::new(),
+        "unresolvable core.worktree refusal changed the project"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/config")).unwrap(),
+        config_before
+    );
+
+    assert_existing_application_unchanged(
+        &vm,
+        existing_name,
+        &pushes_before,
+        &versions_before,
+        "invalid or unresolvable repository metadata",
+    );
 }
 
 #[test]
