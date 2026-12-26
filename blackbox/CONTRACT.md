@@ -7193,11 +7193,15 @@ in the own database. Both databases are used as the signed-in User.
   The form routes and the JSON routes share the same authorization,
   validation and note-writing helpers; a form field given twice
   (`incidentId` or `body`) is malformed and writes nothing. The page is a
-  bounded demo view: the whole page shows at most 100 notes in total,
-  chosen in incident then note order before any history call, and makes
-  at most one bounded history read (asking for at most the 10 newest
-  changes) per shown note; omitted notes or changes are disclosed and no
-  history is read for an omitted note. `[data-vm-note-author]` names the
+  bounded demo view: it requests at most 101 note rows — 100 displayed
+  plus one sentinel to detect omission — in incident then note order
+  before any history call, displays at most the first 100, and when the
+  sentinel arrives discloses that further notes are omitted and dispatches
+  no history read for omitted notes. For each shown note it makes one
+  bounded history read for at most 11 newest changes (10 displayed plus
+  one sentinel), displays at most the 10 newest in newest-first order, and
+  when the sentinel arrives discloses that older changes are omitted.
+  `[data-vm-note-author]` names the
   `userId` of the note's newest change only when that change is a row
   change whose `new` row matches the note's current id and body; otherwise
   it says `Unknown`, never attributing a mismatching current body to an
