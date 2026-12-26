@@ -6,7 +6,7 @@ These are the notes of changes on `main` that no release has shipped yet. When t
 
 Compose: only the image tag changed.
 
-Take a cold backup of the platform database, installation key and Storage tree before starting the new image. At startup the platform brings own databases to form 8 before serving. Existing rows, keys and Change history are preserved. Existing partitioned tables and their partitions gain the internal touch trigger used for the migration audit. No event trigger, extension, database template or superuser is needed; the installation still requires only `CREATEDB` and `CREATEROLE`, and the migration role gains `EXECUTE` only on the internal partition-audit functions. Rollback after the upgrade requires the pre-upgrade backup.
+Take a cold backup of the platform database, installation key and Storage tree before starting the new image. At startup the platform brings own databases to form 8 before serving. Existing rows, keys and Change history are preserved. During each migration transaction the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra trigger. No event trigger, extension, database template or superuser is needed; the installation still requires only `CREATEDB` and `CREATEROLE`, and the migration role gains `EXECUTE` only on the internal partition-audit functions. Rollback after the upgrade requires the pre-upgrade backup.
 
 ### Concrete migration edits for partitioned tables
 

@@ -486,7 +486,7 @@ Start the bundled installation with `docker compose up -d`. For either installat
 
 ### Own database form 8 and partitioned-table migrations
 
-On its first start, the program upgrades ready own databases to form 8 before serving. Existing rows, keys and Change history are preserved; it installs the internal partition-touch trigger on existing partitioned tables and partitions without reporting an outside change. The platform still needs only `CREATEDB` and `CREATEROLE`, with no superuser, event trigger, extension or template.
+On its first start, the program upgrades ready own databases to form 8 before serving. Existing rows, keys and Change history are preserved; installing the schema and running migrations does not report an outside change. During migrations the platform installs temporary internal partition-touch triggers and removes them before the Version commits, so ordinary Application writes carry no extra trigger. The platform still needs only `CREATEDB` and `CREATEROLE`, with no superuser, event trigger, extension or template.
 
 A migration statement that creates or attaches a partition under a table with history and changes its rows in the same statement is refused with `422 migration-refused` (`rule: "partition-capture"`); the whole Version is rolled back and the previous Version keeps serving. This includes populated tables attached by `DO`/dynamic SQL, rows changed and undone in the same statement, partitions at any depth, and partitions detached or dropped after being written in the same statement. A standalone `ALTER TABLE ... ATTACH PARTITION` is allowed only while it changes no rows.
 

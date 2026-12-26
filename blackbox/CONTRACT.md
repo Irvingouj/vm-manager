@@ -878,7 +878,7 @@ After the last migration's last statement, and before the commit, the platform m
 
 A cursor left open `WITH HOLD` is closed by the platform before the checks; its query never runs, and the Version applies.
 
-These migration checks keep the installation's privileges (`CREATEDB` and `CREATEROLE`), install no event trigger, and need no database hook or template. The migration role's only added rights are `EXECUTE` on the internal partition-audit functions (`vm.capture_touch()`, `vm.partition_touch_ok(oid)` and `vm.partition_has_rows(oid)`); it gains no access to the outbox, history tables or other `vm` functions.
+These migration checks keep the installation's privileges (`CREATEDB` and `CREATEROLE`), install no event trigger, and need no database hook or template. The migration role's only added rights are `EXECUTE` on the internal partition-audit functions (`vm.capture_touch()`, `vm.partition_touch_ok(oid)` and `vm.partition_has_rows(oid)`); it gains no access to the outbox, history tables or other `vm` functions. The partition-touch triggers exist only during a Version's migration transaction: the platform installs them before its first migration statement and removes them before committing the Version (a rollback removes them with the transaction), so ordinary Application writes outside migrations carry no such trigger.
 
 A cast of the `json-cast` kind followed by a change of a captured table in the same Version may also end as `migration-failed` with `VM003` (below): whichever comes first.
 
