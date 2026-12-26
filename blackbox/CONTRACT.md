@@ -6404,9 +6404,11 @@ interrupted before its first committed push, remain retryable.
 
 ### Hosted Git upgrades and retention
 
-- A fresh installation applies steps 1 through 30. From step 28 apply
-  retention (29), then hosted Git (30); from step 29 apply only 30.
-  Restart applies neither again. Preserve Versions as unverified legacy
+- A fresh installation applies steps 1 through 31: hosted Git is
+  step 30, then the retention period setting (31). From step 28 apply
+  retention (29), hosted Git (30) and the setting (31); from step 29
+  apply 30 then 31; from step 30 apply only 31. Restart applies none
+  again. Preserve Versions as unverified legacy
   commits, Contributor access, drift evidence and stored deletion deadlines.
   A retained Application remains inaccessible until restoration.
 - Deletion blocks Git discovery, both RPCs, tool source access and push
@@ -6590,15 +6592,18 @@ address from service immediately (ADR 0016) leaves the name reserved.
   Builder first." stays, followed by the every-invocation requirement.
   Missing or different confirmation leaves everything intact (exit 3,
   `confirmation-required`, naming the Application, immediate stop and
-  permanent loss after retention). Never infer consent. The shared help
+  permanent loss after the retention period; the message says 30 days by
+  default and that a Platform administrator can set another period for
+  future deletions). Never infer consent. The shared help
   also says only a Platform administrator can restore the Application with
-  `vibe admin restore <application>` before the 30-day retention period
-  ends, that restoration is unavailable through MCP, and that after 30
-  days cleanup permanently removes the own database, Versions, static files
-  and staged pieces, and the local hosted Git repository and its push
-  records, including platform records of external Git pushes. External Git
-  repositories themselves are untouched. Backups may still contain copies
-  made before removal.
+  `vibe admin restore <application>` before the 30-day default retention
+  period ends (30 days by default; a Platform administrator can set another
+  period for future deletions), that restoration is unavailable through
+  MCP, and that after the retention period cleanup permanently removes the
+  own database, Versions, static files and staged pieces, and the local
+  hosted Git repository and its push records, including platform records of
+  external Git pushes. External Git repositories themselves are untouched.
+  Backups may still contain copies made before removal.
 - `POST /v1/applications/<name>/delete` takes `{"confirm":"<name>"}`.
   Check Contributor standing, including current Group membership, before
   revealing confirmation errors and again under the write lock. Administrator
@@ -6620,10 +6625,13 @@ address from service immediately (ADR 0016) leaves the name reserved.
   Versions including Git commits and static files, own database and Change
   history, Contributors, sharing and private files. Current permissions
   still apply. Hosted repositories belong to Git hosting (#52).
-- The development default is 30 days fixed at deletion. Preserve Secrets
-  during retention. Cancel unfinished Jobs without replay on restore.
-  Private Storage stays on disk, isolated from replacement Applications
-  even for the same User and for files written before this upgrade.
+- The default retention period is 30 days; a Platform administrator can set
+  another period for future deletions (below). Each deletion stores its own
+  deadline, and changing the period never moves an existing deadline.
+  Preserve Secrets during retention. Cancel unfinished Jobs without replay
+  on restore. Private Storage stays on disk, isolated from replacement
+  Applications even for the same User and for files written before this
+  upgrade.
 - The deadline survives a restart. Once reached, restore is forbidden
   even if cleanup is delayed. Retry interrupted cleanup in bounded work,
   releasing the name only after the own database and Versions are gone.
@@ -6714,6 +6722,104 @@ address from service immediately (ADR 0016) leaves the name reserved.
   must leave one copy of each change. Quarantine the shipped rows with
   the same expired id; a replacement has none of them. Resume cleanup
   when the database was dropped but the reply was lost.
+
+### The retention period setting (#199)
+
+The period for future deletions is one whole number of days: default 30,
+least 1, most 365 (the bounds and shape chosen by the agent). It is kept
+in the platform database and held in memory as the limits are; an
+installation with no stored value uses the default. Setting the period or
+putting it back changes no existing `expires_at`, whether the Application
+is live, retained, restored or awaiting cleanup. A deletion stores the
+deadline `expires_at` as that deletion's time in the platform database plus
+that whole number of days of 24 hours.
+
+- `GET /v1/retention`, by anyone signed in: `200` with exactly:
+
+```json
+{ "days": 30, "default": 30, "least": 1, "most": 365,
+  "set_by": null, "set_at": null }
+```
+
+  `days` is what will hold for later deletions; `set_by` is the user id of
+  the Platform administrator who set the stored value and `set_at` the
+  RFC 3339 time; both are null while the default holds or after it is put
+  back. `GET` answers from memory and still answers while the platform
+  database is out of reach.
+- `PUT /v1/retention`, by a Platform administrator, takes the body
+  `{ "days": <whole number> }` and nothing else. `200` with that object and
+  `"changed": true` when the stored row or its setter changed; when the
+  stored row already holds that number, `200` with `"changed": false` and
+  `set_by` and `set_at` as they were. Setting 30 when no row is stored
+  stores a row: `changed` true, and `set_by` is the administrator, not
+  null. A stored row whose setter is no valid user id is written anew (the
+  value is not treated as already set).
+- `DELETE /v1/retention`, by a Platform administrator, puts the period back
+  to its default: `200` with the object above (`days` 30, `set_by` and
+  `set_at` null) and `"changed": true`, or `"changed": false` when no row
+  was stored.
+- Refused: not signed in `401`; not a Platform administrator on `PUT` or
+  `DELETE` `403` `not-an-administrator`, before the body is parsed or its
+  members and range looked at (the common body bound comes first, as
+  everywhere in the API); any other method on `/v1/retention` (`POST`,
+  `PATCH`, `HEAD`, `OPTIONS`, ...) `405` `method-not-allowed`, for any
+  signed-in User (not signed in `401` first); a body that is not exactly
+  that object (another member, no `days`, or `days` not a whole number: a
+  fraction, text, exponent, sign or null) or `days` outside 1 to 365: `400`
+  `malformed`, the message naming `days` and its range 1 to 365, nothing
+  changed.
+- The program's log has `{"event":"retention-set","days":<n>,"by":"<user id>"}`
+  for a change made by `PUT` and `{"event":"retention-put-back","by":"<user id>"}`
+  for a change made by `DELETE`; none when nothing changed.
+- **A change holds for every deletion that reads the period after the
+  change's `200`**, and survives a restart and platform database upgrade.
+  A deletion already under way keeps the period it read. Each of the three
+  requests is bounded as the administrators' requests are (10 seconds in
+  the platform database, then `503` `unavailable`), and "A write whose
+  answer is lost" holds for the two writes: one answered `503` may or may
+  not have been made. Until the program has read the period back from the
+  platform database (by itself, again and again until it has an answer;
+  within 5 seconds of the database answering again, with nothing sent again
+  and no restart), the period is what it was before that write, never a
+  third value; from then on it is what the table holds. A write sent again
+  after it was made answers `changed` false.
+- The tool (keeping “Every command”; all need a sign-in, exit code `4`,
+  until a command line error is found first):
+
+```text
+vibe retention [--json]
+vibe admin retention set <days> [--json]
+vibe admin retention reset [--json]
+```
+
+  `vibe retention` prints the API's object (`--json`) or in words the number
+  of days and, when set, the user id of who set it and the date of `set_at`
+  (`YYYY-MM-DD`), otherwise that it is the default. `set` and `reset` print
+  the API's answer (`--json`) or in words what the period now is, in days,
+  and whether it changed; when nothing changed, the words say it already
+  was that period (or already was the default). `set` with a `<days>` that
+  is not a whole number (fraction, text, exponent or sign) is exit code `2`
+  before anything is asked; a value outside 1 to 365 is the API's refusal
+  (`3`, `malformed`). A `not-an-administrator` refusal ends with exit code
+  `3`. `vibe --help` names `retention` and `vibe admin --help` names
+  `retention`.
+- The shared delete help and its `confirmation-required` refusal, and
+  `vibe admin restore`'s help, say the retention period is 30 days by
+  default and that "A Platform administrator can set another period for
+  future deletions", never promising a fixed 30-day deadline; the delete
+  help keeps its required `30-day` and `retention period` wording. The
+  command page (`site/content/commands.md`, captured by
+  `site/scripts/capture-commands.sh`), the release notes
+  (`docs/releases/next.md`) and `deploy/README.md` say the same, with the
+  same words about 30 days by default and another period for future
+  deletions.
+- The installation's page (`GET /admin/installation`) shows the period: one
+  element `data-vm-retention` with `data-vm-days="<the number>"` and
+  `data-vm-default="30"`. Its text says the number of days, that it is the
+  default when no value is set, and when set who set it (the user id) and
+  when (the date `YYYY-MM-DD` of `set_at`). Words name `vibe admin retention
+  set`. It is read-only: no form, input or button in it, and no form of the
+  page changes the period.
 
 ## The tool as a local npm package
 
