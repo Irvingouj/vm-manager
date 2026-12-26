@@ -254,19 +254,27 @@ DROP INDEX IF EXISTS vm.history_row;
 -- verification. Read-only setup keeps the virtual id without allocating
 -- an xid. The host also checks this key after each migration statement
 -- to detect a transaction ended and begun again behind its back.
+-- The two branches repeat the pid/.../timestamp_us format on purpose: keeping
+-- the pg_locks virtual-id subquery out of the read-write expression lets
+-- PL/pgSQL use simple-expression evaluation for its RETURN, without a SELECT.
 CREATE OR REPLACE FUNCTION vm.transaction_key() RETURNS text
-LANGUAGE sql VOLATILE PARALLEL UNSAFE
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
-SELECT pg_catalog.pg_backend_pid()::text
-    || '/' || CASE WHEN pg_catalog.current_setting('transaction_read_only')::boolean
-                   THEN coalesce((SELECT l.virtualtransaction FROM pg_catalog.pg_locks l
-                                   WHERE l.locktype = 'virtualxid'
-                                     AND l.pid = pg_catalog.pg_backend_pid()
-                                     AND l.virtualxid = l.virtualtransaction
-                                   LIMIT 1), '-')
-                   ELSE pg_catalog.pg_current_xact_id()::text END
-    || '/' || ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text
+BEGIN
+    IF pg_catalog.current_setting('transaction_read_only')::boolean THEN
+        RETURN pg_catalog.pg_backend_pid()::text
+            || '/' || coalesce((SELECT l.virtualtransaction FROM pg_catalog.pg_locks l
+                                WHERE l.locktype = 'virtualxid'
+                                  AND l.pid = pg_catalog.pg_backend_pid()
+                                  AND l.virtualxid = l.virtualtransaction
+                                LIMIT 1), '-')
+            || '/' || ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text;
+    END IF;
+    RETURN pg_catalog.pg_backend_pid()::text
+        || '/' || pg_catalog.pg_current_xact_id()::text
+        || '/' || ((EXTRACT(epoch FROM pg_catalog.transaction_timestamp()) * 1000000)::bigint)::text;
+END
 $f$;
 
 -- The identity attached to this transaction, as the host wrote it: the
