@@ -276,17 +276,14 @@ async fn require_git(own: &Path) -> Result<(), Ending> {
 impl Repository {
     pub(super) async fn open(project: &Path, own: &Path) -> Result<Self, Ending> {
         require_git(own).await?;
-        let root = project
-            .ancestors()
-            .find(|p| p.join(".git").exists())
-            .ok_or_else(no_commit)?;
-        if root != project {
-            return Err(nested_project());
-        }
+        // Ask Git itself to discover the repository and its working-tree
+        // root. A stale .git marker is not an independent repository, and
+        // core.worktree can make Git report another directory.
         let output = run(
-            command(root).args([
+            command(project).args([
                 "rev-parse",
                 "--path-format=absolute",
+                "--show-toplevel",
                 "--git-path",
                 "index",
                 "--git-path",
@@ -302,6 +299,7 @@ impl Repository {
         .map_err(|_| no_commit())?;
         let text = std::str::from_utf8(&output).map_err(|_| no_commit())?;
         let mut lines = text.lines();
+        let root = PathBuf::from(lines.next().ok_or_else(no_commit)?);
         let index = PathBuf::from(lines.next().ok_or_else(no_commit)?);
         let objects = PathBuf::from(lines.next().ok_or_else(no_commit)?);
         let tip = lines
@@ -309,8 +307,21 @@ impl Repository {
             .filter(|s| git::commit(s))
             .ok_or_else(no_commit)?
             .to_owned();
-        if lines.next().is_some() || !index.is_absolute() || !objects.is_absolute() {
+        if lines.next().is_some()
+            || !root.is_absolute()
+            || !index.is_absolute()
+            || !objects.is_absolute()
+        {
             return Err(no_commit());
+        }
+        // A work-tree root Git reports must resolve to a directory; a
+        // missing core.worktree fails closed instead of looking nested.
+        let root = std::fs::canonicalize(root).map_err(|_| no_commit())?;
+        if !root.is_dir() {
+            return Err(no_commit());
+        }
+        if root != project {
+            return Err(nested_project());
         }
         let metadata = own.join("read-git");
         crate::disk::create_private_folder(&metadata).map_err(|e| own_folder_failed(&e, &WHO))?;
@@ -328,7 +339,7 @@ impl Repository {
         .await
         .map_err(failed)?;
         let repo = Self {
-            root: root.to_path_buf(),
+            root,
             metadata: metadata.join(".git"),
             index,
             objects,
@@ -406,7 +417,7 @@ fn nested_project() -> Ending {
     Ending::new(
         Exit::Failed,
         "nested-project",
-        "The project is inside a larger Git repository: separate it into its own repository rooted at the project directory (git init, then commit), then try again. Nothing was built or sent.".to_owned(),
+        "The project is not the working-tree root Git reports: it is inside a larger Git repository or its repository reports another working-tree root. Separate it into its own repository rooted at the project directory (git init, then commit), then try again. Nothing was built or sent.".to_owned(),
     )
 }
 
