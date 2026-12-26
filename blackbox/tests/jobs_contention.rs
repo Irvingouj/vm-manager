@@ -87,13 +87,8 @@ fn oidc_tool_submissions_and_ordinary_browser_requests_by_the_same_owner() {
     let at = Installation::start(&[]);
     let tool = at.tool_credential_for(ADA);
     post_as_tool(&at, &tool, "/v1/applications", &json!({"name":"dispatch"})).expect_status(201);
-    post_as_tool(
-        &at,
-        &tool,
-        "/v1/applications/dispatch/versions",
-        &job_version(),
-    )
-    .expect_status(201);
+    blackbox::sessions::send_tool_version(&at, &tool, "dispatch", &job_version())
+        .expect_status(201);
     let mut browser = at.browser_as(ADA);
     at.sign_in(&mut browser, "dispatch", "/");
     let body = json!({"name":"digest", "every_seconds":3600});

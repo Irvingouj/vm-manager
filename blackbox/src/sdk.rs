@@ -279,10 +279,11 @@ pub fn install(vm: &Vm, built: &Built) -> OwnDatabase {
         ));
     }
     api.share_with_everyone(&built.name);
+    let body = api.verified_version_body(&built.name, &version_body_of(built));
     let sent = api
         .request(&format!("/v1/applications/{}/versions", built.name))
         .method("POST")
-        .json(&version_body_of(built))
+        .json(&body)
         .timeout(Duration::from_secs(60))
         .send();
     if sent.status != 201 {

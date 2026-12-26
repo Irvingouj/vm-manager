@@ -85,7 +85,7 @@ fn a_restart_keeps_applications_contributors_versions_and_the_serving_version() 
     // Contributors are kept: alice still may send to board, and only she.
     assert_api_error(
         &vm.api_as(&bob())
-            .send_bundle("board", &marked_bundle("bob")),
+            .send_version_raw("board", &blackbox::api::version_body(&marked_bundle("bob"))),
         403,
         "not-a-contributor",
     );

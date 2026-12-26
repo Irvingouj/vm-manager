@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::Path;
 
-use blackbox::Vm;
 use blackbox::deploy::{
     AUTHOR, BUILDERS, DEPLOY_TIMEOUT, DataLossAtDeploy, Deployed, commit_all, deploy_args,
     deploy_project, git, git_binary, git_ok, hand_written, head, init_repository, notes_project,
@@ -18,6 +17,7 @@ use blackbox::sdk::TempProject;
 use blackbox::sharing::{add, contributors_ok, remove, share_ok, user};
 use blackbox::tool::{Machine, Run, set_mode, signed_in_as, windows_in};
 use blackbox::vm::vm;
+use blackbox::{Vm, assert_api_error};
 use serde_json::{Value, json};
 
 const APP: &str = "hosted-board";
@@ -560,12 +560,8 @@ fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
         body["application_id"] = owner.application(app)["application_id"].clone();
         body["git_commit"] = json!(commit);
         body["hosted_receipt"] = json!(presented);
-        let refused = caller.send_version(app, &body);
-        assert!(
-            (400..500).contains(&refused.status),
-            "{}",
-            refused.describe()
-        );
+        let refused = caller.send_version_raw(app, &body);
+        assert_api_error(&refused, 404, "no-source");
         assert!(
             OwnDatabase::find(vm.platform(), app).is_none_or(|db| !db.has_table("receipt_check"))
         );
@@ -573,23 +569,22 @@ fn the_receipt_matches_the_application_commit_and_user_before_migrations() {
     assert!(owner.versions(sibling).is_empty());
     assert_eq!(versions_of(&vm, APP), (1, json!(1)));
 
-    // The very same migration and pushed SHA are valid without a claim.
+    // A legacy body omitting both source fields is refused before load and
+    // before migrations (#202): no new Version, no `unverified` version,
+    // and the own database is untouched.
     body.as_object_mut().unwrap().remove("hosted_receipt");
     body.as_object_mut().unwrap().remove("application_id");
-    let answer = owner.send_version(APP, &body).expect_status(201).json();
-    assert_eq!(answer["source"]["status"], "unverified");
-    assert!(
-        OwnDatabase::find(vm.platform(), APP)
-            .unwrap()
-            .has_table("receipt_check")
-    );
+    let refused = owner.send_version_raw(APP, &body);
+    assert_api_error(&refused, 400, "malformed");
+    assert_eq!(versions_of(&vm, APP), (1, json!(1)));
+    assert!(OwnDatabase::find(vm.platform(), APP).is_none_or(|db| !db.has_table("receipt_check")));
     let versions = owner.versions(APP);
+    assert_eq!(versions.len(), 1);
     assert_eq!(versions[0]["source"], *source);
-    assert_eq!(versions[1]["git_commit"], first);
-    assert_eq!(versions[1]["source"], answer["source"]);
+    assert_eq!(versions[0]["git_commit"], first);
     assert_eq!(
-        owner.get_version(APP, 2).expect_status(200).json()["source"],
-        answer["source"]
+        owner.get_version(APP, 1).expect_status(200).json()["source"],
+        *source
     );
 }
 

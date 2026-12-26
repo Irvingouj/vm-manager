@@ -481,19 +481,26 @@ fn the_instruction_file_says_who_can_see_an_application_and_names_the_commands()
 fn with_oidc_an_email_shows_as_the_person_and_an_id_never_seen_is_said_so() {
     let at = Installation::start_with(&[], &[ada(), grace()], &[]);
     let ada_credential = at.tool_credential_for(ADA);
-    for (target, body) in [
-        ("/v1/applications".to_owned(), json!({ "name": APP })),
-        (
-            format!("/v1/applications/{APP}/versions"),
-            blackbox::api::version_body(&fixture_bundle(TRACED)),
-        ),
-    ] {
-        bearer(&at.vm, &target, &ada_credential)
-            .method("POST")
-            .json(&body)
-            .send()
-            .expect_status(201);
-    }
+    bearer(&at.vm, "/v1/applications", &ada_credential)
+        .method("POST")
+        .json(&json!({ "name": APP }))
+        .send()
+        .expect_status(201);
+    let body = blackbox::source::attach_bearer(
+        &at.vm,
+        &ada_credential,
+        APP,
+        &blackbox::api::version_body(&fixture_bundle(TRACED)),
+    );
+    bearer(
+        &at.vm,
+        &format!("/v1/applications/{APP}/versions"),
+        &ada_credential,
+    )
+    .method("POST")
+    .json(&body)
+    .send()
+    .expect_status(201);
     // Grace signs in once (the Application is not shared with her yet).
     let mut browser = at.browser_as(GRACE);
     browser.navigate(&at.app_url(APP, "/"));

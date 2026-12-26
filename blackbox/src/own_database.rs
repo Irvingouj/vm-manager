@@ -851,9 +851,18 @@ impl Own {
         )
     }
 
-    /// Sends this body as a Version of `name`, waiting long enough for slow
-    /// migrations.
+    /// Sends this ordinary fixture body as a Version of `name`, attaching
+    /// verified hosted Git source when it lacks source fields, waiting long
+    /// enough for slow migrations.
     pub fn send_body(&self, name: &str, body: &Value) -> Response {
+        let api = self.api();
+        let verified = api.verified_version_body(name, body);
+        self.send_body_raw(name, &verified)
+    }
+
+    /// Sends this body as a Version of `name` exactly as given, waiting long
+    /// enough for slow migrations. For negative, malformed and legacy tests.
+    pub fn send_body_raw(&self, name: &str, body: &Value) -> Response {
         self.api()
             .request(&format!("/v1/applications/{name}/versions"))
             .method("POST")

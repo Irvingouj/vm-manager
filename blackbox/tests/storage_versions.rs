@@ -83,7 +83,8 @@ fn storage_at_structure_a_kind_that_is_neither_and_structures_naming_storage_are
         with_structures,
     ));
     for (what, body) in &cases {
-        let answer = api.send_version("files", body);
+        let body = api.verified_version_body("files", body);
+        let answer = api.send_version_raw("files", &body);
         assert!(
             answer.status == 400,
             "{what}: expected `400 malformed`, got\n{}",

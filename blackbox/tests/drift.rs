@@ -69,6 +69,34 @@ fn assert_startup(vm: &Vm, applied: &[u64]) {
     assert_eq!(starts[0]["structure_step"], 30);
 }
 
+/// Versions from before the hosted Git upgrade keep every field and their
+/// source status is the historical `unverified`: they were stored without a
+/// verified receipt in the pre-step-30 schema.
+fn assert_historical_versions(before: &[Vec<Value>], after: &[Vec<Value>]) {
+    assert_eq!(before.len(), after.len());
+    for (old_list, new_list) in before.iter().zip(after) {
+        assert_eq!(old_list.len(), new_list.len());
+        for (old, new) in old_list.iter().zip(new_list) {
+            let mut old_fields = old.clone();
+            old_fields.as_object_mut().unwrap().remove("source");
+            let mut new_fields = new.clone();
+            new_fields.as_object_mut().unwrap().remove("source");
+            assert_eq!(
+                new_fields, old_fields,
+                "an upgrade changed a Version's stored fields other than source"
+            );
+            assert_eq!(
+                new["source"]["status"], "unverified",
+                "a Version stored before the hosted Git upgrade must remain unverified: {new}"
+            );
+            assert!(
+                new["source"].get("receipt").is_none_or(Value::is_null),
+                "a historical unverified Version gained no receipt: {new}"
+            );
+        }
+    }
+}
+
 #[test]
 fn upgrading_step_28_preserves_live_source_metadata_and_drift() {
     upgrade_to_hosted_git(28);
@@ -91,7 +119,12 @@ fn upgrade_to_hosted_git(from: u64) {
     assert_eq!(drift["entries"][0]["application"], "shop");
     let owner = s.vm.api_as(&alice());
     let versions = owner.versions("shop");
-    assert_eq!(versions[0]["source"]["status"], "unverified");
+    assert_eq!(versions.len(), 1);
+    assert_eq!(
+        versions[0]["source"]["status"], "hosted",
+        "the fixture Version was recorded with verified source: {}",
+        versions[0]
+    );
     let db = admin::platform_sql(&s.vm);
     let deadline = if from == 29 {
         owner.create_application("reserved").expect_status(201);
@@ -118,7 +151,17 @@ fn upgrade_to_hosted_git(from: u64) {
             assert_startup(&s.vm, &[]);
         }
         let owner = s.vm.api_as(&alice());
-        assert_eq!(owner.versions("shop"), versions);
+        let upgraded = owner.versions("shop");
+        assert_historical_versions(
+            std::slice::from_ref(&versions),
+            std::slice::from_ref(&upgraded),
+        );
+        // No new Version may be `unverified`: a legacy omission is refused
+        // with no Version recorded, even after the upgrade.
+        let refused =
+            owner.send_version_raw("shop", &blackbox::api::version_body(&marked_bundle("shop")));
+        assert_api_error(&refused, 400, "malformed");
+        assert_eq!(owner.versions("shop"), upgraded);
         owner.get("/v1/applications/shop/pushes").expect_status(200);
         assert_eq!(report(&s.admin(), ADMIN), drift);
         if let Some(expected) = &deadline {
@@ -153,6 +196,10 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
     let versions = [s.admin().versions("shop"), s.admin().versions("board")];
     assert_eq!(versions[0][0]["structures"][RESOURCE], built);
     assert_eq!(versions[1][0]["structures"], json!({}));
+    for app in ["shop", "board"] {
+        let listed = s.admin().versions(app);
+        assert_eq!(listed[0]["source"]["status"], "hosted", "in {listed:?}");
+    }
     let db = Sql::connect(s.vm.platform().url()).unwrap();
     let options = s.vm.options().clone().platform(s.vm.platform());
     drop(s.vm);
@@ -207,9 +254,9 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
         report(&s.admin(), ADMIN),
         page(json!([finding("shop", &built, &current, &changes)]))
     );
-    assert_eq!(
-        [s.admin().versions("shop"), s.admin().versions("board")],
-        versions
+    assert_historical_versions(
+        &versions,
+        &[s.admin().versions("shop"), s.admin().versions("board")],
     );
     for app in ["shop", "board"] {
         assert_eq!(

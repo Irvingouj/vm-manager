@@ -435,13 +435,18 @@ impl Site {
             .json(&json!({ "name": name, "description": description }))
             .send();
         created.expect_status(201);
+        let body = self.at.verified_credential_body(
+            &credential,
+            name,
+            &version_body(&fixture_bundle(FIXTURE)),
+        );
         let sent = bearer(
             &self.at.vm,
             &format!("/v1/applications/{name}/versions"),
             &credential,
         )
         .method("POST")
-        .json(&version_body(&fixture_bundle(FIXTURE)))
+        .json(&body)
         .send();
         sent.expect_status(201);
         credential

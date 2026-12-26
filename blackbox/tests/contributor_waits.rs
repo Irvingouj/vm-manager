@@ -121,7 +121,7 @@ impl Change {
             Self::Contributors => api.change_contributors(BOARD, &add(&[user(&carol().id)])),
             Self::Sharing => api.change_sharing(BOARD, &add(&[user(&carol().id)])),
             Self::GoBack => go_back(&api, BOARD, &from_to(2, None)),
-            Self::Version => api.send_version(BOARD, &extended_version()),
+            Self::Version => api.send_version_raw(BOARD, &extended_version()),
         }
     }
 }
@@ -311,11 +311,13 @@ fn directory_standing_survives_a_platform_group_removal() {
 fn a_concurrent_send_cannot_shorten_the_latest_migration_list() {
     let vm = board();
     let owner = vm.api_as(&alice());
-    let body = extended_version();
+    let body = owner.verified_version_body(BOARD, &extended_version());
+    let short =
+        owner.verified_version_body(BOARD, &blackbox::api::version_body(&marked_bundle("short")));
     let (extended, refused) = queued(
         &vm,
-        || owner.send_version(BOARD, &body),
-        || owner.send_bundle(BOARD, &marked_bundle("short")),
+        || owner.send_version_raw(BOARD, &body),
+        || owner.send_version_raw(BOARD, &short),
         || {
             // A separate session sees the committed migration while the
             // first writer is still waiting to record its Version.
@@ -345,10 +347,12 @@ fn recording_checks_the_latest_migrations_after_the_lock_wait() {
     owner
         .send_version("source", &extended_version())
         .expect_status(201);
+    let short =
+        owner.verified_version_body(BOARD, &blackbox::api::version_body(&marked_bundle("short")));
     let refused = thread::scope(|scope| {
         let observer = platform_sql(&vm);
         let (lock, pid) = hold(&vm);
-        let later = scope.spawn(|| owner.send_bundle(BOARD, &marked_bundle("short")));
+        let later = scope.spawn(|| owner.send_version_raw(BOARD, &short));
         blocked_by(&observer, pid, &later).expect("shorter send waiting to record");
         assert_eq!(
             lock.batch(

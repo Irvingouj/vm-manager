@@ -57,10 +57,10 @@ fn installation() -> Installation {
 fn with_board(at: &Installation) -> String {
     let credential = at.tool_credential_for(ADA);
     post_as_tool(at, &credential, "/v1/applications", &json!({ "name": APP })).expect_status(201);
-    post_as_tool(
+    blackbox::sessions::send_tool_version(
         at,
         &credential,
-        &format!("/v1/applications/{APP}/versions"),
+        APP,
         &version_body(&fixture_bundle(TRACED)),
     )
     .expect_status(201);

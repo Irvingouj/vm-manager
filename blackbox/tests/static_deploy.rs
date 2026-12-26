@@ -824,7 +824,8 @@ fn a_version_that_breaks_a_rule_of_the_list_is_refused_naming_the_rule_and_makes
         if let Some((k, v)) = extra {
             member[k] = v;
         }
-        api.send_version(APP, &version_with(&marked_bundle("x"), &member))
+        let body = api.verified_version_body(APP, &version_with(&marked_bundle("x"), &member));
+        api.send_version_raw(APP, &body)
     };
     let entry =
         |path: &str, sha: &str, size: u64| json!({ "path": path, "sha256": sha, "size": size });
@@ -901,7 +902,8 @@ fn a_static_member_that_is_not_the_shape_asked_for_is_malformed() {
         json!([]),
     ];
     for member in bad {
-        let refused = api.send_version(APP, &version_with(&marked_bundle("x"), &member));
+        let body = api.verified_version_body(APP, &version_with(&marked_bundle("x"), &member));
+        let refused = api.send_version_raw(APP, &body);
         assert_api_error(&refused, 400, "malformed");
     }
     assert!(api.versions(APP).is_empty());

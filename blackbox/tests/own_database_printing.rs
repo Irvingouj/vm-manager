@@ -95,10 +95,12 @@ fn no_answer_and_no_log_record_holds_the_own_database_s_passwords() {
     ));
     answers.push(own.send("board", &broken));
     answers.push(own.send("board", &standard()));
-    answers.push(own.api().send_version(
+    let api = own.api();
+    let malformed = api.verified_version_body(
         "board",
         &version_body_with_raw_migrations(&json!([{ "name": "bad name" }])),
-    ));
+    );
+    answers.push(api.send_version_raw("board", &malformed));
     own.create("failing");
     answers.push(own.send(
         "failing",

@@ -154,7 +154,10 @@ fn hidden(vm: &Vm) {
         .expect_status(404);
     for answer in [
         admin::enable(vm, &administrator(), APP),
-        owner.send_bundle(APP, &marked_bundle("replacement")),
+        owner.send_version_raw(
+            APP,
+            &blackbox::api::version_body(&marked_bundle("replacement")),
+        ),
         owner.change_sharing(APP, &add(&[user("carol")])),
         owner.change_contributors(APP, &add(&[user("carol")])),
         go_back(&owner, APP, &from_to(2, Some(1))),
@@ -272,10 +275,10 @@ fn an_old_application_cookie_cannot_sign_the_same_contributor_into_a_replacement
     at.vm = expire_and_restart(at.vm, APP);
     browser.reach(at.vm.address());
     create_when_free(|| post_as_tool(&at, &tool, "/v1/applications", &json!({"name":APP})));
-    post_as_tool(
+    blackbox::sessions::send_tool_version(
         &at,
         &tool,
-        "/v1/applications/board/versions",
+        APP,
         &blackbox::api::version_body(&fixture_bundle("honest.js")),
     )
     .expect_status(201);

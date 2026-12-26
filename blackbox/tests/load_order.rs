@@ -21,11 +21,12 @@ fn malformed_not_a_contributor_and_migrations_diverged_come_before_the_load() {
     // Malformed: a member the body does not have.
     let mut body = version_body(THROWS);
     body["extra"] = serde_json::json!(1);
-    assert_api_error(&own.send_body("board", &body), 400, "malformed");
+    let body = own.api().verified_version_body("board", &body);
+    assert_api_error(&own.send_body_raw("board", &body), 400, "malformed");
     // Not a Contributor.
     let as_bob = own.vm.api_as(&bob().in_groups(&["staff"]));
     assert_api_error(
-        &as_bob.send_version(
+        &as_bob.send_version_raw(
             "board",
             &version_body_with_migrations(THROWS, &[], &standard()),
         ),

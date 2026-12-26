@@ -27,7 +27,7 @@ fn each_row_of_the_table_has_its_status_reason_and_the_error_shape() {
             403,
             "not-a-contributor",
             vm.api_as(&bob())
-                .send_bundle("board", &marked_bundle("two")),
+                .send_version_raw("board", &version_body(&marked_bundle("two"))),
         ),
         (404, "not-found", api.get_application("no-such-application")),
         (404, "not-found", api.get_version("board", 2)),

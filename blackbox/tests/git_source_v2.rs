@@ -12,12 +12,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use blackbox::admin::{self, platform_sql};
+use blackbox::api::version_body;
 use blackbox::deploy::{
     BUILDERS, DEPLOY_TIMEOUT, commit_all, deploy, deploy_project, git_ok, head, signed_in,
     tool_path,
 };
 use blackbox::groups::{add_users, create_ok, members_path};
 use blackbox::http::{Acceptor, Request, Response, read_head_lossy};
+use blackbox::own_database::{Migration, OwnDatabase, migrations_json};
 use blackbox::people::{administrator, alice, dana};
 use blackbox::sharing::{add, contributors_ok, platform_group, remove, user};
 use blackbox::static_files::{self, File, STATIC_PUBLIC, static_project};
@@ -1097,56 +1099,357 @@ fn hosted_publication_retries_return_the_server_receipt_even_after_restart() {
 }
 
 #[test]
-fn only_omitting_both_version_fields_means_legacy_unverified_source() {
+fn every_new_version_requires_verified_source_and_refused_submissions_have_no_effect() {
     let vm = admin::start();
     let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
     owner.create_application(APP).expect_status(201);
-    let project = deploy_project("verified-version", APP);
-    let Hosted { mut version, .. } = hosted(&vm, &project.dir);
-    let reject = |body: &Value| {
-        let answer = owner.send_version(APP, body);
-        assert!(
-            (400..500).contains(&answer.status),
-            "Version HTTP {}",
-            answer.status
-        );
+    let sibling = "other-board";
+    owner.create_application(sibling).expect_status(201);
+    let application_id = owner.application(APP)["application_id"].clone();
+    let sibling_id = owner.application(sibling)["application_id"].clone();
+    assert!(application_id.as_i64().is_some_and(|id| id > 0));
+    assert_ne!(application_id, sibling_id);
+    let bundle = "globalThis.default = { fetch() { return new Response('ok'); } };";
+    let migration = Migration::new(
+        "0000_refused_source",
+        &["CREATE TABLE refused_source (id integer);"],
+    );
+    let body = || {
+        let mut body = version_body(bundle);
+        body["migrations"] = migrations_json(std::slice::from_ref(&migration));
+        body
     };
+    let untouched = || {
+        assert!(
+            owner.versions(APP).is_empty(),
+            "a refused submission made a Version"
+        );
+        assert_eq!(
+            owner.application(APP)["serving_version"],
+            Value::Null,
+            "a refused submission changed serving"
+        );
+        assert!(
+            vm.get_as(&dana().in_groups(&[BUILDERS]), APP, "/").status == 404,
+            "a refused submission served code"
+        );
+        assert!(
+            OwnDatabase::find(vm.platform(), APP).is_none(),
+            "a refused submission made an own database"
+        );
+        assert!(owner.versions(sibling).is_empty());
+        assert!(OwnDatabase::find(vm.platform(), sibling).is_none());
+    };
+    let reject_malformed = |case: &str| {
+        let answer = owner.send_version_raw(APP, &body());
+        assert!(
+            answer.status == 400,
+            "{case}: expected `400 malformed`, got\n{}",
+            answer.describe()
+        );
+        blackbox::assert_api_error(&answer, 400, "malformed");
+        untouched();
+    };
+
+    // A bundle-and-SHA-only legacy body is refused (product decision #202).
+    reject_malformed("both source fields omitted");
+
+    // A valid receipt and id establish the control body; each case below
+    // breaks only the source field it names.
+    let verified = owner.verified_version_body(APP, &body());
+    let receipt = verified["hosted_receipt"]
+        .as_str()
+        .expect("fixture source published a receipt")
+        .to_owned();
+    assert!(!receipt.is_empty());
+    assert_eq!(verified["application_id"], application_id);
+    let mut cases: Vec<(String, Value)> = Vec::new();
     for field in ["application_id", "hosted_receipt"] {
-        let mut partial = version.clone();
-        partial.as_object_mut().unwrap().remove(field);
-        reject(&partial);
-        partial[field] = Value::Null;
-        reject(&partial);
+        let mut missing = verified.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        cases.push((format!("missing {field}"), missing));
+        let mut null = verified.clone();
+        null[field] = Value::Null;
+        cases.push((format!("null {field}"), null));
     }
-    for (field, value) in [
-        ("application_id", json!(0)),
-        ("application_id", json!("1")),
+    let mut both_null = verified.clone();
+    both_null["application_id"] = Value::Null;
+    both_null["hosted_receipt"] = Value::Null;
+    cases.push(("both source fields null".to_owned(), both_null));
+    for (what, field, value) in [
+        ("application_id as a string", "application_id", json!("1")),
+        ("application_id as a float", "application_id", json!(1.5)),
+        ("application_id as a bool", "application_id", json!(true)),
+        ("application_id as an array", "application_id", json!([1])),
         (
+            "application_id as an object",
             "application_id",
-            json!(version["application_id"].as_i64().unwrap() + 1),
+            json!({"id": 1}),
         ),
-        ("hosted_receipt", json!("")),
-        ("hosted_receipt", json!(42)),
-        ("hosted_receipt", json!("unissued")),
+        ("application_id zero", "application_id", json!(0)),
+        ("application_id negative", "application_id", json!(-1)),
+        ("hosted_receipt as a number", "hosted_receipt", json!(42)),
+        ("hosted_receipt as a bool", "hosted_receipt", json!(false)),
+        (
+            "hosted_receipt as an array",
+            "hosted_receipt",
+            json!([receipt]),
+        ),
+        (
+            "hosted_receipt as an object",
+            "hosted_receipt",
+            json!({"receipt": receipt}),
+        ),
+        ("hosted_receipt empty", "hosted_receipt", json!("")),
+        (
+            "hosted_receipt unissued-looking",
+            "hosted_receipt",
+            json!("unissued"),
+        ),
+        (
+            "hosted_receipt wrong-length hex",
+            "hosted_receipt",
+            json!("f".repeat(receipt.len().saturating_sub(1))),
+        ),
+        (
+            "hosted_receipt non-hex",
+            "hosted_receipt",
+            json!("g".repeat(receipt.len())),
+        ),
     ] {
-        let mut invalid = version.clone();
+        let mut invalid = verified.clone();
         invalid[field] = value;
-        reject(&invalid);
+        cases.push((what.to_owned(), invalid));
     }
-    version["application_id"] = Value::Null;
-    version["hosted_receipt"] = Value::Null;
-    reject(&version);
-    for field in ["application_id", "hosted_receipt"] {
-        let mut single_null = version.clone();
-        single_null.as_object_mut().unwrap().remove(field);
-        reject(&single_null);
+    for (what, invalid) in cases {
+        let answer = owner.send_version_raw(APP, &invalid);
+        assert!(
+            answer.status == 400,
+            "{what}: expected `400 malformed`, got\n{}",
+            answer.describe()
+        );
+        blackbox::assert_api_error(&answer, 400, "malformed");
+        untouched();
     }
+
+    // The Application id names another Application: `404 not-found`.
+    for wrong_id in [sibling_id, json!(999_999)] {
+        let mut wrong = verified.clone();
+        wrong["application_id"] = wrong_id.clone();
+        let answer = owner.send_version_raw(APP, &wrong);
+        blackbox::assert_api_error(&answer, 404, "not-found");
+        untouched();
+    }
+
+    // A valid verified body succeeds, applies its migration and records
+    // `source.status` `hosted` with the Application id and receipt.
+    let verified = owner.verified_version_body(APP, &body());
+    let accepted = owner
+        .send_version_raw(APP, &verified)
+        .expect_status(201)
+        .json();
+    assert_eq!(accepted["number"], 1);
+    assert_eq!(accepted["source"]["status"], "hosted");
+    assert_eq!(accepted["source"]["application_id"], application_id);
+    assert_eq!(accepted["source"]["receipt"], json!(receipt));
+    assert!(
+        OwnDatabase::find(vm.platform(), APP)
+            .unwrap()
+            .has_table("refused_source")
+    );
+    let listed = owner.versions(APP);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["source"], accepted["source"]);
+
+    // Even with a Version serving, a legacy omission is refused with no
+    // new Version and never becomes `unverified`.
+    let legacy = body();
+    let refused = owner.send_version_raw(APP, &legacy);
+    blackbox::assert_api_error(&refused, 400, "malformed");
     assert_eq!(owner.versions(APP).len(), 1);
-    version.as_object_mut().unwrap().remove("application_id");
-    version.as_object_mut().unwrap().remove("hosted_receipt");
-    let legacy = owner.send_version(APP, &version).expect_status(201).json();
-    assert_eq!(legacy["source"]["status"], "unverified");
-    assert_eq!(owner.versions(APP)[1]["source"], legacy["source"]);
+    assert_eq!(
+        owner.get_version(APP, 1).expect_status(200).json(),
+        accepted
+    );
+}
+
+#[test]
+fn a_well_formed_unrecorded_receipt_is_no_source_before_load_migrations_and_recording() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let sibling = "other-receipt-board";
+    owner.create_application(sibling).expect_status(201);
+    let application_id = owner.application(APP)["application_id"].clone();
+    let sibling_id = owner.application(sibling)["application_id"].clone();
+    contributors_ok(&owner, &vm, APP, &add(&[user("alice")]));
+    let loads = "globalThis.default = { fetch() { return new Response('ok'); } };";
+    let failing = "throw new Error(\"SOURCE-CHECK-BEFORE-LOAD\");\n";
+    let migration = Migration::new(
+        "0000_source_mismatch",
+        &["CREATE TABLE source_mismatch (id integer);"],
+    );
+    let migration_body = |bundle: &str| {
+        let mut body = version_body(bundle);
+        body["migrations"] = migrations_json(std::slice::from_ref(&migration));
+        body
+    };
+    // The valid source for APP as dana, commit 1, and for the sibling.
+    let verified = owner.verified_version_body(APP, &migration_body(loads));
+    let receipt = verified["hosted_receipt"].as_str().unwrap().to_owned();
+    let commit = verified["git_commit"].as_str().unwrap().to_owned();
+    let other_commit = blackbox::source::commit_of(2);
+    assert_ne!(commit, other_commit);
+    let sibling_body = owner.verified_version_body(sibling, &version_body(loads));
+    let sibling_receipt = sibling_body["hosted_receipt"].as_str().unwrap().to_owned();
+    assert_ne!(receipt, sibling_receipt);
+    let invented = "0".repeat(receipt.len());
+    assert_ne!(receipt, invented);
+    let alice_api = vm.api_as(&alice().in_groups(&[BUILDERS]));
+    let mut refusals: Vec<(&str, &Api<'_>, Value)> = Vec::new();
+    let mut wrong_commit = verified.clone();
+    wrong_commit["git_commit"] = json!(other_commit);
+    wrong_commit["bundle"] = json!(failing);
+    refusals.push(("a receipt issued for another commit", &owner, wrong_commit));
+    let mut unissued = verified.clone();
+    unissued["hosted_receipt"] = json!(invented);
+    unissued["bundle"] = json!(failing);
+    refusals.push(("a well-formed unissued receipt", &owner, unissued));
+    let mut wrong_app_receipt = verified.clone();
+    wrong_app_receipt["hosted_receipt"] = json!(sibling_receipt);
+    wrong_app_receipt["bundle"] = json!(failing);
+    refusals.push((
+        "a receipt from another Application",
+        &owner,
+        wrong_app_receipt,
+    ));
+    let mut wrong_user = verified.clone();
+    wrong_user["bundle"] = json!(failing);
+    refusals.push(("a receipt issued to another User", &alice_api, wrong_user));
+    for (what, api, body) in refusals {
+        let answer = api.send_version_raw(APP, &body);
+        assert!(
+            answer.status == 404,
+            "{what}: expected `404 no-source`, got\n{}",
+            answer.describe()
+        );
+        blackbox::assert_api_error(&answer, 404, "no-source");
+        assert!(
+            owner.versions(APP).is_empty(),
+            "{what}: a Version was recorded"
+        );
+        assert_eq!(
+            owner.application(APP)["serving_version"],
+            Value::Null,
+            "{what}: serving changed"
+        );
+        assert!(
+            OwnDatabase::find(vm.platform(), APP).is_none(),
+            "{what}: an own database was made"
+        );
+        assert!(owner.versions(sibling).is_empty());
+        assert!(OwnDatabase::find(vm.platform(), sibling).is_none());
+        assert_eq!(sibling_id, owner.application(sibling)["application_id"]);
+        assert_eq!(application_id, owner.application(APP)["application_id"]);
+    }
+    // The genuine receipt succeeds and applies its migration.
+    let accepted = owner
+        .send_version_raw(APP, &verified)
+        .expect_status(201)
+        .json();
+    assert_eq!(accepted["source"]["status"], "hosted");
+    assert_eq!(accepted["source"]["receipt"], json!(receipt));
+    assert!(
+        OwnDatabase::find(vm.platform(), APP)
+            .unwrap()
+            .has_table("source_mismatch")
+    );
+}
+
+#[test]
+fn historical_unverified_versions_stay_available_and_new_versions_are_hosted() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let bundle = "globalThis.default = { fetch() { return new Response('history'); } };";
+    let first = owner.verified_version_body(APP, &version_body(bundle));
+    let accepted = owner
+        .send_version_raw(APP, &first)
+        .expect_status(201)
+        .json();
+    assert_eq!(accepted["source"]["status"], "hosted");
+    let id = owner.application(APP)["application_id"].as_i64().unwrap();
+    // Simulate a Version recorded before #202: the step-30 receipt column
+    // is null, which is the historical `unverified` shape.
+    let sql = platform_sql(&vm);
+    let platform = vm.platform().clone();
+    let options = vm.options().clone().platform(&platform);
+    drop(vm);
+    sql.batch(&format!(
+        "UPDATE versions SET hosted_receipt = NULL WHERE application_id = {id} AND number = 1"
+    ));
+    let vm = Vm::start(&options);
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    let history = owner.versions(APP);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["source"]["status"], "unverified");
+    assert_eq!(
+        owner.get_version(APP, 1).expect_status(200).json()["source"],
+        history[0]["source"]
+    );
+    let response = vm.get_as(&dana().in_groups(&[BUILDERS]), APP, "/");
+    assert_eq!(response.status, 200, "{}", response.describe());
+
+    let mut second_body = version_body(bundle);
+    second_body["git_commit"] = json!(blackbox::source::commit_of(2));
+    let second = owner.verified_version_body(APP, &second_body);
+    let made = owner
+        .send_version_raw(APP, &second)
+        .expect_status(201)
+        .json();
+    assert_eq!(made["source"]["status"], "hosted");
+    let listed = owner.versions(APP);
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["source"]["status"], "unverified");
+    assert_eq!(listed[0]["source"], history[0]["source"]);
+    assert_eq!(listed[1]["source"], made["source"]);
+
+    // A legacy omission after this is still refused, never a new
+    // `unverified` Version.
+    let refused = owner.send_version_raw(APP, &version_body(bundle));
+    blackbox::assert_api_error(&refused, 400, "malformed");
+    assert_eq!(owner.versions(APP).len(), 2);
+}
+
+#[test]
+fn the_version_refusal_form_names_both_source_fields_and_offers_no_legacy_omission() {
+    let vm = admin::start();
+    let owner = vm.api_as(&dana().in_groups(&[BUILDERS]));
+    owner.create_application(APP).expect_status(201);
+    let bundle = "globalThis.default = { fetch() { return new Response('ok'); } };";
+    let answer = owner.send_version_raw(APP, &version_body(bundle));
+    blackbox::assert_api_error(&answer, 400, "malformed");
+    let message = answer.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let lower = message.to_lowercase();
+    for field in ["application_id", "hosted_receipt"] {
+        assert!(
+            message.contains(field),
+            "expected the Version refusal form to name {field:?}, got {message:?}"
+        );
+    }
+    assert!(
+        lower.contains("required") || lower.contains("requires"),
+        "expected the Version refusal form to say the source fields are required, got {message:?}"
+    );
+    assert!(
+        !lower.contains("legacy")
+            && !lower.contains("unverified")
+            && !(lower.contains("omit") && lower.contains("both")),
+        "expected the Version refusal form to offer no legacy unverified omission, got {message:?}"
+    );
 }
 
 #[test]
@@ -1316,7 +1619,7 @@ fn hosted_pushes_have_no_destination_and_source_rejects_confirmation() {
     );
     let before_refs = owner.get(&refs_path).expect_status(200).body().to_vec();
     let versions_before = owner.versions(APP);
-    let mut with_confirmation = upload.clone();
+    let mut with_confirmation = upload;
     with_confirmation["confirmation"] = json!("external-git-confirmation");
     let refused = owner.post(SOURCE, &with_confirmation);
     blackbox::assert_api_error(&refused, 400, "malformed");

@@ -173,7 +173,8 @@ fn malformed_structures_are_400_malformed_and_nothing_is_kept() {
     let api = board(&vm);
     let before = (api.application("board"), api.versions("board"));
     for (case, structures) in malformed() {
-        let answer = api.send_version("board", &body(Some(structures)));
+        let body = api.verified_version_body("board", &body(Some(structures)));
+        let answer = api.send_version_raw("board", &body);
         assert!(
             answer.status == 400,
             "expected `400 malformed` for `structures` with {case}, got\n{}",
@@ -205,12 +206,12 @@ fn not_a_contributor_and_not_found_come_before_malformed_structures() {
     // bob is not a Contributor of board: he learns nothing of his body.
     let answer = vm
         .api_as(&bob().in_groups(&["staff"]))
-        .send_version("board", &bad);
+        .send_version_raw("board", &bad);
     assert_api_error(&answer, 403, "not-a-contributor");
     // No such Application.
     let answer = vm
         .api_as(&alice().in_groups(&["staff"]))
-        .send_version("no-such-board", &bad);
+        .send_version_raw("no-such-board", &bad);
     assert_api_error(&answer, 404, "not-found");
 }
 
@@ -229,11 +230,13 @@ fn malformed_structures_come_before_migrations_diverged() {
     let other = Migration::new("0000_other", &["CREATE TABLE other_table (id integer);"]);
     let mut diverging = body(Some(json!({ "devops": "sha256:short" })));
     diverging["migrations"] = migrations_json(std::slice::from_ref(&other));
-    assert_api_error(&api.send_version("board", &diverging), 400, "malformed");
+    let malformed = api.verified_version_body("board", &diverging);
+    assert_api_error(&api.send_version_raw("board", &malformed), 400, "malformed");
     // The control: well-formed `structures`, the same migrations: diverged.
     diverging["structures"] = json!({ "devops": fp('c') });
+    let control = api.verified_version_body("board", &diverging);
     assert_api_error(
-        &api.send_version("board", &diverging),
+        &api.send_version_raw("board", &control),
         409,
         "migrations-diverged",
     );

@@ -371,9 +371,9 @@ pub fn send_chronicle(sdk: &Sdk, more: &[Migration]) {
         "git_commit": SOME_GIT_COMMIT,
         "migrations": crate::own_database::migrations_json(&migrations),
     });
-    let sent = sdk
-        .vm()
-        .api_as(&installer())
+    let api = sdk.vm().api_as(&installer());
+    let body = api.verified_version_body(&chronicle.name, &body);
+    let sent = api
         .request(&format!("/v1/applications/{}/versions", chronicle.name))
         .method("POST")
         .json(&body)

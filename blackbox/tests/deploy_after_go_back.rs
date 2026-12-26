@@ -148,8 +148,9 @@ fn after_going_back_migrations_diverged_is_told_against_the_latest_version() {
             &[],
             &journal_migrations(&project.dir),
         );
+        let body = api.verified_version_body("diverged-board", &body);
         assert_api_error(
-            &api.send_version("diverged-board", &body),
+            &api.send_version_raw("diverged-board", &body),
             409,
             "migrations-diverged",
         );

@@ -146,14 +146,19 @@ fn a_contributor_removes_people_and_groups_and_they_can_no_longer_deploy() {
     );
     assert_api_error(
         &vm.api_as(&carol().in_groups(&["finance"]))
-            .send_bundle(APP, &marked_bundle("by-carol-again")),
+            .send_version_raw(
+                APP,
+                &blackbox::api::version_body(&marked_bundle("by-carol-again")),
+            ),
         403,
         "not-a-contributor",
     );
     contributors_ok(&api, &vm, APP, &remove(&[user("bob")]));
     assert_api_error(
-        &vm.api_as(&bob())
-            .send_bundle(APP, &marked_bundle("by-bob-again")),
+        &vm.api_as(&bob()).send_version_raw(
+            APP,
+            &blackbox::api::version_body(&marked_bundle("by-bob-again")),
+        ),
         403,
         "not-a-contributor",
     );
@@ -200,7 +205,7 @@ fn a_contributor_by_a_group_deploys_goes_back_and_reads_logs() {
     let bobs = vm.api_as(&bob());
     blackbox::sharing::share_ok(&carols, &vm, APP, &add(&[user("bob")]));
     assert_api_error(
-        &bobs.send_bundle(APP, &marked_bundle("bobs")),
+        &bobs.send_version_raw(APP, &blackbox::api::version_body(&marked_bundle("bobs"))),
         403,
         "not-a-contributor",
     );
@@ -233,7 +238,8 @@ fn a_contributor_by_a_group_stops_being_one_when_their_groups_no_longer_hold_it(
     // without the Group is no Contributor.
     let left = carol().in_groups(&["staff"]);
     assert_api_error(
-        &vm.api_as(&left).send_bundle(APP, &marked_bundle("left")),
+        &vm.api_as(&left)
+            .send_version_raw(APP, &blackbox::api::version_body(&marked_bundle("left"))),
         403,
         "not-a-contributor",
     );
@@ -382,7 +388,7 @@ fn a_platform_administrator_who_is_not_a_contributor_cannot_change_the_contribut
         expected(&["user:alice"])
     );
     assert_api_error(
-        &admin.send_bundle(APP, &marked_bundle("admins")),
+        &admin.send_version_raw(APP, &blackbox::api::version_body(&marked_bundle("admins"))),
         403,
         "not-a-contributor",
     );

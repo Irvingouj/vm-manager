@@ -44,7 +44,7 @@ fn the_sdk_and_the_server_apply_the_same_resource_name_rules_to_secrets() {
     let vm = admin::start();
     create(&vm, APP);
     let owner = vm.api_as(&installer());
-    let mut body = version_body(&marked_bundle("syntax"));
+    let mut body = owner.verified_version_body(APP, &version_body(&marked_bundle("syntax")));
     let valid = json!(["a", "z0_9", "api", "x".repeat(63)]);
     let run = manifest(&project, &valid.to_string());
     assert_eq!(run.code, Some(0), "{}", run.describe());
@@ -74,7 +74,7 @@ fn the_sdk_and_the_server_apply_the_same_resource_name_rules_to_secrets() {
         assert_eq!(run.code, Some(2), "SDK: {name:?}: {}", run.describe());
         assert_eq!(run.json().unwrap()["error"]["reason"], "manifest-invalid");
         body["declared_access"]["secrets"] = names;
-        let answer = owner.send_version(APP, &body);
+        let answer = owner.send_version_raw(APP, &body);
         assert_eq!(
             answer.status,
             400,
@@ -110,10 +110,10 @@ fn a_direct_version_submission_cannot_bypass_name_uniqueness_or_capacity() {
     let vm = admin::start();
     create(&vm, APP);
     let owner = vm.api_as(&installer());
-    let mut body = version_body(&marked_bundle("declarations"));
+    let mut body = owner.verified_version_body(APP, &version_body(&marked_bundle("declarations")));
     for invalid in invalid_lists() {
         body["declared_access"]["secrets"] = invalid;
-        owner.send_version(APP, &body).expect_status(400);
+        owner.send_version_raw(APP, &body).expect_status(400);
     }
     body["declared_access"]["secrets"] = names(32);
     owner.send_version(APP, &body).expect_status(201);

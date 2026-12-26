@@ -268,6 +268,7 @@ pub mod server_log;
 pub mod sessions;
 pub mod shared_database;
 pub mod sharing;
+pub mod source;
 pub mod sql;
 pub mod static_files;
 pub mod storage;

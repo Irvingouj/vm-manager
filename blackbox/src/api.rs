@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 use crate::http::{Request, Response, User};
 use crate::vm::Vm;
 
-/// The `git_commit` the harness sends when a test does not care which.
-pub const SOME_GIT_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+/// The `git_commit` the harness sends when a test does not care which: the
+/// first real commit of the [`crate::source`] fixture, whose pack the
+/// verified-source helper publishes.
+pub const SOME_GIT_COMMIT: &str = crate::source::FIXTURE_COMMIT;
 
 /// The Application's record and its Versions, as `api` is answered them:
 /// what a refused change must leave as it was.
@@ -92,12 +94,45 @@ impl<'a> Api<'a> {
         self.post("/v1/applications", body)
     }
 
-    /// `POST /v1/applications/<application>/versions` with this body.
+    /// The User this client signs requests as.
+    pub(crate) fn user(&self) -> &User {
+        &self.user
+    }
+
+    /// The platform database name of the program (stable across restart).
+    pub(crate) fn platform_name(&self) -> &str {
+        self.vm.platform().name()
+    }
+
+    /// The ordinary fixture body with verified hosted Git source attached
+    /// when it lacks source fields (CONTRACT.md, product decision #202).
+    /// A body that already carries `application_id` or `hosted_receipt`, or
+    /// that is malformed, is left exactly as given.
+    pub fn verified_version_body(&self, application: &str, body: &Value) -> Value {
+        crate::source::attach(self, application, body)
+    }
+
+    /// `POST /v1/applications/<application>/versions` with an ordinary
+    /// fixture body, attaching verified source for its real commit when the
+    /// body does not already carry source fields. Negative, malformed and
+    /// legacy submissions use [`Self::send_version_raw`].
     pub fn send_version(&self, application: &str, body: &Value) -> Response {
+        let verified = self.verified_version_body(application, body);
+        self.post(
+            &format!("/v1/applications/{application}/versions"),
+            &verified,
+        )
+    }
+
+    /// `POST /v1/applications/<application>/versions` with `body` exactly
+    /// as given: no verified source is attached. For tests of refusals,
+    /// malformed bodies, legacy omissions and source mismatch.
+    pub fn send_version_raw(&self, application: &str, body: &Value) -> Response {
         self.post(&format!("/v1/applications/{application}/versions"), body)
     }
 
-    /// Sends `bundle` as a Version of `application` (see [`version_body`]).
+    /// Sends `bundle` as a Version of `application` (see [`version_body`]),
+    /// with verified source attached by [`Self::send_version`].
     pub fn send_bundle(&self, application: &str, bundle: &str) -> Response {
         self.send_version(application, &version_body(bundle))
     }

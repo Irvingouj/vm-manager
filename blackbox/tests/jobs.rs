@@ -164,7 +164,10 @@ fn the_manifest_and_server_check_the_names_independently() {
     let vm = scenario::vm();
     let owner = vm.api_as(&installer());
     owner.create_application(APP).expect_status(201);
-    let mut version = blackbox::api::version_body(&blackbox::fixture_bundle("honest.js"));
+    let mut version = owner.verified_version_body(
+        APP,
+        &blackbox::api::version_body(&blackbox::fixture_bundle("honest.js")),
+    );
     let names = |count| json!((0..count).map(|n| format!("job_{n}")).collect::<Vec<_>>());
     let manifest = |jobs: &str| {
         project
@@ -186,7 +189,7 @@ fn the_manifest_and_server_check_the_names_independently() {
         names(33),
     ] {
         version["declared_access"]["jobs"] = invalid.clone();
-        owner.send_version(APP, &version).expect_status(400);
+        owner.send_version_raw(APP, &version).expect_status(400);
         assert_eq!(manifest(&invalid.to_string()).code, Some(2), "{invalid}");
     }
     assert_eq!(manifest("Array.of('work')").code, Some(2));
@@ -1849,13 +1852,8 @@ fn connected() -> (Installation, OwnDatabase) {
 
 fn install_jobs(at: &Installation, credential: &str) -> OwnDatabase {
     post_as_tool(at, credential, "/v1/applications", &json!({"name":APP})).expect_status(201);
-    post_as_tool(
-        at,
-        credential,
-        &format!("/v1/applications/{APP}/versions"),
-        &version_body_of(fixture()),
-    )
-    .expect_status(201);
+    blackbox::sessions::send_tool_version(at, credential, APP, &version_body_of(fixture()))
+        .expect_status(201);
     own(&at.vm, APP)
 }
 
@@ -2157,6 +2155,24 @@ fn change_during_start(change: ChangeAtStart) {
     let sql = admin::platform_sql(&at.vm);
     let holder = admin::platform_sql(&at.vm);
     schedule_digest(&at, &tool);
+    // Prepare and publish any replacement Version's source before holding
+    // the tool row: the change under test is the Version write itself.
+    let replacement = match change {
+        ChangeAtStart::DeclarationRemoved => {
+            let mut version = version_body_of(fixture());
+            version["declared_access"]["jobs"] = json!(["retry"]);
+            Some(blackbox::source::attach_bearer(
+                &at.vm, &owner, APP, &version,
+            ))
+        }
+        ChangeAtStart::VersionReplaced => Some(blackbox::source::attach_bearer(
+            &at.vm,
+            &owner,
+            APP,
+            &version_body_of(fixture()),
+        )),
+        _ => None,
+    };
     hold_latest_tool(&holder);
     sql.batch("UPDATE jobs SET next_at=now()");
     wait_for_row_lock(&sql, &holder);
@@ -2174,12 +2190,10 @@ fn change_during_start(change: ChangeAtStart) {
         ChangeAtStart::MembershipLost => commit_tool_renewal(&at, &holder, GRACE),
         ChangeAtStart::SharingRemoved => update("sharing", &remove(&[group("devops")]), 200),
         ChangeAtStart::DeclarationRemoved => {
-            let mut version = version_body_of(fixture());
-            version["declared_access"]["jobs"] = json!(["retry"]);
-            update("versions", &version, 201);
+            update("versions", replacement.as_ref().unwrap(), 201);
         }
         ChangeAtStart::VersionReplaced => {
-            update("versions", &version_body_of(fixture()), 201);
+            update("versions", replacement.as_ref().unwrap(), 201);
             let rows = attempts(&db, 1);
             assert_identity(&rows[0], GRACE);
             assert_eq!(rows[0]["attempt"], 1);

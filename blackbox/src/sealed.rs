@@ -165,10 +165,11 @@ impl Sealed {
         if !migrations.is_empty() {
             body = version_body_with_migrations(&fixture_bundle(FIXTURE), declared, migrations);
         }
+        let verified = api.verified_version_body(name, &body);
         let sent = api
             .request(&format!("/v1/applications/{name}/versions"))
             .method("POST")
-            .json(&body)
+            .json(&verified)
             .timeout(Duration::from_secs(60))
             .send();
         if sent.status != 201 {

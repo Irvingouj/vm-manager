@@ -369,14 +369,14 @@ fn a_comparison_a_lock_keeps_from_finishing_holds_nothing_up_and_is_made_at_the_
 /// The request that sends a Version of `application` with these
 /// migrations.
 fn version_request(own: &Own, application: &str, migrations: &[Migration]) -> Request {
-    own.api()
-        .request(&format!("/v1/applications/{application}/versions"))
+    let api = own.api();
+    let body = api.verified_version_body(
+        application,
+        &version_body_with_migrations(&fixture_bundle(FIXTURE), &[], migrations),
+    );
+    api.request(&format!("/v1/applications/{application}/versions"))
         .method("POST")
-        .json(&version_body_with_migrations(
-            &fixture_bundle(FIXTURE),
-            &[],
-            migrations,
-        ))
+        .json(&body)
         .timeout(Duration::from_secs(60))
 }
 

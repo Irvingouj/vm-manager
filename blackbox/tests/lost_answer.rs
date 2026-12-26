@@ -708,6 +708,10 @@ fn a_go_back_or_a_version_whose_answer_is_lost_never_leaves_another_version_serv
         );
     }
 
+    let next_ledger = vm.api_as(&installer()).verified_version_body(
+        "ledger",
+        &version_body(&marked_bundle(&version_marker("ledger", 3))),
+    );
     postgres.hold();
     let installer = installer();
     let go_back = lost_write(
@@ -720,7 +724,7 @@ fn a_go_back_or_a_version_whose_answer_is_lost_never_leaves_another_version_serv
         &vm,
         &installer,
         "/v1/applications/ledger/versions",
-        &version_body(&marked_bundle(&version_marker("ledger", 3))),
+        &next_ledger,
     );
     let (went_back, sent) = thread::scope(|scope| {
         let went_back = scope.spawn(move || go_back.try_send());

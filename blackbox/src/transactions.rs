@@ -460,14 +460,14 @@ pub fn install_with(vm: &Vm, name: &str, declared: &[(&str, &str)], more: &[Migr
         ));
     }
     api.share_with_everyone(name);
+    let body = api.verified_version_body(
+        name,
+        &version_body_with_migrations(&fixture_bundle(FIXTURE), declared, &all),
+    );
     let sent = api
         .request(&format!("/v1/applications/{name}/versions"))
         .method("POST")
-        .json(&version_body_with_migrations(
-            &fixture_bundle(FIXTURE),
-            declared,
-            &all,
-        ))
+        .json(&body)
         .timeout(Duration::from_secs(60))
         .send();
     if sent.status != 201 {

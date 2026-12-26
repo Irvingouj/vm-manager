@@ -127,11 +127,18 @@ fn delayed_inventory_lookup(inventory: Inventory) -> blackbox::Response {
     };
     unprovisioned();
 
-    // The legacy Version has no wire id. Admission must retain the identity
-    // selected for Alice, including at the first read of the static files.
+    // The verified Version carries Alice's Application id and a receipt.
+    // Admission must retain that selected identity, including at the first
+    // read of the static files.
     let stale = Migration::new("0000_stale", &["CREATE TABLE stale (id integer);"]);
     let body = static_version("stale", std::slice::from_ref(&stale), &file);
-    assert!(body.get("application_id").is_none());
+    let body = api.verified_version_body("board", &body);
+    assert!(body["application_id"].as_i64().is_some_and(|id| id > 0));
+    assert!(
+        body["hosted_receipt"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+    );
     let request = api
         .request("/v1/applications/board/versions")
         .method("POST")
@@ -218,6 +225,7 @@ fn restoring_the_original_identity_after_the_version_lookup_waits_can_finish() {
     put_file(&api, "board", &file.bytes).expect_status(201);
     let migration = Migration::new("0000_restored", &["CREATE TABLE restored (id integer);"]);
     let body = static_version("restored", std::slice::from_ref(&migration), &file);
+    let body = api.verified_version_body("board", &body);
     let request = api
         .request("/v1/applications/board/versions")
         .method("POST")
@@ -317,6 +325,7 @@ fn delayed_migration(replacement: Option<&[Migration]>) {
     history.push(Migration::new(old, &["CREATE TABLE stale (id integer);"]));
     let mut body = version("stale", &history);
     body["static"] = static_member("handler", std::slice::from_ref(&file));
+    let body = api.verified_version_body("board", &body);
     let request = api
         .request("/v1/applications/board/versions")
         .method("POST")
@@ -446,10 +455,11 @@ fn late_commit(replacement: Replacement, reply: Reply) {
          CREATE TRIGGER fixture_insert AFTER INSERT ON versions
          FOR EACH ROW EXECUTE FUNCTION mark_old()",
     );
+    let body = api.verified_version_body("board", &version("late", &[]));
     let request = api
         .request("/v1/applications/board/versions")
         .method("POST")
-        .json(&version("late", &[]))
+        .json(&body)
         .timeout(Duration::from_secs(40));
     thread::scope(|scope| {
         let pending = scope.spawn(|| request.send());

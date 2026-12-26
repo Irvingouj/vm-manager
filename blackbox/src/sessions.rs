@@ -66,6 +66,47 @@ pub fn post_as_tool(at: &Installation, credential: &str, target: &str, body: &Va
         .send()
 }
 
+/// The ordinary Version fixture body with verified hosted Git source
+/// attached for the holder of `credential` (product decision #202).
+pub fn verified_tool_body(
+    at: &Installation,
+    credential: &str,
+    application: &str,
+    body: &Value,
+) -> Value {
+    crate::source::attach_bearer(&at.vm, credential, application, body)
+}
+
+/// Sends a Version with a tool credential, attaching verified source to an
+/// ordinary fixture body when it lacks source fields.
+pub fn send_tool_version(
+    at: &Installation,
+    credential: &str,
+    application: &str,
+    body: &Value,
+) -> Response {
+    let verified = verified_tool_body(at, credential, application, body);
+    post_as_tool(
+        at,
+        credential,
+        &format!("/v1/applications/{application}/versions"),
+        &verified,
+    )
+}
+
+impl Installation {
+    /// The ordinary Version fixture body with verified source for the holder
+    /// of `credential` (used by walks and tool-credential tests).
+    pub fn verified_credential_body(
+        &self,
+        credential: &str,
+        application: &str,
+        body: &Value,
+    ) -> Value {
+        verified_tool_body(self, credential, application, body)
+    }
+}
+
 /// Creates the Application `name` as the holder of `credential` and sends
 /// `fixtures/honest.js` as its first Version, shared with nobody; fails
 /// unless each is `201`.
@@ -77,10 +118,10 @@ pub fn application_of_tool(at: &Installation, credential: &str, name: &str) {
         &serde_json::json!({ "name": name }),
     );
     assert_eq!(made.status, 201, "creating {name:?}\n{}", made.describe());
-    let sent = post_as_tool(
+    let sent = send_tool_version(
         at,
         credential,
-        &format!("/v1/applications/{name}/versions"),
+        name,
         &crate::api::version_body(&crate::vm::fixture_bundle(crate::sharing::TRACED)),
     );
     assert_eq!(
