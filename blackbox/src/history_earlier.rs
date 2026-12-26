@@ -64,7 +64,8 @@ pub const FORM_FIVE: Earlier = Earlier {
     package: "vibe",
 };
 
-/// Form 6: an earlier program whose ready databases are brought to form 7.
+/// Form 6: an earlier program whose ready databases are brought to the
+/// current form (form 8).
 pub const FORM_SIX: Earlier = Earlier {
     commit: "cc772feae313a52f382f3899e0248a09df54e90e",
     package: "vibe",

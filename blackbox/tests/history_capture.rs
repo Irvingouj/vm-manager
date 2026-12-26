@@ -760,6 +760,283 @@ END $$;"#,
 }
 
 #[test]
+fn touched_partitions_detached_or_dropped_in_the_creating_statement_are_refused() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    for (migration, partition, finish) in [
+        (
+            "0001_detach_after_write",
+            "high_detach",
+            "ALTER TABLE parts DETACH PARTITION high_detach;",
+        ),
+        (
+            "0001_drop_after_write",
+            "high_drop",
+            "DROP TABLE high_drop;",
+        ),
+    ] {
+        let statement = format!(
+            "DO $$ BEGIN\n  CREATE TABLE {partition} PARTITION OF parts FOR VALUES FROM (20) TO (30);\n  INSERT INTO parts VALUES (21, 7);\n  {finish}\nEND $$;"
+        );
+        let qualified = format!("public.{partition}");
+        assert_partition_capture_refused(
+            &own,
+            &db,
+            &mut sent,
+            &[Migration::new(migration, &[statement.as_str()])],
+            PartitionRefusal {
+                migration,
+                line: "line 1",
+                partition: &qualified,
+                context: migration,
+            },
+        );
+        assert!(
+            !db.has_table(partition),
+            "{migration}: expected {partition} absent after rollback"
+        );
+    }
+}
+
+#[test]
+fn touched_partitions_detached_or_dropped_with_track_counts_off_are_refused() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    db.superuser().batch(&format!(
+        "ALTER DATABASE {} SET track_counts = off",
+        ident(&db.name)
+    ));
+    let guard = r#"DO $d$ BEGIN IF current_setting('track_counts') <> 'off' THEN RAISE EXCEPTION 'track_counts is %', current_setting('track_counts'); END IF; END $d$;"#;
+    for (migration, partition, finish) in [
+        (
+            "0001_detach_after_write_off",
+            "high_detach_off",
+            "ALTER TABLE parts DETACH PARTITION high_detach_off;",
+        ),
+        (
+            "0001_drop_after_write_off",
+            "high_drop_off",
+            "DROP TABLE high_drop_off;",
+        ),
+    ] {
+        let block = format!(
+            "DO $d$\nBEGIN\n  CREATE TABLE {partition} PARTITION OF parts FOR VALUES FROM (20) TO (30);\n  INSERT INTO parts VALUES (21, 7);\n  {finish}\nEND\n$d$;"
+        );
+        let qualified = format!("public.{partition}");
+        assert_partition_capture_refused(
+            &own,
+            &db,
+            &mut sent,
+            &[Migration::new(migration, &[guard, block.as_str()])],
+            PartitionRefusal {
+                migration,
+                line: "line 3",
+                partition: &qualified,
+                context: migration,
+            },
+        );
+        assert!(
+            !db.has_table(partition),
+            "{migration}: expected {partition} absent after rollback"
+        );
+    }
+}
+
+#[test]
+fn a_multi_level_partition_written_in_its_creating_statement_is_refused() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    let migration = "0001_multi_level_write";
+    let block = r#"DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (40) PARTITION BY RANGE (id);
+  CREATE TABLE high_low PARTITION OF high FOR VALUES FROM (20) TO (30);
+  INSERT INTO parts VALUES (21, 7);
+END $$;"#;
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
+        &[Migration::new(migration, &[block])],
+        PartitionRefusal {
+            migration,
+            line: "line 1",
+            partition: "public.high",
+            context: "a multi-level partition written in its creating statement",
+        },
+    );
+    assert!(
+        !db.has_table("high") && !db.has_table("high_low"),
+        "expected both new partitions rolled back"
+    );
+}
+
+#[test]
+fn multi_level_empty_partitions_created_by_do_take_capture_before_later_writes() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    let last = last_history_id(&db);
+    let migration = "0001_multi_level_empty";
+    let statements = [
+        r#"DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (40) PARTITION BY RANGE (id);
+  CREATE TABLE high_low PARTITION OF high FOR VALUES FROM (20) TO (30);
+END $$;"#,
+        "INSERT INTO parts VALUES (21, 9);",
+        "UPDATE high_low SET v = 10 WHERE id = 21;",
+    ];
+    send_later_ok(&own, &mut sent, &[Migration::new(migration, &statements)]);
+    let rows: Vec<Value> = history_after(&db, last)
+        .into_iter()
+        .filter(|r| r["kind"] != "structure")
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let change = || Change::by_migration(INSTALLER, migration).on("public", "parts");
+    assert_change(
+        &rows[0],
+        &change().insert(json!({"id":21}), json!({"id":21,"v":9})),
+        "insert after creating the empty multi-level partitions",
+    );
+    assert_change(
+        &rows[1],
+        &change().update(
+            json!({"id":21}),
+            json!({"id":21,"v":9}),
+            json!({"id":21,"v":10}),
+            json!(["v"]),
+        ),
+        "update after creating the empty multi-level partitions",
+    );
+}
+
+#[test]
+fn dynamic_attach_of_a_table_with_history_is_refused_and_rolled_back() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    send_later_ok(
+        &own,
+        &mut sent,
+        &[Migration::new(
+            "0001_incoming",
+            &["CREATE TABLE incoming (id int PRIMARY KEY, v int);"],
+        )],
+    );
+    let request = execute(&own, "INSERT INTO incoming VALUES (21, 8)");
+    let before = history(&db);
+    assert_eq!(before.len(), 1, "{before:#?}");
+    assert_eq!(before[0]["table_name"], "incoming");
+    assert_eq!(before[0]["request"], json!(request));
+    for (migration, statement) in [
+        (
+            "0002_dynamic_attach_history",
+            r#"DO $$ BEGIN
+  EXECUTE 'ALTER TABLE parts ATTACH PARTITION incoming FOR VALUES FROM (20) TO (30)';
+END $$;"#,
+        ),
+        (
+            "0003_dynamic_attach_write_detach",
+            r#"DO $$ BEGIN
+  EXECUTE 'ALTER TABLE parts ATTACH PARTITION incoming FOR VALUES FROM (20) TO (30)';
+  UPDATE incoming SET v = 9 WHERE id = 21;
+  EXECUTE 'ALTER TABLE parts DETACH PARTITION incoming';
+END $$;"#,
+        ),
+    ] {
+        assert_partition_capture_refused(
+            &own,
+            &db,
+            &mut sent,
+            &[Migration::new(migration, &[statement])],
+            PartitionRefusal {
+                migration,
+                line: "line 1",
+                partition: "public.incoming",
+                context: migration,
+            },
+        );
+        assert_eq!(
+            db.superuser()
+                .value(
+                    "SELECT relispartition::text FROM pg_class WHERE oid = 'public.incoming'::regclass"
+                )
+                .as_deref(),
+            Some("false"),
+            "{migration}: expected incoming still an ordinary table"
+        );
+        assert_eq!(
+            db.column("SELECT count(*)::text FROM incoming"),
+            vec!["1".to_owned()],
+            "{migration}: expected incoming's row kept"
+        );
+        assert_eq!(
+            db.column("SELECT v::text FROM incoming WHERE id = 21"),
+            vec!["8".to_owned()],
+            "{migration}: expected incoming's row restored"
+        );
+    }
+    assert_eq!(history(&db), before, "expected original history preserved");
+}
+
+#[test]
+fn standalone_attach_of_a_table_with_history_is_allowed() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    send_later_ok(
+        &own,
+        &mut sent,
+        &[Migration::new(
+            "0001_incoming",
+            &["CREATE TABLE incoming (id int PRIMARY KEY, v int);"],
+        )],
+    );
+    execute(&own, "INSERT INTO incoming VALUES (21, 8)");
+    let before = history(&db);
+    assert_eq!(before.len(), 1, "{before:#?}");
+    let migration = "0002_attach_history";
+    send_later_ok(
+        &own,
+        &mut sent,
+        &[Migration::new(
+            migration,
+            &["ALTER TABLE parts ATTACH PARTITION incoming FOR VALUES FROM (20) TO (30);"],
+        )],
+    );
+    assert_eq!(
+        db.superuser()
+            .value(
+                "SELECT relispartition::text FROM pg_class WHERE oid = 'public.incoming'::regclass"
+            )
+            .as_deref(),
+        Some("true"),
+        "expected incoming attached as a partition"
+    );
+    assert_eq!(
+        db.column("SELECT count(*)::text FROM incoming"),
+        vec!["1".to_owned()],
+        "expected incoming's row kept"
+    );
+    let after = history(&db);
+    assert_eq!(
+        &after[..before.len()],
+        &before[..],
+        "expected incoming's earlier history preserved"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|r| r["table_name"] == "incoming" && r["kind"] == "insert")
+            .count(),
+        1,
+        "expected incoming's earlier insert recorded once: {after:#?}"
+    );
+}
+
+#[test]
 fn partition_words_in_text_comments_and_identifiers_are_not_refused() {
     let own = Own::start();
     let mut sent = partitions();
