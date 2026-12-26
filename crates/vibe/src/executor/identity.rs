@@ -683,15 +683,18 @@ mod tests {
     #[test]
     fn the_schema_writes_the_expression_the_sql_test_runs() {
         let schema = include_str!("../own_db_schema.sql");
-        let expression = |domain: &str, who: &str| {
+        let expression = |domain: &str, key: &str, who: &str| {
             format!(
-                "pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to('{domain}' || pg_catalog.chr(10) || vm.transaction_key() || pg_catalog.chr(10) || {who}, 'UTF8'))), 'hex')"
+                "pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to('{domain}' || pg_catalog.chr(10) || {key} || pg_catalog.chr(10) || {who}, 'UTF8'))), 'hex')"
             )
         };
-        for (domain, who) in [("vm.ctx v1", "v_identity"), ("vm.rewrite v1", "v_who")] {
+        for (domain, key, who) in [
+            ("vm.ctx v1", "v_key", "v_identity"),
+            ("vm.rewrite v1", "vm.transaction_key()", "v_who"),
+        ] {
             // Compared without any white space: the schema breaks its lines.
             let squeezed: String = schema.split_whitespace().collect();
-            let wanted: String = expression(domain, who).split_whitespace().collect();
+            let wanted: String = expression(domain, key, who).split_whitespace().collect();
             assert!(squeezed.contains(&wanted), "{domain}");
         }
     }
