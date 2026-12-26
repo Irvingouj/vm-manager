@@ -75,14 +75,22 @@ or a Windows build of the full tool.
 `x86_64-pc-windows-msvc` compiled the vendored
 [`cpu_timer.rs`](../../vendor/openworkers-runtime-v8/src/security/cpu_timer.rs)
 and the Windows `sys` module extracted unchanged from
-[`cpu_enforcer.rs`](../../vendor/openworkers-runtime-v8/src/security/cpu_enforcer.rs#L457-L516).
+[`cpu_enforcer.rs`](../../vendor/openworkers-runtime-v8/src/security/cpu_enforcer.rs).
 The scratch library used `windows-sys` 0.61.2 with `Win32_Foundation` and
 `Win32_System_Threading`, matching the runtime. This checked the thread
 handle and CPU time API calls without Windows API stubs.
 
-**Not verified:** the rest of the watchdog, its integration with V8 or
-whether exhausting a CPU budget stops an Application on Windows. Those
-checks require the full engine and a native run.
+**Verified at `900118b0`:** Rust 1.99.1 checked both complete files unchanged
+with `cargo check --offline --locked` for `x86_64-pc-windows-msvc` and
+`aarch64-apple-darwin`. The scratch library used the Windows features above,
+`libc` 0.2.191 on Darwin and `tracing` 0.1.44. Only the V8-backed `Turn` was
+replaced: its `terminate` method accepted a request id and returned `false`.
+
+**Not verified:** linking or running either target, watchdog integration
+with V8, or termination of an Application on either native platform. The
+[Linux regression](../../blackbox/tests/cpu_guard_setup.rs) exercises failure
+to create a POSIX timer. It does not exercise a failed initial clock read
+or a failed sample during execution.
 
 ## What a Builder can expect from the evidence
 
