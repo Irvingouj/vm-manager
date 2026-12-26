@@ -1,0 +1,177 @@
+arm,holders,position,scope,check,expected,observed,pass
+A,0,1,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,1,probe,same_backend,one pid across 10 transactions,pid=2762890,true
+A,0,1,probe,distinct_xids,8,8,true
+A,0,1,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,0,1,history,final_value,30,30,true
+A,0,1,history,row_count,30,30,true
+A,0,1,history,attribution,every row board/alice/user with request,all match,true
+A,0,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,0,1,history,sequence,values 1..30,last=30,true
+A,0,1,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,0,2,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,2,probe,same_backend,one pid across 10 transactions,pid=2763290,true
+B,0,2,probe,distinct_xids,8,8,true
+B,0,2,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,0,2,history,final_value,30,30,true
+B,0,2,history,row_count,30,30,true
+B,0,2,history,attribution,every row board/alice/user with request,all match,true
+B,0,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,0,2,history,sequence,values 1..30,last=30,true
+B,0,2,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,0,3,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,3,probe,same_backend,one pid across 10 transactions,pid=2764530,true
+B,0,3,probe,distinct_xids,8,8,true
+B,0,3,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,0,3,history,final_value,30,30,true
+B,0,3,history,row_count,30,30,true
+B,0,3,history,attribution,every row board/alice/user with request,all match,true
+B,0,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,0,3,history,sequence,values 1..30,last=30,true
+B,0,3,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+A,0,4,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,4,probe,same_backend,one pid across 10 transactions,pid=2764820,true
+A,0,4,probe,distinct_xids,8,8,true
+A,0,4,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,0,4,history,final_value,30,30,true
+A,0,4,history,row_count,30,30,true
+A,0,4,history,attribution,every row board/alice/user with request,all match,true
+A,0,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,0,4,history,sequence,values 1..30,last=30,true
+A,0,4,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,0,5,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,5,probe,same_backend,one pid across 10 transactions,pid=2765335,true
+B,0,5,probe,distinct_xids,8,8,true
+B,0,5,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,0,5,history,final_value,30,30,true
+B,0,5,history,row_count,30,30,true
+B,0,5,history,attribution,every row board/alice/user with request,all match,true
+B,0,5,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,0,5,history,sequence,values 1..30,last=30,true
+B,0,5,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,5,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+A,0,6,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,6,probe,same_backend,one pid across 10 transactions,pid=2765907,true
+A,0,6,probe,distinct_xids,8,8,true
+A,0,6,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,0,6,history,final_value,30,30,true
+A,0,6,history,row_count,30,30,true
+A,0,6,history,attribution,every row board/alice/user with request,all match,true
+A,0,6,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,0,6,history,sequence,values 1..30,last=30,true
+A,0,6,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,6,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+A,0,7,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,7,probe,same_backend,one pid across 10 transactions,pid=2766481,true
+A,0,7,probe,distinct_xids,8,8,true
+A,0,7,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,0,7,history,final_value,30,30,true
+A,0,7,history,row_count,30,30,true
+A,0,7,history,attribution,every row board/alice/user with request,all match,true
+A,0,7,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,0,7,history,sequence,values 1..30,last=30,true
+A,0,7,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+A,0,7,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,0,8,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,8,probe,same_backend,one pid across 10 transactions,pid=2766691,true
+B,0,8,probe,distinct_xids,8,8,true
+B,0,8,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,0,8,history,final_value,30,30,true
+B,0,8,history,row_count,30,30,true
+B,0,8,history,attribution,every row board/alice/user with request,all match,true
+B,0,8,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,0,8,history,sequence,values 1..30,last=30,true
+B,0,8,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+B,0,8,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+A,24,1,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,1,probe,same_backend,one pid across 10 transactions,pid=2759149,true
+A,24,1,probe,distinct_xids,8,8,true
+A,24,1,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,24,1,history,final_value,30,30,true
+A,24,1,history,row_count,30,30,true
+A,24,1,history,attribution,every row board/alice/user with request,all match,true
+A,24,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,24,1,history,sequence,values 1..30,last=30,true
+A,24,1,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,24,2,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,2,probe,same_backend,one pid across 10 transactions,pid=2759395,true
+B,24,2,probe,distinct_xids,8,8,true
+B,24,2,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,24,2,history,final_value,30,30,true
+B,24,2,history,row_count,30,30,true
+B,24,2,history,attribution,every row board/alice/user with request,all match,true
+B,24,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,24,2,history,sequence,values 1..30,last=30,true
+B,24,2,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,24,3,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,3,probe,same_backend,one pid across 10 transactions,pid=2759905,true
+B,24,3,probe,distinct_xids,8,8,true
+B,24,3,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,24,3,history,final_value,30,30,true
+B,24,3,history,row_count,30,30,true
+B,24,3,history,attribution,every row board/alice/user with request,all match,true
+B,24,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,24,3,history,sequence,values 1..30,last=30,true
+B,24,3,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+A,24,4,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,4,probe,same_backend,one pid across 10 transactions,pid=2760368,true
+A,24,4,probe,distinct_xids,8,8,true
+A,24,4,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,24,4,history,final_value,30,30,true
+A,24,4,history,row_count,30,30,true
+A,24,4,history,attribution,every row board/alice/user with request,all match,true
+A,24,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,24,4,history,sequence,values 1..30,last=30,true
+A,24,4,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,24,5,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,5,probe,same_backend,one pid across 10 transactions,pid=2760869,true
+B,24,5,probe,distinct_xids,8,8,true
+B,24,5,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,24,5,history,final_value,30,30,true
+B,24,5,history,row_count,30,30,true
+B,24,5,history,attribution,every row board/alice/user with request,all match,true
+B,24,5,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,24,5,history,sequence,values 1..30,last=30,true
+B,24,5,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,5,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+A,24,6,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,6,probe,same_backend,one pid across 10 transactions,pid=2761352,true
+A,24,6,probe,distinct_xids,8,8,true
+A,24,6,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,24,6,history,final_value,30,30,true
+A,24,6,history,row_count,30,30,true
+A,24,6,history,attribution,every row board/alice/user with request,all match,true
+A,24,6,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,24,6,history,sequence,values 1..30,last=30,true
+A,24,6,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,6,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+A,24,7,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,7,probe,same_backend,one pid across 10 transactions,pid=2761884,true
+A,24,7,probe,distinct_xids,8,8,true
+A,24,7,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+A,24,7,history,final_value,30,30,true
+A,24,7,history,row_count,30,30,true
+A,24,7,history,attribution,every row board/alice/user with request,all match,true
+A,24,7,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+A,24,7,history,sequence,values 1..30,last=30,true
+A,24,7,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+A,24,7,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+B,24,8,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,8,probe,same_backend,one pid across 10 transactions,pid=2762470,true
+B,24,8,probe,distinct_xids,8,8,true
+B,24,8,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+B,24,8,history,final_value,30,30,true
+B,24,8,history,row_count,30,30,true
+B,24,8,history,attribution,every row board/alice/user with request,all match,true
+B,24,8,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+B,24,8,history,sequence,values 1..30,last=30,true
+B,24,8,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+B,24,8,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
