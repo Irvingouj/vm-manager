@@ -1,11 +1,9 @@
 --- history-current-key-pair-probe.rs
 +++ history-current-key-transaction-key-plpgsql-probe.rs
-@@ -1,9 +1,12 @@
+@@ -1 +1 @@
 -//! Bounded block probe for docs/research/history-current-key-pair.md.
 +//! Bounded block probe for docs/research/history-current-key-transaction-key-plpgsql.md.
- //!
- //! One block creates a disposable own database through the real program and
- //! measures current-key single-row captured UPDATEs on a reused backend.
+@@ -5,2 +5,5 @@
 -//! Environment: PAIR_ARM, PAIR_HOLDERS, PAIR_POSITION, PAIR_RAW_OUT,
 -//! PAIR_CONTROLS_OUT. No secret or captured value is written.
 +//! PAIR_ARM=BASE uses the installed SQL-language vm.transaction_key();
@@ -13,35 +11,22 @@
 +//! PL/pgSQL IF-branch variant. Environment: PAIR_ARM, PAIR_HOLDERS,
 +//! PAIR_POSITION, PAIR_RAW_OUT, PAIR_CONTROLS_OUT. No secret or captured
 +//! value is written.
- 
- use std::collections::BTreeSet;
- use std::fs::{File, OpenOptions};
-@@ -11,12 +14,12 @@
- use std::path::PathBuf;
- use std::time::{Duration, Instant};
- 
+@@ -14,2 +17,2 @@
 -use blackbox::history::{APP, history};
 -use blackbox::own_database::{Migration, ident};
 +use blackbox::history::{APP, NO_IDENTITY, attempt, history};
 +use blackbox::own_database::{Migration, OwnDatabase, ident, literal};
- use blackbox::people::alice;
- use blackbox::postgres::shared;
+@@ -18,2 +21,2 @@
 -use blackbox::sql::Sql;
 -use blackbox::transactions::{Txs, step};
 +use blackbox::sql::{DbError, Sql};
 +use blackbox::transactions::{Target, Txs, begin, commit, query_in, step};
- use blackbox::vm::VmOptions;
- use blackbox::wait;
- use serde_json::{Value, json};
-@@ -504,7 +507,86 @@
-         "ALTER ROLE {} SET track_functions = 'all'",
-         ident(&t.own.runtime)
-     ));
+@@ -506,0 +510,4 @@
 +    assert!(
 +        arm == "BASE" || arm == "PLPGSQL",
 +        "PAIR_ARM must be BASE or PLPGSQL"
 +    );
-     let admin = t.own.superuser();
+@@ -507,0 +515,75 @@
 +    let before_key = key_function(&admin);
 +    let attached_before = admin
 +        .value("SELECT pg_catalog.pg_get_functiondef('vm.attached()'::pg_catalog.regprocedure)")
@@ -117,21 +102,11 @@
 +        },
 +        attached_before == attached_after,
 +    );
-     let cluster_admin = Sql::connect(&shared().url("postgres")).expect("cluster admin connect");
-     let holder_sessions = if holders == 0 {
-         Holders {
-@@ -727,6 +809,7 @@
-         position,
-         "cleanup",
-     );
+@@ -729,0 +812 @@
 +    transaction_key_controls(&t, &t.own, &arm, holders, position, &mut controls);
-     raw.flush().unwrap();
-     controls.flush().unwrap();
-     println!(
-@@ -734,3 +817,599 @@
-         TRANSACTIONS * 3
-     );
- }
+@@ -734,0 +818,596 @@
++    );
++}
 +
 +const EXPERIMENTAL_TRANSACTION_KEY: &str = r#"CREATE OR REPLACE FUNCTION vm.transaction_key() RETURNS text
 +LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE
@@ -726,5 +701,3 @@
 +        "alice/board/user/control",
 +        &after_obs,
 +        after_ok,
-+    );
-+}

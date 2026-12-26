@@ -143,21 +143,53 @@ verification per transaction.
 - No 30 µs acceptance claim; no product edit made. This was the one bounded
   comparison; no cold-only experiment was run.
 
+## Upgrade and zero-holder statement check (read-only)
+
+No product change or new benchmark was made for this assessment.
+
+- **Upgrade form: keep unpublished form 10 vs add form 11.** The function body
+  change requires updating `FORM_FINGERPRINT` and the form/fingerprint tests,
+  but form 10 is unpublished: no released own database has it, so there is no
+  deployed upgrade path to preserve. Keeping form 10 avoids adding a new form
+  number and reinstall/write path. Its caveat is that an existing unpublished
+  form-10 database is already considered current; changing the fingerprint
+  does not force a runtime reinstall, so such a database needs a fresh
+  database or explicit reinstall. Form 11 would force the reinstall path for
+  existing form-10 databases, but adds form/write-path surface and tests for
+  no published users; choose it only if automatic refresh of already-created
+  form-10 databases is required.
+- **Checking the apparent zero-holder full-UPDATE slowdown.** In this run the
+  0-holder UPDATE statement medians were higher for PLPGSQL despite lower
+  attached/key times, but the host load was 3.28–4.26 and every timed call had
+  `track_functions=all`, so this is not established as a regression. A
+  bounded verification should pair BASE and PLPGSQL in fresh disposable
+  databases with `track_functions=none` (0 holders primary), balanced
+  ABBA/BAAB blocks, and the same server-side `clock_timestamp()` wrapper
+  around one changed single-row captured UPDATE, measuring paired block
+  differences; call counts should be calibrated separately with
+  `track_functions=all` in non-timed rolled-back transactions, while row,
+  history/attribution, backend/xid and neutral/no-op controls stay in the
+  timed probe. Compare paired medians and record host load; only a consistent
+  paired slowdown with tracking off would support a real statement-level
+  regression.
+
 ## Reproducibility
 
 ```sh
 sha256sum docs/research/history-current-key-pair-probe.rs
 # c79147d0e703bb379858fbb670bcb7cdc3fcb0bd7c1035388d7cff0ecb41985a
-rm -f /tmp/history-current-key-transaction-key-plpgsql-probe.rs
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+out="$tmpdir/history-current-key-transaction-key-plpgsql-probe.rs"
 patch --batch --fuzz=0 \
-  -o /tmp/history-current-key-transaction-key-plpgsql-probe.rs \
+  -o "$out" \
   docs/research/history-current-key-pair-probe.rs \
   < docs/research/history-current-key-transaction-key-plpgsql.patch
 printf '%s  %s\n' \
   95764c61a6e056273fc7853bdada3604588762a5e14bd2b7f817bbdab6b661c9 \
-  /tmp/history-current-key-transaction-key-plpgsql-probe.rs | sha256sum -c -
-cp /tmp/history-current-key-transaction-key-plpgsql-probe.rs \
-  blackbox/tests/history_current_key_transaction_key_plpgsql_probe.rs
+  "$out" | sha256sum -c -
+cp -n "$out" blackbox/tests/history_current_key_transaction_key_plpgsql_probe.rs
+cmp "$out" blackbox/tests/history_current_key_transaction_key_plpgsql_probe.rs
 ```
 
 Build/run the temporary test with `CARGO_BUILD_JOBS=1 VIBE_TEST_THREADS=1
