@@ -194,10 +194,12 @@ impl IdentityKeys {
 
     /// An `Arc` snapshot of the transaction keys of the open read-only
     /// transactions registered with the host, to carry into the retired
-    /// pair of a rotation. At most `gateway::accounting::TRANSACTIONS_AT_ONCE`
-    /// (16) are registered: each explicit transaction registers at most
-    /// once and removes its entry when it ends, closes or is dropped. Only
-    /// the reference count is copied, not the key text.
+    /// pair of a rotation. At most 80 are registered for one own database:
+    /// at most 16 explicit transactions across the program
+    /// (`gateway::accounting::TRANSACTIONS_AT_ONCE`) and at most 64 history
+    /// reads from one Application's operations share. Each entry is
+    /// removed when its transaction ends, closes or is dropped; only the
+    /// reference count is copied into the snapshot, not the key text.
     pub fn read_transactions(&self) -> Vec<Arc<str>> {
         self.state
             .lock()
@@ -208,9 +210,10 @@ impl IdentityKeys {
     }
 
     /// Registers a read-only transaction's key until the returned token is
-    /// dropped at the end of that transaction. At most 16 explicit
-    /// transactions exist at once; the set stores one shared `Arc<str>` per
-    /// registration and this path copies no text bytes.
+    /// dropped at the end of that transaction. At most 80 keys are held for
+    /// one own database (16 explicit transactions plus 64 history reads);
+    /// the set stores one shared `Arc<str>` per registration and this path
+    /// copies no text bytes.
     pub fn register_read_transaction(self: &Arc<Self>, transaction: String) -> ReadTransaction {
         let transaction: Arc<str> = Arc::from(transaction);
         {
