@@ -6788,21 +6788,32 @@ from before #198 remain on disk untouched and unreachable (ADR 0046).
   portable marker inside its reserved private subtree records the
   installation's durable identity together with the durable per-binding
   identifier kept in the one-row `private_storage_root` binding (never an
-  absolute path, device or inode). A first binding attempt with no row and
-  no marker publishes a marker carrying a fresh identifier before
-  conditionally inserting that identifier as the one row; with no row but
-  an existing valid marker for this installation, it adopts that marker's
-  explicit identifier without rewriting it and tries to insert that
-  identifier, so retrying on the unchanged original root after a failed
-  first insert is usable while no competing binding won. If two first
-  operations race, if the root is substituted while one insert waits, or
-  if a first insert fails or its outcome is unknown followed by
-  substitution, only the root whose marker matches the recorded identifier
-  is accepted; the losing operation fails `unavailable`, writes no private
-  file, and its valid marker for a different identifier is refused
-  thereafter. Once the row exists, no new marker is published for it, and
-  cleanup whose attempted identifier does not match the recorded one
-  removes nothing and keeps the Application claimed. A later start with no `--storage-root`, with a missing root, or
+  absolute path, device or inode). First-binding attempts take one narrow
+  nonblocking transaction reservation for the private Storage binding
+  before observing or publishing a candidate (never a table-wide lock or
+  a process-wide await lock); a bound row needs none. An attempt that
+  cannot take it does no marker or file work: private operations fail
+  `unavailable`, and cleanup changes nothing and keeps the Application
+  claimed to retry. The holder re-reads the row; with no row and no marker
+  it publishes a marker carrying a fresh random identifier before
+  conditionally inserting that identifier as the one row, and with no row
+  but an existing valid marker for this installation it adopts that
+  marker's explicit identifier without rewriting the marker and tries to
+  insert it. Retrying on the unchanged original root after a failed first
+  insert is usable once no competing binding won. A cleanup that starts
+  with pre-marker files on the usable original root reserves before
+  publishing, so a later competing operation cannot bind a different root
+  and leave the original files unreachable; a competing binding that
+  already won or a different recorded identifier leaves cleanup removing
+  nothing and keeping the Application claimed. If two first operations
+  race, if the root is substituted while one insert waits, or if a first
+  insert fails or its outcome is unknown followed by substitution, only
+  the root whose marker matches the recorded identifier is accepted; the
+  losing operation fails `unavailable`, writes no private file, and its
+  valid marker for a different identifier is refused thereafter. Once the
+  row exists, no new marker is published for it, and cleanup whose
+  attempted identifier does not match the recorded one removes nothing
+  and keeps the Application claimed. A later start with no `--storage-root`, with a missing root, or
   with a different root (another directory, disk, or an empty directory
   substituted at the same path) is not adopted and never releases the name
   on the guess that old files are gone. A recovered copy of the Storage

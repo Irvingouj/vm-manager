@@ -37,23 +37,30 @@ are unaffected.
   (`.vibe-staging/private-v1/.vibe-installation`, included in a Storage
   backup/restore with hidden entries) records both the installation's
   durable identity and that binding identifier, not a path, device or
-  inode. A binding attempt that finds no row and an absent marker picks a
-  fresh random identifier and publishes a marker for it on the usable
-  configured root; an attempt that finds no row but an existing valid
-  marker for this installation adopts that marker's identifier without
-  rewriting the marker (so retrying on the unchanged original root after a
-  failed first insert can still succeed). It then tries to insert the
-  identifier as the one binding row. If another attempt recorded a
-  different identifier first, or the insert's outcome is unknown or
-  failed, the attempt uses no base and writes no private file; only the
-  identifier actually recorded in the row is ever accepted, and a failed
-  retry on an unchanged original root remains usable while no competing
-  binding won. Once the row exists, a marker is never newly published for
-  it: an operation or cleanup accepts only a root that already carries
-  the marker matching both the installation and the recorded identifier.
-  The marker carries the binding identifier explicitly together with the
-  installation-authenticated value so an unbound root's marker can be
-  adopted by identifier. A
+  inode. First-binding attempts take one narrow nonblocking reservation
+  before observing or publishing a candidate: a dedicated PostgreSQL
+  transaction advisory lock for the private Storage binding (never a
+  table-wide lock or a process-wide await lock), with a bound row needing
+  no reservation. An attempt that cannot take the reservation does no
+  marker or file work: a private operation fails `unavailable`, and
+  cleanup changes nothing and keeps the Application claimed to retry. The
+  holder re-reads the row, then, with no row, either adopts an existing
+  valid marker for this installation without rewriting it or publishes a
+  marker carrying a fresh random identifier; it conditionally inserts that
+  identifier as the one row and commits the reservation. Retrying on the
+  unchanged original root after a failed first insert therefore either
+  adopts its marker when it still holds the reservation or waits for the
+  reservation to be free, and remains usable while no competing binding
+  won. A cleanup that starts with pre-marker files on the usable original
+  root reserves before publishing, so a later competing first operation
+  cannot bind another root and leave the original files unreachable; if
+  cleanup loses or does not match the recorded binding, it removed nothing
+  and keeps the Application claimed and retries. Once the row exists, no
+  marker is published or rewritten for it: operations and cleanup accept
+  only a root carrying the marker matching both the installation identity
+  and the recorded identifier. The marker carries the binding identifier
+  explicitly together with the installation identity so an unbound root's
+  marker can be adopted by identifier. A
   root carrying a valid marker for a different binding attempt, a partial
   or mismatched marker, or no marker is refused. Concurrent first
   operations, a root substituted while an insert waits, or an uncertain
