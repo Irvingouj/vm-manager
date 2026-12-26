@@ -31,6 +31,10 @@ use crate::user::UserId;
 /// The length of each of the two keys, in bytes.
 const KEY_LENGTH: usize = 32;
 
+/// The most exclusive key admissions one own database may hold waiting at
+/// once. Read admissions wait behind them without joining this bound.
+const MAX_EXCLUSIVE_WAITERS: usize = 64;
+
 words! {
     /// Who acts, as the identity names it (`vm.ctx`'s `actor`) and, for the
     /// first two, as the label does (`vm.actor`): the User of the request,
@@ -185,26 +189,38 @@ impl IdentityKeys {
     /// Whether a previous audit drain stopped with unemitted rotation rows
     /// still to deliver.
     pub fn has_pending_audit(&self) -> bool {
-        self.state.lock().audit_pending
+        self.state.lock().audit == AuditMore::More
     }
 
-    /// The transaction keys of the open read-only transactions registered
-    /// with the host, to carry into the retired pair of a rotation.
-    pub fn read_transactions(&self) -> Vec<String> {
+    /// An `Arc` snapshot of the transaction keys of the open read-only
+    /// transactions registered with the host, to carry into the retired
+    /// pair of a rotation. At most 80 are registered for one own database:
+    /// at most 16 explicit transactions across the program
+    /// (`gateway::accounting::TRANSACTIONS_AT_ONCE`) and at most 64 history
+    /// reads from one Application's operations share. Each entry is
+    /// removed when its transaction ends, closes or is dropped; only the
+    /// reference count is copied into the snapshot, not the key text.
+    pub fn read_transactions(&self) -> Vec<Arc<str>> {
         self.state
             .lock()
             .read_only_transactions
             .iter()
-            .cloned()
+            .map(Arc::clone)
             .collect()
     }
 
     /// Registers a read-only transaction's key until the returned token is
-    /// dropped at the end of that transaction.
+    /// dropped at the end of that transaction. At most 80 keys are held for
+    /// one own database (16 explicit transactions plus 64 history reads);
+    /// the set stores one shared `Arc<str>` per registration and this path
+    /// copies no text bytes.
     pub fn register_read_transaction(self: &Arc<Self>, transaction: String) -> ReadTransaction {
+        let transaction: Arc<str> = Arc::from(transaction);
         {
             let mut state = self.state.lock();
-            state.read_only_transactions.insert(transaction.clone());
+            state
+                .read_only_transactions
+                .insert(Arc::clone(&transaction));
             self.notify_locked();
         }
         ReadTransaction {
@@ -251,14 +267,20 @@ impl IdentityKeys {
 
     /// An exclusive admission: waits in FIFO order for all read leases and
     /// any earlier exclusive owner to finish. While it waits, new read
-    /// leases wait too, so it cannot be starved. Dropping the owner releases
-    /// the gate and wakes waiters; it never clears `stale`.
+    /// leases wait too, so it cannot be starved. At most
+    /// [`MAX_EXCLUSIVE_WAITERS`] exclusive admissions wait per own database;
+    /// one past that is refused at once without changing any state.
+    /// Dropping the owner releases the gate and wakes waiters; it never
+    /// clears `stale`.
     pub async fn exclusive(
         self: &Arc<Self>,
         deadline: Instant,
     ) -> Result<ExclusiveKeys, LeaseError> {
         let id = {
             let mut state = self.state.lock();
+            if state.exclusive_waiters.len() >= MAX_EXCLUSIVE_WAITERS {
+                return Err(LeaseError::Busy);
+            }
             let id = state.next_waiter;
             state.next_waiter = state.next_waiter.wrapping_add(1);
             state.exclusive_waiters.push_back(id);
@@ -313,8 +335,8 @@ struct KeysState {
     gate: Gate,
     exclusive_waiters: VecDeque<u64>,
     next_waiter: u64,
-    read_only_transactions: BTreeSet<String>,
-    audit_pending: bool,
+    read_only_transactions: BTreeSet<Arc<str>>,
+    audit: AuditMore,
 }
 
 impl KeysState {
@@ -413,15 +435,16 @@ impl ExclusiveKeys {
         let mut held = self.keys.state.lock();
         held.current = Some(Arc::new(state));
         held.freshness = Freshness::Fresh;
-        held.audit_pending = audit == AuditMore::More;
+        held.audit = audit;
         self.keys.notify_locked();
     }
 }
 
 /// Whether a drain turn stopped with more rotation audits left for a later
 /// turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuditMore {
+    #[default]
     Done,
     More,
 }
@@ -438,13 +461,15 @@ impl Drop for ExclusiveKeys {
 /// the transaction ends or the held connection is dropped.
 pub struct ReadTransaction {
     keys: Arc<IdentityKeys>,
-    transaction: String,
+    transaction: Arc<str>,
 }
 
 impl Drop for ReadTransaction {
     fn drop(&mut self) {
         let mut state = self.keys.state.lock();
-        state.read_only_transactions.remove(&self.transaction);
+        state
+            .read_only_transactions
+            .remove(self.transaction.as_ref());
         self.keys.notify_locked();
     }
 }
@@ -461,6 +486,9 @@ pub enum LeaseError {
     /// The deadline passed while waiting for the gate.
     #[error("the own database's keys were not free in time")]
     TimedOut,
+    /// The queue of waiting exclusive admissions is full.
+    #[error("too many exclusive key admissions are waiting")]
+    Busy,
 }
 
 /// From [`IdentityKey::rewrite_token`]. No `Display`; its `Debug` shows

@@ -2,6 +2,7 @@
 //! Change history identity keys"; ADR 0053).
 
 use std::sync::Barrier;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use blackbox::admin;
@@ -2837,4 +2838,224 @@ fn retention_refuses_deleted_rotation_keeps_restored_keys_and_starts_reused_name
         "expiry and name reuse must not re-emit old rotation audit"
     );
     assert_old_key_refused_in_new_write_transaction(&fresh_db, &old_keys);
+}
+
+#[test]
+fn a_rotation_waiter_bound_refuses_excess_concurrent_rotations_immediately() {
+    let postgres = HeldPostgres::start();
+    let admin_pg = postgres.superuser();
+    admin_pg.batch("ALTER ROLE CURRENT_USER SET synchronous_commit = off");
+    admin_pg.batch("SET synchronous_commit = off");
+    let name = format!("vm_platform_history_key_waiters_{}", token());
+    let platform = Platform::on(postgres.postgres(), &name);
+    let own = Own::start_with(&VmOptions::new().platform(&platform));
+    own.create(APP);
+    own.send_ok(APP, &history_standard());
+    let admin = administrator();
+    let state = Sql::connect(platform.url()).expect("the harness's platform connection");
+    state.batch("SET synchronous_commit = off");
+    let db_name = state
+        .value(&format!(
+            "SELECT datname FROM pg_database WHERE shobj_description(oid, 'pg_database') = {}",
+            literal(&comment_of(APP))
+        ))
+        .expect("the Application's own database");
+    let platform_role = format!("{db_name}_platform");
+    admin_pg.batch(&format!(
+        "ALTER DATABASE {} SET synchronous_commit = on",
+        ident(&db_name)
+    ));
+    admin_pg.batch(&format!(
+        "ALTER ROLE {} SET synchronous_commit = on",
+        ident(&platform_role)
+    ));
+    let own_url = postgres.postgres().url(&db_name);
+    let own_admin = Sql::connect(&own_url).expect("the harness's own database connection");
+    own_admin.batch("SET synchronous_commit = off");
+    let own = stop(own).start();
+    assert_eq!(
+        own_admin
+            .value("SELECT generation::text FROM vm.keys")
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        own_admin
+            .value("SELECT count(*)::text FROM vm.key_rotations")
+            .as_deref(),
+        Some("0")
+    );
+
+    postgres.hold();
+    let fast_rejections = AtomicUsize::new(0);
+    let (waiting_seen, quick_rejections, first_result, extra_results) =
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                rotate_request_without_body(&own.vm, APP)
+                    .timeout(Duration::from_secs(60))
+                    .try_send()
+            });
+            let waiting_seen = blackbox::wait::poll_until(
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                || postgres.waiting(),
+                |waiting| *waiting >= 1,
+            );
+            let mut handles = Vec::new();
+            let mut quick_rejections = 0;
+            if waiting_seen >= 1 {
+                for _ in 0..66 {
+                    let vm = &own.vm;
+                    let fast = &fast_rejections;
+                    handles.push(scope.spawn(move || {
+                        let result = rotate_request_without_body(vm, APP)
+                            .timeout(Duration::from_secs(60))
+                            .try_send();
+                        if result.as_ref().is_ok_and(|response| response.status == 503) {
+                            fast.fetch_add(1, Ordering::SeqCst);
+                        }
+                        result
+                    }));
+                }
+                quick_rejections = blackbox::wait::poll_until(
+                    Duration::from_secs(5),
+                    Duration::from_millis(20),
+                    || fast_rejections.load(Ordering::SeqCst),
+                    |count| *count >= 2,
+                );
+            }
+            postgres.let_through();
+            postgres.wait_until_none_waiting(
+                "after releasing the paused rotation for the waiter-bound test",
+            );
+            let first_result = first
+                .join()
+                .unwrap_or_else(|_| panic!("the first rotation thread failed"));
+            let extra_results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| panic!("a rotation waiter thread failed"))
+                })
+                .collect();
+            (waiting_seen, quick_rejections, first_result, extra_results)
+        });
+    assert!(
+        waiting_seen >= 1,
+        "expected the first rotation's COMMIT to pause at SyncRep before starting the waiters"
+    );
+    assert_eq!(
+        quick_rejections, 2,
+        "expected exactly two of the 66 extra rotations to be refused immediately while the first holds the exclusive gate"
+    );
+    assert_eq!(extra_results.len(), 66);
+    let first = first_result.expect("the first rotation should answer after the hold was released");
+    assert_eq!(first.status, 200, "{}", first.describe());
+    let first_body = first.json();
+    assert_eq!(first_body["application"], APP);
+    let mut accepted_generations = Vec::new();
+    accepted_generations.push(
+        first_body["generation"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("expected a generation in {first_body}")),
+    );
+    let mut rejected = 0_usize;
+    for result in extra_results {
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => panic!("a rotation request got no answer: {error}"),
+        };
+        if response.status == 503 {
+            assert_api_error(&response, 503, "unavailable");
+            rejected += 1;
+            continue;
+        }
+        assert_eq!(
+            response.status,
+            200,
+            "expected only 200 or the admission bound's 503 unavailable, got {}",
+            response.describe()
+        );
+        let body = response.json();
+        assert_eq!(body["application"], APP);
+        accepted_generations.push(
+            body["generation"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("expected a generation in {body}")),
+        );
+    }
+    assert_eq!(
+        rejected, 2,
+        "expected exactly two rejected rotations, got {rejected}"
+    );
+    assert_eq!(
+        accepted_generations.len(),
+        65,
+        "expected the first rotation and 64 queued rotations to succeed, got {}",
+        accepted_generations.len()
+    );
+    accepted_generations.sort_unstable();
+    assert_eq!(
+        accepted_generations,
+        (2_i64..=66).collect::<Vec<_>>(),
+        "accepted rotations must produce generations 2..=66 with none repeated or missing"
+    );
+
+    assert_eq!(
+        own_admin
+            .value("SELECT generation::text FROM vm.keys")
+            .as_deref(),
+        Some("66"),
+        "the own database's generation must be 66 after 65 accepted rotations"
+    );
+    let expected_audit: Vec<String> = (2_i64..=66)
+        .map(|generation| generation.to_string())
+        .collect();
+    let expected_audit_text = expected_audit.join(",");
+    let audit_generations = own_admin.value(
+        "SELECT string_agg(generation::text, ',' ORDER BY generation) FROM vm.key_rotations",
+    );
+    assert_eq!(
+        audit_generations.as_deref(),
+        Some(expected_audit_text.as_str()),
+        "expected one audit row per accepted rotation (65) and none for rejected requests"
+    );
+    let (log_records, emitted_audits) = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            (
+                rotated_records(&own.vm),
+                own_admin.value("SELECT count(*)::text FROM vm.key_rotations WHERE emitted"),
+            )
+        },
+        |(records, emitted)| {
+            records.len() >= 65
+                && emitted
+                    .as_deref()
+                    .and_then(|count| count.parse::<usize>().ok())
+                    .is_some_and(|count| count >= 65)
+        },
+    );
+    assert_eq!(
+        log_records.len(),
+        65,
+        "expected 65 rotation audit log records"
+    );
+    assert!(
+        log_records.iter().all(|record| {
+            record["application"] == APP
+                && record["by"] == admin.id
+                && record["generation"]
+                    .as_i64()
+                    .is_some_and(|generation| (2..=66).contains(&generation))
+        }),
+        "unexpected audit log records: {log_records:?}"
+    );
+    assert_eq!(
+        emitted_audits.as_deref(),
+        Some("65"),
+        "all 65 accepted rotations' audit rows must be marked emitted"
+    );
 }

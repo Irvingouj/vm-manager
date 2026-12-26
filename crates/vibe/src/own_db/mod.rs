@@ -316,13 +316,14 @@ async fn read_keys(client: &impl Prepared) -> Result<IdentityKeyState, Problem> 
 async fn rotate_on(
     client: &mut Client,
     by: &str,
-    readers: &[String],
+    readers: &[Arc<str>],
 ) -> Result<IdentityKeyState, Problem> {
     let transaction = client
         .transaction()
         .await
         .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
-    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&by, &readers];
+    let readers_text: Vec<&str> = readers.iter().map(AsRef::as_ref).collect();
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&by, &readers_text];
     let row = transaction
         .query_one(
             "SELECT generation, k1, k2 FROM vm.rotate_keys($1, $2)",
@@ -347,8 +348,10 @@ async fn prune_keys(client: &impl Prepared) -> Result<(), Problem> {
         .map_err(|e| Problem::postgres(steps::KEYS, &e))
 }
 
-/// Whether another session still holds a row write lock on `vm.keys`, as a
-/// rotation whose connection was lost or timed out may.
+/// Whether another session still holds a row write lock on `vm.keys` in
+/// this database, as a rotation whose connection was lost or timed out may.
+/// `pg_locks.relation` is a database-local OID, so the lock's database must
+/// be this one too.
 async fn rotation_in_progress(client: &impl Prepared) -> Result<bool, Problem> {
     let row = client
         .query_one(
@@ -357,6 +360,10 @@ async fn rotation_in_progress(client: &impl Prepared) -> Result<bool, Problem> {
                   FROM pg_catalog.pg_locks l
                  WHERE l.locktype = 'relation'
                    AND l.relation = pg_catalog.to_regclass('vm.keys')
+                   AND l.database = (
+                       SELECT oid FROM pg_catalog.pg_database
+                        WHERE datname = pg_catalog.current_database()
+                   )
                    AND l.pid <> pg_catalog.pg_backend_pid()
                    AND l.mode IN ('RowShareLock', 'RowExclusiveLock')
             ) AS pending",
@@ -391,7 +398,7 @@ impl FromRow for PendingRotation {
 async fn drain_pending_key_rotations(
     application: &ApplicationName,
     client: &impl Prepared,
-) -> Result<bool, Problem> {
+) -> Result<AuditMore, Problem> {
     for _ in 0..ROTATION_AUDIT_BATCHES_PER_TURN {
         let rows = client
             .query(
@@ -404,7 +411,6 @@ async fn drain_pending_key_rotations(
             )
             .await
             .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
-        let full = i64::try_from(rows.len()).is_ok_and(|len| len == ROTATION_AUDIT_BATCH);
         for row in &rows {
             let PendingRotation {
                 generation,
@@ -424,11 +430,18 @@ async fn drain_pending_key_rotations(
                 .await
                 .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
         }
-        if !full {
-            return Ok(false);
+        if usize::try_from(ROTATION_AUDIT_BATCH).ok() != Some(rows.len()) {
+            return Ok(AuditMore::Done);
         }
     }
-    Ok(true)
+    Ok(AuditMore::More)
+}
+
+/// The current keys read (or rotated to) together with whether audit rows
+/// remain for a later turn.
+struct KeysWithAudit {
+    state: IdentityKeyState,
+    audit: AuditMore,
 }
 
 /// An own database that is ready, with its sealed passwords as the columns
@@ -884,9 +897,10 @@ impl OwnDatabases {
                 },
             };
             if in_form {
-                // Read keys, prune safely and write any unrecorded rotation
-                // audit before serving; an unreachable own database is read
-                // again at its next use.
+                // Read keys, prune safely and drain one bounded turn of
+                // unrecorded rotation audit before serving; any remaining
+                // rows stay for later uses or starts, and an unreachable
+                // own database is read again at its next use.
                 let _synced = self.ensure_identity_keys(&name, &known).await;
             }
         }
@@ -1226,8 +1240,9 @@ impl OwnDatabases {
     }
 
     /// Reads the own database's current keys and generation, pruning safely
-    /// and draining pending rotation audit, if this program has not yet or
-    /// its state is stale after a failed rotation.
+    /// and draining one bounded turn of pending rotation audit, if this
+    /// program has not yet or its state is stale or audit remains; later
+    /// uses or starts continue any remaining audit turns.
     async fn ensure_identity_keys(
         &self,
         application: &ApplicationName,
@@ -1287,6 +1302,7 @@ impl OwnDatabases {
             Err(LeaseError::TimedOut) => {
                 return Err(Problem::timed_out(steps::ROTATE_KEYS, ROTATE_TIMEOUT));
             }
+            Err(LeaseError::Busy) => return Err(Problem::internal(steps::ROTATE_KEYS)),
             Err(_) => return Err(Problem::internal(steps::ROTATE_KEYS)),
         };
         owner.mark_stale();
@@ -1294,21 +1310,14 @@ impl OwnDatabases {
         let rotated = tokio::time::timeout_at(deadline, async {
             let mut connection = self.connect_platform(&names, &known).await?;
             let state = rotate_on(connection.client_mut(), by, &readers).await?;
-            let more = drain_pending_key_rotations(application, connection.client()).await?;
-            Ok::<(IdentityKeyState, bool), Problem>((state, more))
+            let audit = drain_pending_key_rotations(application, connection.client()).await?;
+            Ok::<KeysWithAudit, Problem>(KeysWithAudit { state, audit })
         })
         .await;
         match rotated {
-            Ok(Ok((state, more))) => {
+            Ok(Ok(KeysWithAudit { state, audit })) => {
                 let generation = state.generation();
-                owner.publish(
-                    state,
-                    if more {
-                        AuditMore::More
-                    } else {
-                        AuditMore::Done
-                    },
-                );
+                owner.publish(state, audit);
                 drop(owner);
                 Ok(Some(generation))
             }
@@ -1328,10 +1337,11 @@ impl OwnDatabases {
     /// Reconciles the held keys and pending audit with `vm.keys` and
     /// `vm.key_rotations`: takes the exclusive admission, checks freshness
     /// again, marks stale before any database work, prunes safely, reads the
-    /// current pair and generation, drains pending audit and only then
-    /// publishes the pair and marks the state fresh. Leaves stale state
-    /// untouched when another rotation still holds `vm.keys` or the own
-    /// database cannot be reached (ADR 0053).
+    /// current pair and generation, drains one bounded turn of pending audit
+    /// and then publishes the pair and marks the state fresh while recording
+    /// whether later audit turns remain. Leaves stale state untouched when
+    /// another rotation still holds `vm.keys` or the own database cannot be
+    /// reached (ADR 0053).
     async fn reconcile_keys(
         &self,
         application: &ApplicationName,
@@ -1343,6 +1353,7 @@ impl OwnDatabases {
             Err(LeaseError::TimedOut) => {
                 return Err(Problem::timed_out(steps::KEYS, RECONCILE_KEYS_TIMEOUT));
             }
+            Err(LeaseError::Busy) => return Err(Problem::internal(steps::KEYS)),
             Err(_) => return Err(Problem::internal(steps::KEYS)),
         };
         if known.keys.has_fresh_keys() && !known.keys.has_pending_audit() {
@@ -1357,20 +1368,13 @@ impl OwnDatabases {
             }
             prune_keys(connection.client()).await?;
             let state = read_keys(connection.client()).await?;
-            let more = drain_pending_key_rotations(application, connection.client()).await?;
-            Ok::<(IdentityKeyState, bool), Problem>((state, more))
+            let audit = drain_pending_key_rotations(application, connection.client()).await?;
+            Ok::<KeysWithAudit, Problem>(KeysWithAudit { state, audit })
         })
         .await;
         match reconciled {
-            Ok(Ok((state, more))) => {
-                owner.publish(
-                    state,
-                    if more {
-                        AuditMore::More
-                    } else {
-                        AuditMore::Done
-                    },
-                );
+            Ok(Ok(KeysWithAudit { state, audit })) => {
+                owner.publish(state, audit);
                 Ok(())
             }
             Ok(Err(problem)) => Err(problem),

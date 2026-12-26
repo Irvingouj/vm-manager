@@ -597,6 +597,10 @@ impl Pool {
                         self.report("the own database's keys were not free in time");
                         return Ok(unavailable());
                     }
+                    Err(LeaseError::Busy) => {
+                        self.report("the own database's keys have too many waiting admissions");
+                        return Ok(unavailable());
+                    }
                 }
             }
             None => None,
@@ -1056,6 +1060,10 @@ impl Held<'_> {
                         LeaseError::TimedOut => (
                             "the own database's keys were not free in time",
                             Cause::TimedOut(limit),
+                        ),
+                        LeaseError::Busy => (
+                            "the own database's keys have too many waiting admissions",
+                            Cause::Server(None),
                         ),
                     };
                     self.pool.report(message);
