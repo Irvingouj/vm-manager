@@ -171,6 +171,22 @@ fn partitions() -> Vec<Migration> {
     )]
 }
 
+fn parts_and_other() -> Migration {
+    Migration::new(
+        "0000_parts_and_other",
+        &[
+            "CREATE TABLE parts (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);",
+            "CREATE TABLE low PARTITION OF parts FOR VALUES FROM (0) TO (10);",
+            "CREATE TABLE mid PARTITION OF parts FOR VALUES FROM (10) TO (20);",
+            "INSERT INTO parts VALUES (1, 7);",
+            "CREATE TABLE other (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);",
+            "CREATE TABLE other_low PARTITION OF other FOR VALUES FROM (0) TO (10);",
+            "CREATE TABLE other_mid PARTITION OF other FOR VALUES FROM (10) TO (20);",
+            "INSERT INTO other VALUES (1, 7);",
+        ],
+    )
+}
+
 #[derive(Clone, Copy)]
 struct PartitionRefusal<'a> {
     migration: &'a str,
@@ -300,6 +316,79 @@ fn assert_vm007(own: &Own, db: &OwnDatabase, actor: &str, sql: &str, table: &str
         history(db),
         before_history,
         "{context}: expected no Change history from the refused move"
+    );
+}
+
+fn assert_migration_vm007_refused(
+    own: &Own,
+    db: &OwnDatabase,
+    sent: &mut Vec<Migration>,
+    more: &[Migration],
+    migration: &str,
+    table: &str,
+    context: &str,
+) {
+    let before_database = db.fingerprint();
+    let before_history = history(db);
+    let before_versions = own.version_numbers(APP);
+    let before_serving = own.serving(&alice(), APP);
+    let response = send_later(own, sent, more);
+    blackbox::assert_api_error(&response, 422, "migration-failed");
+    let body = response.json();
+    let error = &body["error"];
+    assert_eq!(
+        error["migration"].as_str(),
+        Some(migration),
+        "{context}: {error}"
+    );
+    assert_eq!(error["code"].as_str(), Some("VM007"), "{context}: {error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| !message.trim().is_empty()),
+        "{context}: expected a message, got {error}"
+    );
+    let message = error["database_message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    let named = format!("public.{table}");
+    assert!(
+        message.contains(&named),
+        "{context}: expected database_message to name {named:?}, got {message:?}"
+    );
+    assert!(
+        message.contains("partition"),
+        "{context}: expected database_message to mention the partition key, got {message:?}"
+    );
+    assert!(
+        message.contains("delete") && message.contains("insert"),
+        "{context}: expected database_message to say to use separate DELETE and INSERT statements, got {message:?}"
+    );
+    assert_eq!(
+        db.fingerprint(),
+        before_database,
+        "{context}: expected nothing kept"
+    );
+    assert_eq!(
+        history(db),
+        before_history,
+        "{context}: expected no Change history"
+    );
+    assert_eq!(
+        own.version_numbers(APP),
+        before_versions,
+        "{context}: expected no Version recorded"
+    );
+    assert_eq!(
+        own.api().application(APP)["serving_version"],
+        json!(before_serving),
+        "{context}: expected the previous Version still serving"
+    );
+    assert_eq!(
+        own.serving(&alice(), APP),
+        before_serving,
+        "{context}: expected the previous Version still serving"
     );
 }
 
@@ -1516,6 +1605,166 @@ fn a_partitioned_move_in_a_transaction_aborts_it_and_rolls_back_with_vm007() {
         history(&t.own),
         before,
         "expected only the seed history preserved"
+    );
+}
+
+#[test]
+fn an_empty_new_partition_does_not_hide_vm007_from_a_move_in_the_same_statement() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    let migration = "0001_empty_high_move";
+    let block = r#"DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+  UPDATE parts SET id = 11 WHERE id = 1;
+END $$;"#;
+    assert_migration_vm007_refused(
+        &own,
+        &db,
+        &mut sent,
+        &[Migration::new(migration, &[block])],
+        migration,
+        "parts",
+        "an empty new partition with a move between existing partitions",
+    );
+    assert!(!db.has_table("high"), "expected high rolled back");
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 1"),
+        vec!["7".to_owned()]
+    );
+}
+
+#[test]
+fn an_empty_new_partition_does_not_prevent_an_in_place_update_in_the_same_statement() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    let last = last_history_id(&db);
+    let migration = "0001_empty_high_in_place";
+    let block = r#"DO $$ BEGIN
+  CREATE TABLE high PARTITION OF parts FOR VALUES FROM (20) TO (30);
+  UPDATE parts SET v = 9 WHERE id = 1;
+END $$;"#;
+    send_later_ok(&own, &mut sent, &[Migration::new(migration, &[block])]);
+    assert!(
+        db.has_table("high"),
+        "expected the new empty partition kept"
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 1"),
+        vec!["9".to_owned()]
+    );
+    let rows: Vec<Value> = history_after(&db, last)
+        .into_iter()
+        .filter(|r| r["kind"] != "structure")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_change(
+        &rows[0],
+        &Change::by_migration(INSTALLER, migration)
+            .on("public", "parts")
+            .update(
+                json!({"id": 1}),
+                json!({"id": 1, "v": 7}),
+                json!({"id": 1, "v": 9}),
+                json!(["v"]),
+            ),
+        "in-place update with an unrelated empty new partition",
+    );
+}
+
+#[test]
+fn a_touched_new_partition_takes_precedence_over_a_move_in_the_same_statement() {
+    let own = Own::start();
+    let mut sent = vec![parts_and_other()];
+    let db = own.install(APP, &sent);
+    let migration = "0001_other_touched_and_move";
+    let block = r#"DO $$ BEGIN
+  CREATE TABLE other_high PARTITION OF other FOR VALUES FROM (20) TO (30);
+  INSERT INTO other VALUES (21, 5);
+  UPDATE parts SET id = 11 WHERE id = 1;
+END $$;"#;
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
+        &[Migration::new(migration, &[block])],
+        PartitionRefusal {
+            migration,
+            line: "line 1",
+            partition: "public.other_high",
+            context: "touched new partition with a move in the same statement",
+        },
+    );
+    assert!(
+        !db.has_table("other_high"),
+        "expected other_high rolled back"
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 1"),
+        vec!["7".to_owned()]
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM other WHERE id = 1"),
+        vec!["7".to_owned()]
+    );
+}
+
+#[test]
+fn an_unrelated_untouched_new_partition_does_not_hide_vm007() {
+    let own = Own::start();
+    let mut sent = vec![parts_and_other()];
+    let db = own.install(APP, &sent);
+    let migration = "0001_other_empty_and_move";
+    let block = r#"DO $$ BEGIN
+  CREATE TABLE other_high PARTITION OF other FOR VALUES FROM (20) TO (30);
+  UPDATE parts SET id = 11 WHERE id = 1;
+END $$;"#;
+    assert_migration_vm007_refused(
+        &own,
+        &db,
+        &mut sent,
+        &[Migration::new(migration, &[block])],
+        migration,
+        "parts",
+        "an unrelated empty new partition with a move between existing partitions",
+    );
+    assert!(
+        !db.has_table("other_high"),
+        "expected other_high rolled back"
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 1"),
+        vec!["7".to_owned()]
+    );
+}
+
+#[test]
+fn an_unrelated_existing_in_place_update_does_not_hide_vm007() {
+    let own = Own::start();
+    let mut sent = vec![parts_and_other()];
+    let db = own.install(APP, &sent);
+    let migration = "0001_other_update_and_move";
+    let block = r#"DO $$ BEGIN
+  UPDATE other SET v = v + 1 WHERE id = 1;
+  UPDATE parts SET id = 11 WHERE id = 1;
+END $$;"#;
+    assert_migration_vm007_refused(
+        &own,
+        &db,
+        &mut sent,
+        &[Migration::new(migration, &[block])],
+        migration,
+        "parts",
+        "an unrelated existing in-place update with a move between existing partitions",
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM other WHERE id = 1"),
+        vec!["7".to_owned()]
+    );
+    assert_eq!(
+        db.column("SELECT v::text FROM parts WHERE id = 1"),
+        vec!["7".to_owned()]
     );
 }
 
