@@ -2,11 +2,11 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 
-use blackbox::deploy::{self, BUILDERS, DEPLOY_TIMEOUT, path_without_git};
+use blackbox::deploy::{self, BUILDERS, DEPLOY_TIMEOUT, Deployed, path_without_git};
 use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, dev_json, write_dev_json};
 use blackbox::mcp::Client;
-use blackbox::{people, postgres, program, project, release::package_version, vm};
+use blackbox::{User, people, postgres, program, project, release::package_version, vm};
 use serde_json::json;
 use std::{path::Path, process::Command, time::Duration};
 
@@ -152,6 +152,10 @@ fn offline_install_runs_only_the_matching_native_tool() {
     assert_eq!(answer.status, 404, "{}", answer.describe());
 
     check_mcp_deploy(&local, &vm, &project.dir, name, &executable);
+
+    let git_path = deploy::tool_path(&local.machine);
+    local.machine.use_tool_path(&git_path);
+    check_source_recovery(&local, &vm, &builder);
 }
 
 fn check_mcp_deploy(local: &Local, vm: &vm::Vm, dir: &Path, name: &str, executable: &Path) {
@@ -196,4 +200,85 @@ fn check_mcp_deploy(local: &Local, vm: &vm::Vm, dir: &Path, name: &str, executab
             assert_eq!(record["method"], "GET", "unexpected write: {record}");
         }
     }
+}
+
+fn check_source_recovery(local: &Local, vm: &vm::Vm, builder: &User) {
+    let name = "npm-source";
+    let source_project = project::new_project_in_repository(&local.machine, name);
+    source_project.write("src/index.ts", include_str!("../fixtures/npm_cpu.ts"));
+    deploy::init_repository(&source_project.dir);
+    let commit = deploy::commit_all(&source_project.dir, "Commit the source recovery fixture");
+    assert_eq!(deploy::status(&source_project.dir), "");
+
+    let tool = |args: &[&str]| local.machine.run_into_files(args, &[], DEPLOY_TIMEOUT);
+    let dir = source_project.dir.to_str().unwrap();
+    let before = deploy::project_tree(&source_project.dir);
+    let refused = tool(&deploy::deploy_args(dir, &[]));
+    refused.json_error(3, "source-upload-confirmation-required");
+    let body = refused.json();
+    let confirmation = body["error"]["confirmation"].as_str().unwrap().to_owned();
+    assert!(
+        confirmation.starts_with("create-"),
+        "expected a create- confirmation, got {body}"
+    );
+    assert_ne!(body["created"], json!(true), "{body}");
+    assert_ne!(body["error"]["created"], json!(true), "{body}");
+    assert_eq!(
+        vm.api_as(builder).get_application(name).status,
+        404,
+        "unapproved deploy must not create the Application"
+    );
+    let listed = tool(&["applications", "--json"]).ok_json();
+    assert!(
+        !listed["applications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|application| application["name"] == name),
+        "unapproved deploy listed {name}: {listed}"
+    );
+    assert_eq!(deploy::head(&source_project.dir), commit);
+    assert_eq!(deploy::status(&source_project.dir), "");
+    assert_eq!(
+        before.differences(&deploy::project_tree(&source_project.dir)),
+        Vec::<String>::new(),
+        "unapproved deploy changed the project"
+    );
+
+    let flags = deploy::source_flags(&confirmation);
+    let deployed = Deployed::of(&tool(&deploy::deploy_args(dir, &flags)));
+    assert_eq!(deployed.application, name);
+    assert_eq!(deployed.version, 1);
+    assert!(deployed.created);
+    assert_eq!(deployed.git_commit, commit);
+
+    let pushes = tool(&["pushes", name, "--json"]).ok_json();
+    assert_eq!(pushes["application"], name, "{pushes}");
+    let rows = pushes["pushes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{pushes}");
+    assert_eq!(rows[0]["git_commit"], commit, "{pushes}");
+    assert_eq!(rows[0]["pushed_by"], "dana", "{pushes}");
+
+    let versions = tool(&["versions", name, "--json"]).ok_json();
+    assert_eq!(versions["application"], name, "{versions}");
+    let rows = versions["versions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{versions}");
+    assert_eq!(rows[0]["number"], 1, "{versions}");
+    assert_eq!(rows[0]["git_commit"], commit, "{versions}");
+    assert_eq!(rows[0]["deployed_by"], "dana", "{versions}");
+
+    let checkout = local.machine.cwd().join("npm-source-clone");
+    let cloned = tool(&["clone", name, checkout.to_str().unwrap(), "--json"]).ok_json();
+    assert_eq!(cloned["application"], name, "{cloned}");
+    assert_eq!(cloned["git_commit"], commit, "{cloned}");
+    assert_eq!(deploy::head(&checkout), commit);
+    assert_eq!(deploy::status(&checkout), "");
+    assert_eq!(
+        std::fs::read(checkout.join("src/index.ts")).unwrap(),
+        include_bytes!("../fixtures/npm_cpu.ts")
+    );
+    assert!(
+        deploy::git_ok(&checkout, &["remote"]).trim().is_empty(),
+        "expected the clone to have no remote"
+    );
 }
