@@ -23,7 +23,7 @@ use blackbox::own_database::{OwnDatabase, literal};
 use blackbox::reference::{self, assert_http_json_response};
 use blackbox::scenario::resource_body;
 use blackbox::sdk;
-use blackbox::sessions::{ADA, GRACE, ada_administrator, grace};
+use blackbox::sessions::{ADA, GRACE, ada_administrator, grace, send_tool_version_verified};
 use blackbox::shared_database::{SharedDatabase, token};
 use blackbox::tool::{Machine, bearer};
 use blackbox::walks::{
@@ -215,15 +215,13 @@ fn deploy_reference_application() -> Setup {
         }))
         .send();
     created.expect_status(201);
-    let sent = bearer(
-        &site.at.vm,
-        &format!("/v1/applications/{}/versions", reference::APPLICATION),
+    send_tool_version_verified(
+        &site.at,
         &admin,
+        reference::APPLICATION,
+        &sdk::version_body_of(&built),
     )
-    .method("POST")
-    .json(&sdk::version_body_of(&built))
-    .send();
-    sent.expect_status(201);
+    .expect_status(201);
     let shared = bearer(
         &site.at.vm,
         &format!("/v1/applications/{}/sharing", reference::APPLICATION),
@@ -1078,11 +1076,22 @@ fn duplicate_form_fields_are_refused_before_writing() {
     }
 }
 
-#[test]
-fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
-    firefox::required();
-    let setup = deploy_reference_application();
+/// The notes seeded for the bounded board test, the browser that seeded
+/// them (used again for the JSON routes), and the long note's history bodies.
+struct SeededBoard {
+    seeder: HarnessBrowser,
+    seeded: Vec<SeededNote>,
+    history_note_id: u64,
+    history_bodies: Vec<String>,
+}
 
+/// Grace's browser on the bounded board page and that page request's id.
+struct BoundedBoardPage {
+    browser: Firefox,
+    page_request_id: String,
+}
+
+fn seed_board_notes(setup: &Setup) -> SeededBoard {
     // Seed through the Application's real JSON routes with an OIDC-signed
     // browser. Incident 3's notes are created first, so note id order alone
     // would put them ahead of incident 1's; the page must order incident
@@ -1189,17 +1198,15 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
     eprintln!(
         "reference-board bounds seed: 101 notes (51 incident 1, 50 incident 3) and 11 updates in {seed_duration:?}"
     );
+    SeededBoard {
+        seeder,
+        seeded,
+        history_note_id,
+        history_bodies,
+    }
+}
 
-    let mut ordered: Vec<&SeededNote> = seeded.iter().collect();
-    ordered.sort_by_key(|note| (note.incident, note.id));
-    assert_eq!(ordered.len(), 101, "expected 101 notes in page order");
-    let displayed = &ordered[..100];
-    let omitted = ordered[100];
-    assert_eq!(
-        omitted.incident, 3,
-        "expected the omitted 101st note to be incident 3's last note"
-    );
-
+fn open_bounded_board_page(setup: &Setup) -> BoundedBoardPage {
     // Load the real rendered board as Grace in Firefox.
     let page_started = Instant::now();
     let mut browser = setup.site.browser(&[reference::APPLICATION]);
@@ -1247,6 +1254,22 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
         .to_owned();
     let page_duration = page_started.elapsed();
     eprintln!("reference-board bounds page: loaded request {page_request_id} in {page_duration:?}");
+    BoundedBoardPage {
+        browser,
+        page_request_id,
+    }
+}
+
+fn assert_bounded_board_notes(browser: &mut Firefox, seeded: &[SeededNote]) {
+    let mut ordered: Vec<&SeededNote> = seeded.iter().collect();
+    ordered.sort_by_key(|note| (note.incident, note.id));
+    assert_eq!(ordered.len(), 101, "expected 101 notes in page order");
+    let displayed = &ordered[..100];
+    let omitted = ordered[100];
+    assert_eq!(
+        omitted.incident, 3,
+        "expected the omitted 101st note to be incident 3's last note"
+    );
 
     // Exactly 100 notes shown, in incident then note id order; the 101st is omitted.
     let shown = browser.script(
@@ -1334,7 +1357,13 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
             .contains("further notes are omitted"),
         "expected the rendered page to disclose that further notes are omitted\n--- page text ---\n{page_text}"
     );
+}
 
+fn assert_long_note_history(
+    browser: &mut Firefox,
+    history_note_id: u64,
+    history_bodies: &[String],
+) {
     // The long note shows its 10 newest changes newest first, discloses
     // older changes omitted, and attributes its author to Grace.
     let history_note_css = note_selector(&history_note_id.to_string());
@@ -1434,7 +1463,9 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
         !open_text.contains(&history_bodies[0]),
         "expected the omitted oldest change's body absent from the rendered page, got it in\n{open_text}"
     );
+}
 
+fn assert_page_operation_log(setup: &Setup, page_request_id: &str) {
     // The Operation log attributes exactly 100 own-database `history` reads
     // to this page request: one per displayed note, one row each except
     // the long note's sentinel-bounded 11 rows; none for the omitted note.
@@ -1464,7 +1495,7 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
         .unwrap_or_else(|| panic!("expected Operation log entries an array, got {log}"));
     let page_entries: Vec<&Value> = entries
         .iter()
-        .filter(|entry| entry["request"].as_str() == Some(page_request_id.as_str()))
+        .filter(|entry| entry["request"].as_str() == Some(page_request_id))
         .collect();
     assert_eq!(
         page_entries.len(),
@@ -1495,7 +1526,7 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
     for entry in &history_entries {
         assert_eq!(
             entry["request"].as_str(),
-            Some(page_request_id.as_str()),
+            Some(page_request_id),
             "expected the history read attributed to the page request {page_request_id:?}, got {entry}"
         );
         assert_eq!(
@@ -1557,11 +1588,19 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
         rows, expected_rows,
         "expected one row for each of the 99 single-change notes and 11 rows (10 + sentinel) for the long note, proving the omitted 101st note got no history read"
     );
+}
 
+fn assert_json_routes_unchanged(
+    setup: &Setup,
+    seeder: &mut HarnessBrowser,
+    seeded: &[SeededNote],
+    history_note_id: u64,
+    history_bodies: &[String],
+) {
     // The JSON routes remain unbounded: all 101 notes and all 12 changes.
     let listed = get_application_json(
         &setup.site,
-        &mut seeder,
+        seeder,
         "/incidents",
         "GET /incidents after seeding 101 notes",
     );
@@ -1617,7 +1656,7 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
 
     let history = get_application_json(
         &setup.site,
-        &mut seeder,
+        seeder,
         &format!("/notes/{history_note_id}/history"),
         "GET /notes/<id>/history for the long note",
     );
@@ -1676,4 +1715,27 @@ fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
             );
         }
     }
+}
+
+#[test]
+fn the_reference_board_bounds_notes_and_history_reads_and_attributes_them() {
+    firefox::required();
+    let setup = deploy_reference_application();
+
+    let mut seeded = seed_board_notes(&setup);
+    let mut page = open_bounded_board_page(&setup);
+    assert_bounded_board_notes(&mut page.browser, &seeded.seeded);
+    assert_long_note_history(
+        &mut page.browser,
+        seeded.history_note_id,
+        &seeded.history_bodies,
+    );
+    assert_page_operation_log(&setup, &page.page_request_id);
+    assert_json_routes_unchanged(
+        &setup,
+        &mut seeded.seeder,
+        &seeded.seeded,
+        seeded.history_note_id,
+        &seeded.history_bodies,
+    );
 }
