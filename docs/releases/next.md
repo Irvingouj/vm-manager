@@ -52,12 +52,26 @@ To change a non-partition value, keep the partition-key columns unchanged:
 UPDATE events SET kind = 'closed' WHERE id = 1;
 ```
 
-To move a row to another partition, change it with separate `DELETE` and `INSERT` statements (two recorded changes: a delete under the old key and an insert under the new key) instead of one moving `UPDATE`:
+To move a row to another partition, make two changes in one transaction—a delete under the old key and an insert under the new key—instead of one moving `UPDATE`. Keep every other column's value; set the partition-key column to a value in the target partition. A Version's migrations already run in one transaction, and the data-modifying statement below is atomic by itself (in Application code, wrap two separate statements in one transaction):
 
 ```sql
+WITH removed AS (
+  DELETE FROM events WHERE id = 1
+  RETURNING id, kind
+)
+INSERT INTO events (id, happened_at, kind)
+SELECT id, '2027-05-01', kind FROM removed;
+```
+
+If you write the two operations as separate statements, keep them in one transaction (a Version's migration transaction already does; in Application code use one transaction, and do not put `BEGIN`/`COMMIT` in a migration, which refuses transaction control):
+
+```sql
+-- Application code, in one transaction (not inside a migration):
+BEGIN;
 DELETE FROM events WHERE id = 1;
---> statement-breakpoint
-INSERT INTO events (id, kind) VALUES (200, 'closed');
+INSERT INTO events (id, happened_at, kind)
+VALUES (1, '2027-05-01', 'closed');
+COMMIT;
 ```
 
 An update that changes a partition-key value but leaves the row in the same partition is recorded as one ordinary update. No new column or permanent row identifier is required.
