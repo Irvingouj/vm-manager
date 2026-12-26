@@ -1662,194 +1662,177 @@ fn put_outcome(response: Result<Response, String>, key: &str, what: &str) -> (bo
 }
 
 #[test]
-fn concurrent_first_bindings_publish_different_markers_and_accept_one_root() {
+fn concurrent_first_binding_reserves_one_root_and_publishes_no_second_marker() {
     let s = Storage::start();
     install_private(&s, APP);
     let root = s.root();
-    let first_root = s.place.base.join("race-first-root");
+    let base = s.place.base.clone();
+    let first_root = base.join("reservation-first-root");
     let sql = platform_sql(&s.vm);
-    let (marker_a, marker_b, first, second) = std::thread::scope(|scope| {
-        let lock = Sql::connect(s.vm.platform().url()).unwrap();
-        lock.batch("BEGIN; LOCK TABLE private_storage_root IN SHARE MODE");
-        let lock_pid = lock.value("SELECT pg_backend_pid()").unwrap();
-        let storage = &s;
-        let first_handle = scope.spawn(move || {
-            request(storage, APP, &bob(), "/application/put?key=first.txt")
-                .method("POST")
-                .header("content-type", "application/octet-stream")
-                .body(b"first-data")
-                .timeout(Duration::from_secs(20))
-                .try_send()
-        });
-        wait::until(
-            "the first root's marker is published",
-            Duration::from_secs(10),
-            Duration::from_millis(20),
-            || private_marker(&root).is_file().then_some(()),
-        );
-        let marker_a = std::fs::read(private_marker(&root)).unwrap();
-        std::fs::rename(&root, &first_root).unwrap();
-        std::fs::create_dir(&root).unwrap();
-        let second_handle = scope.spawn(move || {
-            request(storage, APP, &bob(), "/application/put?key=second.txt")
-                .method("POST")
-                .header("content-type", "application/octet-stream")
-                .body(b"second-data")
-                .timeout(Duration::from_secs(20))
-                .try_send()
-        });
-        wait::until(
-            "the second root's marker is published",
-            Duration::from_secs(10),
-            Duration::from_millis(20),
-            || private_marker(&root).is_file().then_some(()),
-        );
-        let marker_b = std::fs::read(private_marker(&root)).unwrap();
-        wait::until(
-            "both first-binding inserts wait on the SHARE lock",
-            Duration::from_secs(10),
-            Duration::from_millis(20),
-            || {
-                let blocked = sql
-                    .value(&format!(
-                        "SELECT count(*) FROM pg_stat_activity
+    let (first_marker, first_blocked, first, second, second_finished, root2_tree, root2_marker) =
+        std::thread::scope(|scope| {
+            let lock = Sql::connect(s.vm.platform().url()).unwrap();
+            lock.batch("BEGIN; LOCK TABLE private_storage_root IN SHARE MODE");
+            let lock_pid = lock.value("SELECT pg_backend_pid()").unwrap();
+            let storage = &s;
+            let first_handle = scope.spawn(move || {
+                request(storage, APP, &bob(), "/application/put?key=first.txt")
+                    .method("POST")
+                    .header("content-type", "application/octet-stream")
+                    .body(b"first-data")
+                    .timeout(Duration::from_secs(20))
+                    .try_send()
+            });
+            let first_published =
+                wait::eventually_every(Duration::from_secs(10), Duration::from_millis(20), || {
+                    private_marker(&root).is_file()
+                });
+            let first_marker = if first_published {
+                Some(std::fs::read(private_marker(&root)).unwrap())
+            } else {
+                None
+            };
+            let first_blocked = if first_published {
+                wait::eventually_every(Duration::from_secs(10), Duration::from_millis(20), || {
+                    sql.value(&format!(
+                        "SELECT 1 FROM pg_stat_activity
                           WHERE datname=current_database()
                             AND pid NOT IN (pg_backend_pid(), {lock_pid})
                             AND {lock_pid} = ANY(pg_blocking_pids(pid))"
                     ))
-                    .unwrap_or_default()
-                    .parse::<usize>()
-                    .unwrap_or(0);
-                (blocked >= 2).then_some(())
-            },
-        );
-        lock.batch("COMMIT");
-        drop(lock);
-        (
-            marker_a,
-            marker_b,
-            first_handle.join().unwrap(),
-            second_handle.join().unwrap(),
-        )
-    });
-    assert_ne!(
-        marker_a, marker_b,
-        "two concurrent first bindings published the same marker"
-    );
-    assert!(!marker_a.is_empty());
-    assert!(!marker_b.is_empty());
-    let (first_won, first_body) = put_outcome(first, "first.txt", "first concurrent put");
-    let (second_won, second_body) = put_outcome(second, "second.txt", "second concurrent put");
+                    .is_some()
+                })
+            } else {
+                false
+            };
+            let mut second_handle = None;
+            if first_published {
+                std::fs::rename(&root, &first_root).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                second_handle = Some(scope.spawn(move || {
+                    request(storage, APP, &bob(), "/application/put?key=second.txt")
+                        .method("POST")
+                        .header("content-type", "application/octet-stream")
+                        .body(b"second-data")
+                        .timeout(Duration::from_secs(20))
+                        .try_send()
+                }));
+            }
+            let second_finished = if let Some(handle) = &second_handle {
+                wait::eventually_every(Duration::from_secs(5), Duration::from_millis(20), || {
+                    handle.is_finished()
+                })
+            } else {
+                false
+            };
+            let root2_tree = tree(&root);
+            let root2_marker = private_marker(&root).exists();
+            lock.batch("COMMIT");
+            drop(lock);
+            let first = first_handle.join().unwrap();
+            let second = second_handle.map(|handle| handle.join().unwrap());
+            (
+                first_marker,
+                first_blocked,
+                first,
+                second,
+                second_finished,
+                root2_tree,
+                root2_marker,
+            )
+        });
+    let first_marker = first_marker.expect("the first private put did not publish marker root1");
+    assert!(!first_marker.is_empty());
     assert!(
-        first_won ^ second_won,
-        "expected exactly one first-binding winner: first={first_body}, second={second_body}"
+        first_blocked,
+        "the first binding was not blocked at INSERT on the SHARE table lock"
+    );
+    assert!(
+        second_finished,
+        "a competing first binding did not fail unavailable while the reservation was held"
+    );
+    assert!(
+        !root2_marker,
+        "the competing first binding published a marker in root2"
+    );
+    assert!(
+        root2_tree.is_empty(),
+        "the competing first binding changed root2: {root2_tree:?}"
+    );
+    let second = second.expect("no competing put was made");
+    let (second_written, second_body) =
+        put_outcome(second, "second.txt", "competing first binding");
+    assert!(
+        !second_written,
+        "the competing first binding wrote a private file: {second_body}"
+    );
+    assert_eq!(second_body["code"], "unavailable", "{second_body}");
+    assert_eq!(second_body["refused"], false, "{second_body}");
+    let (first_written, first_body) = put_outcome(first, "first.txt", "first first binding");
+    assert!(
+        first_written,
+        "the first binding did not write root1: {first_body}"
     );
     assert_eq!(
         sql.value("SELECT count(*) FROM private_storage_root")
             .as_deref(),
         Some("1")
     );
-    let (winner_path, loser_path, winner_key, loser_key) = if first_won {
-        (&first_root, &root, "first.txt", "second.txt")
-    } else {
-        (&root, &first_root, "second.txt", "first.txt")
-    };
-    assert!(
-        has_private_file(winner_path, winner_key),
-        "the winning root lacks {winner_key}: {:?}",
-        tree(winner_path)
-    );
-    assert!(
-        !has_private_file(loser_path, loser_key),
-        "the losing root wrote {loser_key}: {:?}",
-        tree(loser_path)
-    );
-    assert!(!has_private_file(winner_path, loser_key));
-    assert!(!has_private_file(loser_path, winner_key));
+    assert!(has_private_file(&first_root, "first.txt"));
+    assert!(!has_private_file(&first_root, "second.txt"));
+    assert!(!has_private_file(&root, "first.txt"));
+    assert!(!has_private_file(&root, "second.txt"));
+    assert!(!private_marker(&root).exists());
 
-    let loser_saved = s.place.base.join("race-losing-root");
-    let winner_hold = s.place.base.join("race-winner-hold");
-    if first_won {
-        std::fs::rename(&root, &loser_saved).unwrap();
-        std::fs::rename(&first_root, &root).unwrap();
-    } else {
-        std::fs::rename(&first_root, &loser_saved).unwrap();
-    }
+    let root2_saved = base.join("reservation-root2-saved");
+    let winner_hold = base.join("reservation-winner-hold");
+    std::fs::rename(&root, &root2_saved).unwrap();
+    std::fs::rename(&first_root, &root).unwrap();
+    assert!(private_marker(&root).is_file());
+    check_bytes(
+        request(&s, APP, &bob(), "/application/serve?key=first.txt"),
+        b"first-data",
+    );
     let accepted = upload(
         request(&s, APP, &bob(), "/application/put?key=accepted.txt"),
         b"accepted",
     );
     assert_eq!(accepted.json()["key"], "accepted.txt");
-    check_bytes(
-        request(&s, APP, &bob(), "/application/serve?key=accepted.txt"),
-        b"accepted",
-    );
-    std::fs::rename(&root, &winner_hold).unwrap();
-    std::fs::rename(&loser_saved, &root).unwrap();
-    let loser_before = tree(&root);
-    let response = request(&s, APP, &bob(), "/application/put?key=nonwinning.txt")
-        .method("POST")
-        .header("content-type", "application/octet-stream")
-        .body(b"loser")
-        .timeout(Duration::from_secs(10))
-        .try_send()
-        .unwrap_or_else(|problem| panic!("put on the non-winning root did not answer: {problem}"));
-    let answer = response.expect_status(200).json();
-    assert_eq!(
-        answer["code"], "unavailable",
-        "the non-winning root accepted a private write: {answer}"
-    );
-    assert_eq!(answer["refused"], false, "{answer}");
-    assert_eq!(
-        tree(&root),
-        loser_before,
-        "the non-winning root was written"
-    );
-    std::fs::rename(&root, &loser_saved).unwrap();
-    std::fs::rename(&winner_hold, &root).unwrap();
-    check_bytes(
-        request(&s, APP, &bob(), "/application/serve?key=accepted.txt"),
-        b"accepted",
-    );
 
     std::fs::rename(&root, &winner_hold).unwrap();
-    std::fs::rename(&loser_saved, &root).unwrap();
-    let loser_tree = tree(&root);
+    std::fs::rename(&root2_saved, &root).unwrap();
+    let root2_before = tree(&root);
+    assert!(
+        root2_before.is_empty(),
+        "expected empty unaccepted root2: {root2_before:?}"
+    );
+    let response = request(&s, APP, &bob(), "/application/put?key=unaccepted.txt")
+        .method("POST")
+        .header("content-type", "application/octet-stream")
+        .body(b"unaccepted")
+        .timeout(Duration::from_secs(10))
+        .try_send()
+        .unwrap_or_else(|problem| {
+            panic!("private put on unaccepted root did not answer: {problem}")
+        });
+    let (written, body) = put_outcome(Ok(response), "unaccepted.txt", "put on unaccepted root");
+    assert!(!written, "the unaccepted root was written: {body}");
+    assert_eq!(body["code"], "unavailable", "{body}");
+    assert_eq!(body["refused"], false, "{body}");
+    assert_eq!(tree(&root), root2_before);
+    assert!(!private_marker(&root).exists());
+
+    std::fs::rename(&root, &root2_saved).unwrap();
+    std::fs::rename(&winner_hold, &root).unwrap();
+    check_bytes(
+        request(&s, APP, &bob(), "/application/serve?key=accepted.txt"),
+        b"accepted",
+    );
     let owner = s.vm.api_as(&installer());
     admin::delete(&owner, APP);
-    admin::set_expiry_in_past(&sql, APP, 1);
+    admin::expire(&sql, APP);
     wait::until(
-        "the expired Application claimed with the non-winning root configured",
-        Duration::from_secs(10),
-        Duration::from_millis(50),
-        || {
-            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
-                .is_some()
-                .then_some(())
-        },
-    );
-    let carol_api = s.vm.api_as(&carol());
-    wait::rounds(5, Duration::from_millis(250), |_| {
-        assert!(
-            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
-                .is_some(),
-            "cleanup released the Application from the non-winning root"
-        );
-        assert_eq!(carol_api.create_application(APP).status, 409);
-        assert_eq!(
-            tree(&root),
-            loser_tree,
-            "cleanup wrote or removed files on the non-winning root"
-        );
-        assert!(
-            has_private_file(&winner_hold, "accepted.txt"),
-            "cleanup changed the accepted root while it was not configured"
-        );
-    });
-    std::fs::rename(&root, &loser_saved).unwrap();
-    std::fs::rename(&winner_hold, &root).unwrap();
-    wait::until(
-        "name released after restoring the accepted root",
+        "cleanup deletes the accepted root's files and releases the name",
         Duration::from_secs(30),
         Duration::from_millis(50),
         || {
@@ -1857,17 +1840,14 @@ fn concurrent_first_bindings_publish_different_markers_and_accept_one_root() {
                 "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
             )
             .is_some()
-                && !has_private_file(&root, "accepted.txt")
                 && !has_private_file(&root, "first.txt")
-                && !has_private_file(&root, "second.txt"))
+                && !has_private_file(&root, "accepted.txt"))
             .then_some(())
         },
     );
-    assert_eq!(
-        tree(&loser_saved),
-        loser_tree,
-        "cleanup changed the non-winning root"
-    );
+    assert!(!has_private_file(&root, "first.txt"));
+    assert!(!has_private_file(&root, "accepted.txt"));
+    assert_eq!(tree(&root2_saved), root2_before);
 }
 
 #[test]
@@ -2050,7 +2030,7 @@ fn a_failed_first_binding_retry_on_the_same_root_adopts_its_marker() {
 // substitution tests cover both identifiers winning and losing that one-row
 // insert through real Postgres locks and constraints.
 #[test]
-fn cleanup_first_binding_race_does_not_release_from_a_nonmatching_root() {
+fn cleanup_first_binding_reserves_and_rejects_a_competing_binding_until_original_root_restored() {
     let s = Storage::start();
     install_private(&s, APP);
     install_private(&s, OTHER);
@@ -2082,71 +2062,98 @@ fn cleanup_first_binding_race_does_not_release_from_a_nonmatching_root() {
     );
     let base = s.place.base.clone();
     let first_root = base.join("cleanup-first-root");
-    let second_root_saved = base.join("cleanup-second-root");
     admin::delete(&owner, APP);
-    let (marker_a, marker_b, competing) = std::thread::scope(|scope| {
-        let lock = Sql::connect(s.vm.platform().url()).unwrap();
-        lock.batch("BEGIN; LOCK TABLE private_storage_root IN SHARE MODE");
-        let lock_pid = lock.value("SELECT pg_backend_pid()").unwrap();
-        std::fs::rename(&held_root, &root).unwrap();
-        admin::set_expiry_in_past(&sql, APP, 1);
-        wait::until(
-            "cleanup published its first-binding marker on root1",
-            Duration::from_secs(10),
-            Duration::from_millis(20),
-            || private_marker(&root).is_file().then_some(()),
-        );
-        let marker_a = std::fs::read(private_marker(&root)).unwrap();
-        wait::until(
-            "cleanup's binding insert waits on the SHARE lock",
-            Duration::from_secs(10),
-            Duration::from_millis(20),
-            || {
-                sql.value(&format!(
-                    "SELECT 1 FROM pg_stat_activity
+    let (cleanup_marker, cleanup_blocked, competing_finished, competing, root2_marker, root2_tree) =
+        std::thread::scope(|scope| {
+            let lock = Sql::connect(s.vm.platform().url()).unwrap();
+            lock.batch("BEGIN; LOCK TABLE private_storage_root IN SHARE MODE");
+            let lock_pid = lock.value("SELECT pg_backend_pid()").unwrap();
+            std::fs::rename(&held_root, &root).unwrap();
+            admin::set_expiry_in_past(&sql, APP, 1);
+            let marker_published =
+                wait::eventually_every(Duration::from_secs(10), Duration::from_millis(20), || {
+                    private_marker(&root).is_file()
+                });
+            let cleanup_marker = if marker_published {
+                Some(std::fs::read(private_marker(&root)).unwrap())
+            } else {
+                None
+            };
+            let cleanup_blocked = if marker_published {
+                wait::eventually_every(Duration::from_secs(10), Duration::from_millis(20), || {
+                    sql.value(&format!(
+                        "SELECT 1 FROM pg_stat_activity
                       WHERE datname=current_database()
                         AND pid NOT IN (pg_backend_pid(), {lock_pid})
                         AND {lock_pid} = ANY(pg_blocking_pids(pid))"
-                ))
-                .is_some()
-                .then_some(())
-            },
-        );
-        std::fs::rename(&root, &first_root).unwrap();
-        std::fs::create_dir(&root).unwrap();
-        let storage = &s;
-        let competing_handle = scope.spawn(move || {
-            request(storage, OTHER, &bob(), "/application/put?key=competing.txt")
-                .method("POST")
-                .header("content-type", "application/octet-stream")
-                .body(b"competing-data")
-                .timeout(Duration::from_secs(20))
-                .try_send()
+                    ))
+                    .is_some()
+                })
+            } else {
+                false
+            };
+            let mut competing_handle = None;
+            if cleanup_blocked {
+                std::fs::rename(&root, &first_root).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                let storage = &s;
+                competing_handle = Some(scope.spawn(move || {
+                    request(storage, OTHER, &bob(), "/application/put?key=competing.txt")
+                        .method("POST")
+                        .header("content-type", "application/octet-stream")
+                        .body(b"competing-data")
+                        .timeout(Duration::from_secs(20))
+                        .try_send()
+                }));
+            }
+            let competing_finished = if let Some(handle) = &competing_handle {
+                wait::eventually_every(Duration::from_secs(5), Duration::from_millis(20), || {
+                    handle.is_finished()
+                })
+            } else {
+                false
+            };
+            let root2_tree = tree(&root);
+            let root2_marker = private_marker(&root).exists();
+            lock.batch("COMMIT");
+            drop(lock);
+            let competing = competing_handle.map(|handle| handle.join().unwrap());
+            (
+                cleanup_marker,
+                cleanup_blocked,
+                competing_finished,
+                competing,
+                root2_marker,
+                root2_tree,
+            )
         });
-        wait::until(
-            "the competing first binding published its marker on root2",
-            Duration::from_secs(10),
-            Duration::from_millis(20),
-            || private_marker(&root).is_file().then_some(()),
-        );
-        let marker_b = std::fs::read(private_marker(&root)).unwrap();
-        wait::rounds(1, Duration::from_millis(100), |_| {});
-        lock.batch("COMMIT");
-        drop(lock);
-        let competing = competing_handle.join().unwrap();
-        (marker_a, marker_b, competing)
-    });
-    assert_ne!(
-        marker_a, marker_b,
-        "cleanup and the competing binding published the same marker"
+    let cleanup_marker = cleanup_marker.expect("cleanup did not publish marker root1");
+    assert!(!cleanup_marker.is_empty());
+    assert!(
+        cleanup_blocked,
+        "cleanup was not blocked at its binding INSERT on the SHARE table lock"
     );
-    assert!(!marker_a.is_empty());
-    assert!(!marker_b.is_empty());
-    let (competing_won, competing_body) =
-        put_outcome(competing, "competing.txt", "competing first binding");
+    assert!(
+        competing_finished,
+        "the competing first binding did not fail unavailable while cleanup held the reservation"
+    );
+    let competing = competing.expect("no competing private put was started");
+    assert!(
+        !root2_marker,
+        "the competing first binding published a marker in root2"
+    );
+    assert!(
+        root2_tree.is_empty(),
+        "the competing first binding changed root2: {root2_tree:?}"
+    );
+    let (competing_won, competing_body) = put_outcome(
+        competing,
+        "competing.txt",
+        "competing cleanup first binding",
+    );
     assert!(
         !competing_won,
-        "the competing binding won or wrote a private file: {competing_body}"
+        "the competing binding wrote a private file: {competing_body}"
     );
     assert_eq!(competing_body["code"], "unavailable", "{competing_body}");
     assert_eq!(competing_body["refused"], false, "{competing_body}");
@@ -2155,58 +2162,87 @@ fn cleanup_first_binding_race_does_not_release_from_a_nonmatching_root() {
             .as_deref(),
         Some("1")
     );
-    let losing_tree = tree(&root);
     assert!(!has_private_file(&root, "competing.txt"));
-    let carol_api = s.vm.api_as(&carol());
-    wait::rounds(6, Duration::from_millis(250), |_| {
+    assert_eq!(tree(&root), root2_tree);
+    let released =
+        wait::eventually_every(Duration::from_secs(5), Duration::from_millis(50), || {
+            sql.value("SELECT 1 FROM applications WHERE name='private-files'")
+                .is_none()
+        });
+    assert!(
+        !private_marker(&root).exists(),
+        "cleanup wrote a marker into the nonmatching root"
+    );
+    assert_eq!(
+        tree(&root),
+        root2_tree,
+        "cleanup changed the nonmatching root"
+    );
+    let root2_saved = base.join("cleanup-root2-saved");
+    if released {
+        assert!(
+            !first_root.join(&relative).exists(),
+            "cleanup released the Application while its original private files remained"
+        );
+        assert!(!has_private_file(&first_root, "private-data"));
+        std::fs::rename(&root, &root2_saved).unwrap();
+        std::fs::rename(&first_root, &root).unwrap();
+        let accepted = upload(
+            request(&s, OTHER, &bob(), "/application/put?key=accepted.txt"),
+            b"accepted",
+        );
+        assert_eq!(accepted.json()["key"], "accepted.txt");
+        assert_eq!(tree(&root2_saved), root2_tree);
+    } else {
         assert!(
             sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
                 .is_some(),
-            "cleanup released the Application while the configured root did not match"
+            "deferred cleanup lost the Application claim"
         );
+        let carol_api = s.vm.api_as(&carol());
         assert_eq!(carol_api.create_application(APP).status, 409);
-        assert_eq!(
-            tree(&root),
-            losing_tree,
-            "cleanup changed the nonmatching root"
-        );
         assert!(
             first_root.join(&relative).join("docs/file").exists(),
-            "cleanup deleted files from the accepted root while it was not configured"
+            "deferred cleanup deleted the original root's private files"
         );
-    });
-    let response = request(&s, OTHER, &bob(), "/application/put?key=losing.txt")
-        .method("POST")
-        .header("content-type", "application/octet-stream")
-        .body(b"losing")
-        .timeout(Duration::from_secs(10))
-        .try_send()
-        .unwrap_or_else(|problem| {
-            panic!("private put on the losing root did not answer: {problem}")
+        wait::rounds(4, Duration::from_millis(250), |_| {
+            assert!(
+                sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                    .is_some(),
+                "cleanup released from the nonmatching root"
+            );
+            assert_eq!(tree(&root), root2_tree, "nonmatching root was changed");
+            assert!(
+                first_root.join(&relative).join("docs/file").exists(),
+                "deferred cleanup changed original root data"
+            );
         });
-    let answer = response.expect_status(200).json();
-    assert_eq!(
-        answer["code"], "unavailable",
-        "the losing root accepted a private write: {answer}"
-    );
-    assert_eq!(answer["refused"], false, "{answer}");
-    assert_eq!(tree(&root), losing_tree);
-    std::fs::rename(&root, &second_root_saved).unwrap();
-    std::fs::rename(&first_root, &root).unwrap();
-    wait::until(
-        "name released after the accepted root is configured",
-        Duration::from_secs(30),
-        Duration::from_millis(50),
-        || {
-            (sql.value(
-                "SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='private-files')",
-            )
-            .is_some()
-                && !root.join(&relative).exists())
-            .then_some(())
-        },
-    );
-    assert!(!root.join(&relative).exists());
-    assert!(!has_private_file(&root, "private-data"));
-    assert!(!has_private_file(&second_root_saved, "competing.txt"));
+        std::fs::rename(&root, &root2_saved).unwrap();
+        std::fs::rename(&first_root, &root).unwrap();
+        wait::until(
+            "cleanup deletes original root data before release",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            || {
+                let app = sql.value("SELECT 1 FROM applications WHERE name='private-files'");
+                let file = root.join(&relative).exists();
+                if app.is_none() && file {
+                    panic!("cleanup released the Application while docs/file remained");
+                }
+                (app.is_none() && !file).then_some(())
+            },
+        );
+        assert!(!root.join(&relative).exists());
+        assert!(!has_private_file(&root, "private-data"));
+        assert_eq!(
+            tree(&root2_saved),
+            root2_tree,
+            "cleanup changed the nonmatching root2"
+        );
+        let accepted = upload(
+            request(&s, OTHER, &bob(), "/application/put?key=accepted.txt"),
+            b"accepted",
+        );
+        assert_eq!(accepted.json()["key"], "accepted.txt");
+    }
 }
