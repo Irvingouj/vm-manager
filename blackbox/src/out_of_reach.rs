@@ -729,8 +729,8 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "(a panic without a message)".to_owned())
 }
 
-/// Runs `one` for every case, one at a time in the cases' order; returns
-/// what each that failed said, in that same order.
+/// Collect every failure in case order. Concurrent Version submissions can
+/// exhaust the two shared Git workers and return 503 before a Migration runs.
 fn one_at_a_time(
     cases: &[Case],
     mut one: impl FnMut(usize, &Case) -> Option<String>,

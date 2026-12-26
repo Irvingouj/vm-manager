@@ -1,7 +1,6 @@
-//! The function-matrix test builds about 292 case Applications and their own
-//! databases; the shared test Postgres keeps each database until the test
-//! binary exits, so it lives in its own test binary and Postgres lifetime
-//! instead of accumulating with the other `out_of_reach_attacks` cases.
+//! Each case creates an Application and its own database. The shared test
+//! Postgres keeps all of them until this binary exits. Running these roughly
+//! 292 cases separately lets the rig reclaim their memory before the next file.
 
 use blackbox::history::vm_functions;
 use blackbox::out_of_reach::{
