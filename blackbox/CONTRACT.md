@@ -7190,6 +7190,16 @@ in the own database. Both databases are used as the signed-in User.
     `POST /board/notes`, adding a note as the JSON route does;
   - `form[data-vm-form="edit-note"]` posts `body` to
     `POST /board/notes/<id>`, updating that note as the JSON route does.
+  The form routes and the JSON routes share the same authorization,
+  validation and note-writing helpers; a form field given twice
+  (`incidentId` or `body`) is malformed and writes nothing. The page is a
+  bounded demo view: it reads at most 100 notes per incident and asks the
+  Change history for at most the 10 newest changes of each note, saying
+  when a list is only partly shown. `[data-vm-note-author]` names the
+  `userId` of the note's newest change only when that change is a row
+  change whose `new` row matches the note's current id and body; otherwise
+  it says `Unknown`, never attributing a mismatching current body to an
+  older change.
   A valid form submission returns `303` to `/` and its write appears on
   the page and in `/incidents` and the note history. Malformed or
   unavailable notes or incidents leave data unchanged and answer `400` or
