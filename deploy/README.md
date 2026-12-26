@@ -484,6 +484,42 @@ Start the bundled installation with `docker compose up -d`. For either installat
 
    Check `steps_applied` for migrations, investigate startup errors and [verify sign-in and data](#verify-before-admitting-traffic). **Platform first, then the tool:** only after the platform passes, install the matching verified tool archive on each computer. Check `vibe --version` and `vibe whoami`.
 
+### Own database form 8 and partitioned-table migrations
+
+On its first start, the program upgrades ready own databases to form 8 before serving. Existing rows, keys and Change history are preserved; it installs the internal partition-touch trigger on existing partitioned tables and partitions without reporting an outside change. The platform still needs only `CREATEDB` and `CREATEROLE`, with no superuser, event trigger, extension or template.
+
+A migration statement that creates or attaches a partition under a table with history and changes its rows in the same statement is refused with `422 migration-refused` (`rule: "partition-capture"`); the whole Version is rolled back and the previous Version keeps serving. This includes populated tables attached by `DO`/dynamic SQL, rows changed and undone in the same statement, partitions at any depth, and partitions detached or dropped after being written in the same statement. A standalone `ALTER TABLE ... ATTACH PARTITION` is allowed only while it changes no rows.
+
+Split affected migrations into statements (for Drizzle migrations, put `--> statement-breakpoint` between them). For example, replace this one statement:
+
+```sql
+DO $$ BEGIN
+  CREATE TABLE events_2026 PARTITION OF events
+    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+  INSERT INTO events (id, happened_at) VALUES (1, '2026-05-01');
+END $$;
+```
+
+with separate statements:
+
+```sql
+CREATE TABLE events_2026 PARTITION OF events
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+--> statement-breakpoint
+INSERT INTO events (id, happened_at) VALUES (1, '2026-05-01');
+```
+
+Attach an existing populated table in its own standalone `ALTER TABLE ... ATTACH PARTITION` statement, then change its rows in later statements:
+
+```sql
+ALTER TABLE events ATTACH PARTITION events_2026
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+--> statement-breakpoint
+UPDATE events SET happened_at = '2026-05-02' WHERE id = 1;
+```
+
+Do not disable platform triggers or move the write into dynamic SQL to avoid the refusal. Empty partition creation/attachment in `DO` blocks, ordinary changes to existing captured tables, and unrelated migrations remain allowed. If startup or `vibe deploy` reports `partition-capture`, edit the migration into the form above, commit it, and deploy again; nothing from the refused Version was applied. Rollback after form 8 requires restoring the pre-upgrade backup.
+
 **Rollback:** stop the new installation and keep traffic blocked. Before any database or data change, restart with the saved Compose files, `.env` and old image. After migration, or if unsure, do not start an older image against the changed database. Restore the complete pre-upgrade backup in isolation with the old release. This loses later writes; preserve the failed installation for reconciliation. Repeat the verification above before switching traffic back and match the tool to the restored release.
 
 ## Stopping
