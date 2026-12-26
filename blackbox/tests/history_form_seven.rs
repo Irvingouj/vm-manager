@@ -19,7 +19,7 @@ use blackbox::history_earlier::{
 use blackbox::history_reading::{public, read_ok, write};
 use blackbox::history_rewrite::assert_refused;
 use blackbox::out_of_reach::{ON_UPDATE, capture_triggers};
-use blackbox::own_database::{Migration, Own, literal};
+use blackbox::own_database::{Migration, Own, literal, own_execute};
 use blackbox::people::alice;
 use blackbox::vm::{Vm, VmOptions};
 
@@ -313,6 +313,65 @@ END $$;"#;
         );
         assert_eq!(current.version_numbers(APP), vec![1]);
         assert_eq!(current.serving(&alice(), APP), 1);
+
+        let high = send_later(
+            &current,
+            &mut sent,
+            &[Migration::new(
+                "0002_high",
+                &["CREATE TABLE high PARTITION OF parts FOR VALUES FROM (10) TO (20);"],
+            )],
+        );
+        assert_eq!(high.status, 201, "{}", high.describe());
+        let before_update = history(&db);
+        let update = write(
+            &current,
+            APP,
+            &alice(),
+            "user",
+            "UPDATE parts SET v = 9 WHERE id = 1",
+        );
+        let after_update = history(&db);
+        assert_eq!(
+            after_update.len(),
+            before_update.len() + 1,
+            "expected the in-place update recorded once"
+        );
+        assert_eq!(&after_update[..before_update.len()], &before_update[..]);
+        let updated = keyed_by(&after_update, &update);
+        assert_eq!(updated["key"], json!({"id": 1}));
+        assert_eq!(updated["old"], json!({"id": 1, "v": 7}));
+        assert_eq!(updated["new"], json!({"id": 1, "v": 9}));
+        assert_eq!(changed_columns(updated), ["v"]);
+        let (response, answer) = current.one(
+            &alice(),
+            APP,
+            &own_execute("user", "UPDATE parts SET id = 12 WHERE id = 2"),
+        );
+        assert_eq!(
+            answer["error"]["kind"], "database",
+            "expected a database error for the move after upgrade, got {answer}"
+        );
+        assert_eq!(
+            answer["error"]["code"], "VM007",
+            "expected VM007 for the move after upgrade, got {answer}"
+        );
+        let message = answer["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            message.contains("public.parts"),
+            "expected the VM007 message to name public.parts, got {message:?}"
+        );
+        let entry = current.entry_of(&response);
+        assert_eq!(entry["outcome"], "failed", "move after upgrade: {entry}");
+        assert_eq!(entry["error"], "VM007", "move after upgrade: {entry}");
+        assert_eq!(
+            history(&db),
+            after_update,
+            "the refused move must leave the history unchanged"
+        );
     });
 }
 
