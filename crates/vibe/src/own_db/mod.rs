@@ -95,8 +95,8 @@ use crate::credentials::{
     seal_own_password,
 };
 use crate::executor::{
-    self, IdentityKey, IdentityKeyLease, IdentityKeyState, LeaseError, Level, Levels, Password,
-    Source, Target,
+    self, AuditMore, IdentityKey, IdentityKeyLease, IdentityKeyState, LeaseError, Level, Levels,
+    Password, Source, Target,
 };
 use crate::hidden::HiddenText;
 use crate::log;
@@ -218,6 +218,11 @@ const ROTATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// The longest a failed rotation's reconciliation with `vm.keys` and the
 /// pending key rotations may take.
 const RECONCILE_KEYS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most rotation audits one read selects, and the most reads one drain
+/// turn performs before leaving any remainder for a later turn.
+const ROTATION_AUDIT_BATCH: i64 = 16;
+const ROTATION_AUDIT_BATCHES_PER_TURN: usize = 4;
 
 /// The platform's schema `vm`, made sure of (idempotent).
 const PLATFORM_SCHEMA: &str = include_str!("../own_db_schema.sql");
@@ -378,42 +383,50 @@ impl FromRow for PendingRotation {
     }
 }
 
-/// Writes the program log record of every unemitted rotation, marking each
-/// row emitted only after its record was written.
+/// Writes the program log record of unemitted rotations in bounded batches,
+/// marking each row emitted only after its record was written. Answers
+/// whether a full turn may have left more rows for a later turn.
 async fn drain_pending_key_rotations(
     application: &ApplicationName,
     client: &impl Prepared,
-) -> Result<(), Problem> {
-    let rows = client
-        .query(
-            "SELECT generation, by_user
-               FROM vm.key_rotations
-              WHERE NOT emitted
-              ORDER BY generation",
-            &[],
-        )
-        .await
-        .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
-    for row in &rows {
-        let PendingRotation {
-            generation,
-            by_user,
-        } = PendingRotation::from_row(row).map_err(|_| Problem::internal(steps::KEYS))?;
-        let number = u64::try_from(generation).map_err(|_| Problem::internal(steps::KEYS))?;
-        log::report(&HistoryKeysRotated {
-            application: application.as_str(),
-            by: &by_user,
-            generation: number,
-        });
-        client
-            .execute(
-                "UPDATE vm.key_rotations SET emitted = true WHERE generation = $1",
-                &[&generation],
+) -> Result<bool, Problem> {
+    for _ in 0..ROTATION_AUDIT_BATCHES_PER_TURN {
+        let rows = client
+            .query(
+                "SELECT generation, by_user
+                   FROM vm.key_rotations
+                  WHERE NOT emitted
+                  ORDER BY generation
+                  LIMIT $1",
+                &[&ROTATION_AUDIT_BATCH],
             )
             .await
             .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
+        let full = i64::try_from(rows.len()).is_ok_and(|len| len == ROTATION_AUDIT_BATCH);
+        for row in &rows {
+            let PendingRotation {
+                generation,
+                by_user,
+            } = PendingRotation::from_row(row).map_err(|_| Problem::internal(steps::KEYS))?;
+            let number = u64::try_from(generation).map_err(|_| Problem::internal(steps::KEYS))?;
+            log::report(&HistoryKeysRotated {
+                application: application.as_str(),
+                by: &by_user,
+                generation: number,
+            });
+            client
+                .execute(
+                    "UPDATE vm.key_rotations SET emitted = true WHERE generation = $1",
+                    &[&generation],
+                )
+                .await
+                .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
+        }
+        if !full {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// An own database that is ready, with its sealed passwords as the columns
@@ -1192,7 +1205,7 @@ impl OwnDatabases {
         application: &ApplicationName,
         known: &Known,
     ) -> Result<(), Problem> {
-        if known.keys.has_fresh_keys() {
+        if known.keys.has_fresh_keys() && !known.keys.has_pending_audit() {
             return Ok(());
         }
         self.reconcile_keys(application, known).await
@@ -1253,14 +1266,21 @@ impl OwnDatabases {
         let rotated = tokio::time::timeout_at(deadline, async {
             let mut connection = self.connect_platform(&names, &known).await?;
             let state = rotate_on(connection.client_mut(), by, &readers).await?;
-            drain_pending_key_rotations(application, connection.client()).await?;
-            Ok::<IdentityKeyState, Problem>(state)
+            let more = drain_pending_key_rotations(application, connection.client()).await?;
+            Ok::<(IdentityKeyState, bool), Problem>((state, more))
         })
         .await;
         match rotated {
-            Ok(Ok(state)) => {
+            Ok(Ok((state, more))) => {
                 let generation = state.generation();
-                owner.publish(state);
+                owner.publish(
+                    state,
+                    if more {
+                        AuditMore::More
+                    } else {
+                        AuditMore::Done
+                    },
+                );
                 drop(owner);
                 Ok(Some(generation))
             }
@@ -1297,7 +1317,7 @@ impl OwnDatabases {
             }
             Err(_) => return Err(Problem::internal(steps::KEYS)),
         };
-        if known.keys.has_fresh_keys() {
+        if known.keys.has_fresh_keys() && !known.keys.has_pending_audit() {
             return Ok(());
         }
         owner.mark_stale();
@@ -1309,13 +1329,20 @@ impl OwnDatabases {
             }
             prune_keys(connection.client()).await?;
             let state = read_keys(connection.client()).await?;
-            drain_pending_key_rotations(application, connection.client()).await?;
-            Ok::<IdentityKeyState, Problem>(state)
+            let more = drain_pending_key_rotations(application, connection.client()).await?;
+            Ok::<(IdentityKeyState, bool), Problem>((state, more))
         })
         .await;
         match reconciled {
-            Ok(Ok(state)) => {
-                owner.publish(state);
+            Ok(Ok((state, more))) => {
+                owner.publish(
+                    state,
+                    if more {
+                        AuditMore::More
+                    } else {
+                        AuditMore::Done
+                    },
+                );
                 Ok(())
             }
             Ok(Err(problem)) => Err(problem),

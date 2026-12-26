@@ -57,8 +57,8 @@ use crate::log;
 use crate::platform_db::{Cause, sql};
 use crate::shares::Holding;
 pub use identity::{
-    ExclusiveKeys, IdentityKey, IdentityKeyLease, IdentityKeyState, IdentityKeys, LabelActor,
-    LeaseError, ReadTransaction, RewriteToken, identity,
+    AuditMore, ExclusiveKeys, IdentityKey, IdentityKeyLease, IdentityKeyState, IdentityKeys,
+    LabelActor, LeaseError, ReadTransaction, RewriteToken, identity,
 };
 pub use wire::PgBool;
 use wire::{Connection, Exchange, WireError};

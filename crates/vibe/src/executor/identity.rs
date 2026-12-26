@@ -182,6 +182,12 @@ impl IdentityKeys {
         state.current.is_some() && state.freshness == Freshness::Fresh
     }
 
+    /// Whether a previous audit drain stopped with unemitted rotation rows
+    /// still to deliver.
+    pub fn has_pending_audit(&self) -> bool {
+        self.state.lock().audit_pending
+    }
+
     /// The transaction keys of the open read-only transactions registered
     /// with the host, to carry into the retired pair of a rotation.
     pub fn read_transactions(&self) -> Vec<String> {
@@ -308,6 +314,7 @@ struct KeysState {
     exclusive_waiters: VecDeque<u64>,
     next_waiter: u64,
     read_only_transactions: BTreeSet<String>,
+    audit_pending: bool,
 }
 
 impl KeysState {
@@ -400,13 +407,23 @@ impl ExclusiveKeys {
         self.keys.notify_locked();
     }
 
-    /// Publishes a new current pair and marks the shared keys fresh.
-    pub fn publish(&self, state: IdentityKeyState) {
+    /// Publishes a new current pair, marks the shared keys fresh and records
+    /// whether a later turn still has rotation audits to drain.
+    pub fn publish(&self, state: IdentityKeyState, audit: AuditMore) {
         let mut held = self.keys.state.lock();
         held.current = Some(Arc::new(state));
         held.freshness = Freshness::Fresh;
+        held.audit_pending = audit == AuditMore::More;
         self.keys.notify_locked();
     }
+}
+
+/// Whether a drain turn stopped with more rotation audits left for a later
+/// turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditMore {
+    Done,
+    More,
 }
 
 impl Drop for ExclusiveKeys {
