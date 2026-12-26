@@ -1,0 +1,545 @@
+arm,holders,position,scope,check,expected,observed,pass
+BASE,0,1,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,1,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,1,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,1,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,0,1,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,0,1,probe,same_backend,one pid across 10 transactions,pid=2796719,true
+BASE,0,1,probe,distinct_xids,8,8,true
+BASE,0,1,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,0,1,history,final_value,30,30,true
+BASE,0,1,history,row_count,30,30,true
+BASE,0,1,history,attribution,every row board/alice/user with request,all match,true
+BASE,0,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,0,1,history,sequence,values 1..30,last=30,true
+BASE,0,1,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,0,1,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,1,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,1,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,1,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,1,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,1,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,0,1,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,1,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,1,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,1,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,0,1,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,2,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,2,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,2,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,0,2,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,0,2,probe,same_backend,one pid across 10 transactions,pid=2796942,true
+SQL,0,2,probe,distinct_xids,8,8,true
+SQL,0,2,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,0,2,history,final_value,30,30,true
+SQL,0,2,history,row_count,30,30,true
+SQL,0,2,history,attribution,every row board/alice/user with request,all match,true
+SQL,0,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,0,2,history,sequence,values 1..30,last=30,true
+SQL,0,2,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,0,2,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,2,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,2,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,2,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,2,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,2,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,0,2,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,2,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,2,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,2,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,0,2,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,3,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,3,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,3,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,0,3,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,0,3,probe,same_backend,one pid across 10 transactions,pid=2797179,true
+SQL,0,3,probe,distinct_xids,8,8,true
+SQL,0,3,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,0,3,history,final_value,30,30,true
+SQL,0,3,history,row_count,30,30,true
+SQL,0,3,history,attribution,every row board/alice/user with request,all match,true
+SQL,0,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,0,3,history,sequence,values 1..30,last=30,true
+SQL,0,3,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,0,3,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,3,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,3,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,3,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,3,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,3,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,0,3,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,3,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,3,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,3,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,0,3,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,4,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,4,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,4,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,0,4,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,0,4,probe,same_backend,one pid across 10 transactions,pid=2797403,true
+BASE,0,4,probe,distinct_xids,8,8,true
+BASE,0,4,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,0,4,history,final_value,30,30,true
+BASE,0,4,history,row_count,30,30,true
+BASE,0,4,history,attribution,every row board/alice/user with request,all match,true
+BASE,0,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,0,4,history,sequence,values 1..30,last=30,true
+BASE,0,4,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,0,4,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,4,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,4,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,4,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,4,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,4,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,0,4,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,4,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,4,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,4,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,0,4,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,5,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,5,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,5,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,0,5,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,0,5,probe,same_backend,one pid across 10 transactions,pid=2797627,true
+SQL,0,5,probe,distinct_xids,8,8,true
+SQL,0,5,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,0,5,history,final_value,30,30,true
+SQL,0,5,history,row_count,30,30,true
+SQL,0,5,history,attribution,every row board/alice/user with request,all match,true
+SQL,0,5,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,0,5,history,sequence,values 1..30,last=30,true
+SQL,0,5,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,5,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,0,5,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,5,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,5,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,5,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,5,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,5,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,0,5,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,5,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,5,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,5,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,0,5,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,6,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,6,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,6,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,0,6,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,0,6,probe,same_backend,one pid across 10 transactions,pid=2797878,true
+BASE,0,6,probe,distinct_xids,8,8,true
+BASE,0,6,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,0,6,history,final_value,30,30,true
+BASE,0,6,history,row_count,30,30,true
+BASE,0,6,history,attribution,every row board/alice/user with request,all match,true
+BASE,0,6,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,0,6,history,sequence,values 1..30,last=30,true
+BASE,0,6,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,6,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,0,6,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,6,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,6,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,6,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,6,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,6,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,0,6,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,6,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,6,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,6,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,0,6,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,7,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,7,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,0,7,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,0,7,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,0,7,probe,same_backend,one pid across 10 transactions,pid=2798107,true
+BASE,0,7,probe,distinct_xids,8,8,true
+BASE,0,7,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,0,7,history,final_value,30,30,true
+BASE,0,7,history,row_count,30,30,true
+BASE,0,7,history,attribution,every row board/alice/user with request,all match,true
+BASE,0,7,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,0,7,history,sequence,values 1..30,last=30,true
+BASE,0,7,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+BASE,0,7,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,0,7,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,7,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,0,7,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,7,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,7,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,7,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,0,7,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,7,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,0,7,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,0,7,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,0,7,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,holders,setup/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,8,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,8,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,0,8,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,0,8,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,0,8,probe,same_backend,one pid across 10 transactions,pid=2798356,true
+SQL,0,8,probe,distinct_xids,8,8,true
+SQL,0,8,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,0,8,history,final_value,30,30,true
+SQL,0,8,history,row_count,30,30,true
+SQL,0,8,history,attribution,every row board/alice/user with request,all match,true
+SQL,0,8,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,0,8,history,sequence,values 1..30,last=30,true
+SQL,0,8,holders,measurement_end/locked_sessions,pids=0; each_16=true; total=0,pids=0; each_16=true; total=0,true
+SQL,0,8,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,0,8,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,8,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,0,8,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,8,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,8,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,8,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,0,8,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,8,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,0,8,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,0,8,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,0,8,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,1,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,1,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,1,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,24,1,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,24,1,probe,same_backend,one pid across 10 transactions,pid=2794173,true
+BASE,24,1,probe,distinct_xids,8,8,true
+BASE,24,1,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,24,1,history,final_value,30,30,true
+BASE,24,1,history,row_count,30,30,true
+BASE,24,1,history,attribution,every row board/alice/user with request,all match,true
+BASE,24,1,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,24,1,history,sequence,values 1..30,last=30,true
+BASE,24,1,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,1,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,24,1,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,1,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,1,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,1,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,1,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,1,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,24,1,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,1,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,1,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,1,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,24,1,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,2,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,2,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,2,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,24,2,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,24,2,probe,same_backend,one pid across 10 transactions,pid=2794658,true
+SQL,24,2,probe,distinct_xids,8,8,true
+SQL,24,2,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,24,2,history,final_value,30,30,true
+SQL,24,2,history,row_count,30,30,true
+SQL,24,2,history,attribution,every row board/alice/user with request,all match,true
+SQL,24,2,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,24,2,history,sequence,values 1..30,last=30,true
+SQL,24,2,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,2,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,24,2,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,2,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,2,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,2,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,2,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,2,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,24,2,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,2,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,2,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,2,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,24,2,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,3,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,3,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,3,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,24,3,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,24,3,probe,same_backend,one pid across 10 transactions,pid=2795023,true
+SQL,24,3,probe,distinct_xids,8,8,true
+SQL,24,3,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,24,3,history,final_value,30,30,true
+SQL,24,3,history,row_count,30,30,true
+SQL,24,3,history,attribution,every row board/alice/user with request,all match,true
+SQL,24,3,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,24,3,history,sequence,values 1..30,last=30,true
+SQL,24,3,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,3,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,24,3,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,3,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,3,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,3,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,3,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,3,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,24,3,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,3,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,3,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,3,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,24,3,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,4,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,4,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,4,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,24,4,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,24,4,probe,same_backend,one pid across 10 transactions,pid=2795315,true
+BASE,24,4,probe,distinct_xids,8,8,true
+BASE,24,4,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,24,4,history,final_value,30,30,true
+BASE,24,4,history,row_count,30,30,true
+BASE,24,4,history,attribution,every row board/alice/user with request,all match,true
+BASE,24,4,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,24,4,history,sequence,values 1..30,last=30,true
+BASE,24,4,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,4,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,24,4,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,4,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,4,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,4,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,4,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,4,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,24,4,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,4,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,4,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,4,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,24,4,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,5,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,5,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,5,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,24,5,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,24,5,probe,same_backend,one pid across 10 transactions,pid=2795582,true
+SQL,24,5,probe,distinct_xids,8,8,true
+SQL,24,5,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,24,5,history,final_value,30,30,true
+SQL,24,5,history,row_count,30,30,true
+SQL,24,5,history,attribution,every row board/alice/user with request,all match,true
+SQL,24,5,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,24,5,history,sequence,values 1..30,last=30,true
+SQL,24,5,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,5,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,24,5,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,5,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,5,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,5,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,5,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,5,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,24,5,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,5,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,5,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,5,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,24,5,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,6,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,6,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,6,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,24,6,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,24,6,probe,same_backend,one pid across 10 transactions,pid=2795889,true
+BASE,24,6,probe,distinct_xids,8,8,true
+BASE,24,6,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,24,6,history,final_value,30,30,true
+BASE,24,6,history,row_count,30,30,true
+BASE,24,6,history,attribution,every row board/alice/user with request,all match,true
+BASE,24,6,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,24,6,history,sequence,values 1..30,last=30,true
+BASE,24,6,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,6,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,24,6,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,6,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,6,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,6,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,6,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,6,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,24,6,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,6,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,6,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,6,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,24,6,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,7,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,7,function,arm_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+BASE,24,7,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+BASE,24,7,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+BASE,24,7,probe,same_backend,one pid across 10 transactions,pid=2796166,true
+BASE,24,7,probe,distinct_xids,8,8,true
+BASE,24,7,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+BASE,24,7,history,final_value,30,30,true
+BASE,24,7,history,row_count,30,30,true
+BASE,24,7,history,attribution,every row board/alice/user with request,all match,true
+BASE,24,7,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+BASE,24,7,history,sequence,values 1..30,last=30,true
+BASE,24,7,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+BASE,24,7,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+BASE,24,7,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,7,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+BASE,24,7,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,7,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,7,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,7,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+BASE,24,7,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,7,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+BASE,24,7,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+BASE,24,7,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+BASE,24,7,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,holders,setup/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,8,function,base_function_formula,base current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,base current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,8,function,arm_function_formula,single-SQL current tag exact once; history_tag_twice=true; key_calls=1; sha_calls=6,single-SQL current tag exact once=true; history_tag_twice=true; key_calls=1; sha_calls=6,true
+SQL,24,8,function,function_catalog_metadata,same arguments/result/definer/volatility/parallel/language/search_path/owner/acl; owner=platform; public=false,"same_before_after=true; args=""""; result=jsonb; definer=true; volatility=v; parallel=u; language=plpgsql; config=search_path=pg_catalog, pg_temp; owner=vm_platform_1_app_1_platform; public_acl=false",true
+SQL,24,8,function,function_privileges,attached runtime/owner/platform=false/false/true; identity runtime/owner=true/true; schema usage runtime/owner=true/true; vm tables runtime=false/false,false|false|true|true|true|true|true|false|false,true
+SQL,24,8,probe,same_backend,one pid across 10 transactions,pid=2796479,true
+SQL,24,8,probe,distinct_xids,8,8,true
+SQL,24,8,probe,attribution_and_call_controls,"10 transactions x 3 updates, attached=1/key=1/capture=1/pair=1/guard>=1",all samples passed,true
+SQL,24,8,history,final_value,30,30,true
+SQL,24,8,history,row_count,30,30,true
+SQL,24,8,history,attribution,every row board/alice/user with request,all match,true
+SQL,24,8,history,one_value_changed,"key id=1, changed [value], old+1=new",all match,true
+SQL,24,8,history,sequence,values 1..30,last=30,true
+SQL,24,8,holders,measurement_end/locked_sessions,pids=24; each_16=true; total=384,pids=24; each_16=true; total=384,true
+SQL,24,8,holders,cleanup/cleanup,advisory_locks=none; holder_sessions=0,advisory_locks=none; holder_sessions=0,true
+SQL,24,8,authorization,runtime_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,8,authorization,owner_direct_attached_refused,42501:permission denied for function attached,42501:permission denied for function attached,true
+SQL,24,8,exceptions,no_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,8,exceptions,short_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,8,exceptions,forged_ctx_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,8,branches,current_rw_identity_runtime,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,branches,current_rw_identity_owner,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,branches,current_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,retired,pre_rotation_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,retired,pre_rotation_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,retired,rotation_retired_row,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,generation=2; history=1; retired_after_rw_xid=true; reader_recorded=true,true
+SQL,24,8,retired,retired_rw_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,retired,retired_ro_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,retired,new_rw_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,8,retired,new_ro_old_key_refused,VM001:no verifiable identity is attached to this transaction,VM001:no verifiable identity is attached to this transaction,true
+SQL,24,8,retired,new_rw_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,retired,new_ro_current_identity,alice/board/user/control,alice/board/user/control,true
+SQL,24,8,cleanup,prune_retired_after_transactions,removed=1; remaining=0; generation=2,removed=1; remaining=0; generation=2,true
+SQL,24,8,cleanup,after_prune_current_rw_identity,alice/board/user/control,alice/board/user/control,true
