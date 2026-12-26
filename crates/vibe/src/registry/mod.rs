@@ -149,7 +149,7 @@ pub use types::{
     DeclaredAccess, Disabled, Entry, Found, GroupsUnknown, Held, Kept, List, ListedApplication,
     Listing, MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewStatic, NewVersion,
     Resource, Seen, Sent, Serving, ShownApplication, ShownPerson, Standing, StaticSummary, Stop,
-    Switch, VersionRecord, WentBack, is_dns_label,
+    Switch, VersionRecord, VersionSource, WentBack, is_dns_label,
 };
 pub(crate) use visibility::{Summary, Viewing};
 

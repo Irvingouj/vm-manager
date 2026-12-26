@@ -1113,6 +1113,7 @@ async fn local_version(
         .await),
         Sent::LoadUnavailable
         | Sent::SourceMissing
+        | Sent::SourceUnavailable
         | Sent::Busy
         | Sent::Denied(_)
         | Sent::OwnDatabaseNotServed

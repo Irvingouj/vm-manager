@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 mod source;
+pub(super) use source::verify_repository;
 pub(crate) use source::{Attempt, Push};
 
 use serde::Serialize;

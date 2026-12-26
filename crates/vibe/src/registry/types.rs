@@ -443,13 +443,24 @@ pub struct NewStatic {
     pub files: Vec<crate::static_site::Listed>,
 }
 
+/// Where a Version's source comes from: a verified hosted Git push, or a
+/// local run (which has no installation submission and no hosted source).
+#[derive(Debug)]
+pub enum VersionSource {
+    Hosted {
+        application_id: i64,
+        receipt: String,
+    },
+    Local,
+}
+
 /// What a Version is sent with.
 #[derive(Debug)]
 pub struct NewVersion {
     pub bundle: String,
     pub declared_access: DeclaredAccess,
     pub git_commit: String,
-    pub hosted_receipt: Option<String>,
+    pub source: VersionSource,
     /// The Application's whole history of migrations, in order.
     pub migrations: Vec<Migration>,
     /// The fingerprint of each shared structure it was built against, by
@@ -659,6 +670,9 @@ pub enum WentBack {
 #[derive(Debug)]
 pub enum Sent {
     SourceMissing,
+    /// The hosted receipt matched, but the Application's built-in Git source
+    /// cannot currently provide the selected commit.
+    SourceUnavailable,
     Sent(VersionRecord),
     Denied(Denied),
     /// Its migrations do not continue the previous Version's.

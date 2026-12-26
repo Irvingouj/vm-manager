@@ -15,7 +15,8 @@ use super::contributor::{Decision, Denied};
 use super::rows::{number_of, recorded_of};
 use super::static_files::Columns;
 use super::types::{
-    NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, WentBack,
+    NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, VersionSource,
+    WentBack,
 };
 use crate::own_db::Recorded;
 use crate::static_site::{Listed, NotFound, Site};
@@ -97,21 +98,25 @@ impl FromRow for Switched {
     }
 }
 
+/// What verifying a Version submission's source came to.
+enum SourceOutcome {
+    Verified,
+    Missing,
+    Unavailable,
+    Denied(Denied),
+}
+
 impl Registry {
-    /// Whether a Version submission's Source identity is verified. A receipt
-    /// must name a hosted push of this Application, commit and User; omitting
-    /// both fields is the legacy unverified form.
-    async fn verified_source(
+    /// Whether a hosted receipt names a recorded built-in Git push of this
+    /// Application, commit and signed-in User.
+    async fn receipt_matches(
         &self,
         db: &impl crate::platform_db::Prepared,
         id: i64,
         tip: &str,
         actor: &str,
-        receipt: Option<&str>,
+        receipt: &str,
     ) -> Result<bool, DbError> {
-        let Some(receipt) = receipt else {
-            return Ok(true);
-        };
         Ok(db
             .query_opt(
                 "SELECT seq FROM hosted_git_pushes WHERE application_id = $1 AND git_commit = $2
@@ -120,6 +125,98 @@ impl Registry {
             )
             .await?
             .is_some())
+    }
+
+    /// Verify a submission's source before loading a bundle, before
+    /// migrations or under the recording lock. A local Version has no
+    /// installation submission and no hosted source to verify.
+    async fn check_source(
+        &self,
+        name: &ApplicationName,
+        id: i64,
+        sender: &User,
+        version: &NewVersion,
+    ) -> Result<Option<Sent>, DbError> {
+        let VersionSource::Hosted {
+            application_id,
+            receipt,
+        } = &version.source
+        else {
+            return Ok(None);
+        };
+        match self
+            .verify_hosted_source(
+                name,
+                id,
+                sender,
+                *application_id,
+                &version.git_commit,
+                receipt,
+            )
+            .await?
+        {
+            SourceOutcome::Verified => Ok(None),
+            SourceOutcome::Missing => Ok(Some(Sent::SourceMissing)),
+            SourceOutcome::Unavailable => Ok(Some(Sent::SourceUnavailable)),
+            SourceOutcome::Denied(why) => Ok(Some(Sent::Denied(why))),
+        }
+    }
+
+    /// Check the hosted receipt and then that the selected commit is
+    /// retrievable from the Application's built-in Git source, under the
+    /// Application row lock and the bounded Git worker's repository lock.
+    async fn verify_hosted_source(
+        &self,
+        name: &ApplicationName,
+        expected: i64,
+        sender: &User,
+        application_id: i64,
+        commit: &str,
+        receipt: &str,
+    ) -> Result<SourceOutcome, DbError> {
+        self.database
+            .pool()
+            .run(async |client: &mut Client| {
+                let transaction = client.transaction().await?;
+                let contributor = match self
+                    .contributor(transaction, name, sender, expected)
+                    .await?
+                {
+                    Decision::Allowed(contributor) => contributor,
+                    Decision::Refused(why) => return Ok(SourceOutcome::Denied(why)),
+                };
+                if application_id != contributor.id()
+                    || !self
+                        .receipt_matches(
+                            contributor.transaction(),
+                            contributor.id(),
+                            commit,
+                            contributor.actor(),
+                            receipt,
+                        )
+                        .await?
+                {
+                    return Ok(SourceOutcome::Missing);
+                }
+                if super::commands::verify_repository(self, &contributor, commit)
+                    .await?
+                    .is_err()
+                {
+                    return Ok(SourceOutcome::Unavailable);
+                }
+                let transaction = contributor.into_transaction();
+                match self
+                    .contributor(transaction, name, sender, expected)
+                    .await?
+                {
+                    Decision::Allowed(contributor) => {
+                        contributor.into_transaction().commit().await?;
+                        Ok(SourceOutcome::Verified)
+                    }
+                    Decision::Refused(why) => Ok(SourceOutcome::Denied(why)),
+                }
+            })
+            .await
     }
 
     /// Sends a Version of `name` as `sender`, who must be a Contributor. Its
@@ -204,24 +301,10 @@ impl Registry {
         if let Some(why) = contributor.edit_refusal() {
             return Ok(Sent::Denied(why));
         }
-        // Reject invalid receipts before executing any submitted code.
-        let source_is_current = async || {
-            self.database
-                .pool()
-                .run(async |client: &mut Client| {
-                    self.verified_source(
-                        client,
-                        id,
-                        &version.git_commit,
-                        sender.id.as_str(),
-                        version.hosted_receipt.as_deref(),
-                    )
-                    .await
-                })
-                .await
-        };
-        if !source_is_current().await? {
-            return Ok(Sent::SourceMissing);
+        // Reject an unverified receipt or unavailable source before
+        // executing any submitted code.
+        if let Some(refused) = self.check_source(name, id, sender, &version).await? {
+            return Ok(refused);
         }
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
@@ -247,9 +330,10 @@ impl Registry {
             Loading::Unavailable => return Ok(Sent::LoadUnavailable),
         }
         // A new binding may have committed during static checks or load.
-        // Recording checks again under the Application lock.
-        if !source_is_current().await? {
-            return Ok(Sent::SourceMissing);
+        // Recording checks again under the Application lock, before
+        // anything touches the own database.
+        if let Some(refused) = self.check_source(name, id, sender, &version).await? {
+            return Ok(refused);
         }
         match self
             .own
@@ -304,10 +388,18 @@ impl Registry {
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
-        let digest = crate::hex::sha256(version.bundle.as_bytes());
-        let declared = version.declared_access.levels();
-        let declared_access = Json(&version.declared_access);
-        let list = version.migrations;
+        let NewVersion {
+            bundle: bundle_text,
+            declared_access,
+            git_commit,
+            source,
+            migrations: list,
+            structures: structure_map,
+            static_files,
+        } = version;
+        let digest = crate::hex::sha256(bundle_text.as_bytes());
+        let declared = declared_access.levels();
+        let declared_access = Json(&declared_access);
         let migrations = Json(
             list.iter()
                 .map(|m| RecordedRef {
@@ -318,17 +410,19 @@ impl Registry {
         );
         // The one copy of the bundle: into the shared form every request
         // running this Version will use.
-        let bundle: Arc<str> = Arc::from(version.bundle);
-        let git_commit = version.git_commit;
-        let structures = Json(&version.structures);
-        let not_found = version.static_files.as_ref().map(|files| files.not_found);
-        let columns = version.static_files.as_ref().map(Columns::of);
-        let summary = version.static_files.as_ref().map(summary_of);
+        let bundle: Arc<str> = Arc::from(bundle_text);
+        let structures = Json(&structure_map);
+        let not_found = static_files.as_ref().map(|files| files.not_found);
+        let columns = static_files.as_ref().map(Columns::of);
+        let summary = static_files.as_ref().map(summary_of);
         // The files the Version serves, kept for memory once it is recorded.
-        let site = version
-            .static_files
+        let site = static_files
             .as_ref()
             .map(|files| Arc::new(Site::new(files.not_found, files.files.iter().cloned())));
+        let hosted_receipt = match &source {
+            VersionSource::Hosted { receipt, .. } => Some(receipt.as_str()),
+            VersionSource::Local => None,
+        };
         let mut pending = PendingWrite::new(name, |name| self.after_lost(name, prepared_for));
         let sent = self
             .database
@@ -345,12 +439,32 @@ impl Registry {
                 let id = writer.id();
                 let actor = writer.actor();
                 let name = writer.name();
-                let transaction = writer.transaction();
-                if !self.verified_source(
-                    transaction, id, &git_commit, actor, version.hosted_receipt.as_deref(),
-                ).await? {
-                    return Ok(Recording::SourceMissing);
+                if let VersionSource::Hosted {
+                    application_id,
+                    receipt,
+                } = &source
+                {
+                    if *application_id != id
+                        || !self
+                            .receipt_matches(
+                                writer.transaction(),
+                                id,
+                                &git_commit,
+                                actor,
+                                receipt,
+                            )
+                            .await?
+                    {
+                        return Ok(Recording::SourceMissing);
+                    }
+                    if super::commands::verify_repository(self, &writer, &git_commit)
+                        .await?
+                        .is_err()
+                    {
+                        return Ok(Recording::SourceUnavailable);
+                    }
                 }
+                let transaction = writer.transaction();
                 let row = transaction
                     .query_one(
                         "WITH sent AS (
@@ -386,7 +500,7 @@ impl Registry {
                             &migrations,
                             &structures,
                             &not_found,
-                            &version.hosted_receipt,
+                            &hosted_receipt,
                         ],
                     )
                     .await?;
@@ -445,6 +559,7 @@ impl Registry {
             .await;
         match pending.answer(sent)? {
             Recording::SourceMissing => Ok(Sent::SourceMissing),
+            Recording::SourceUnavailable => Ok(Sent::SourceUnavailable),
             Recording::Recorded(record) => Ok(Sent::Sent(*record)),
             Recording::Refused(reason) => Ok(Sent::Denied(reason)),
             Recording::Diverged => Ok(Sent::Diverged),
@@ -669,6 +784,7 @@ struct RecordedRef<'a> {
 /// What recording a Version came to.
 enum Recording {
     SourceMissing,
+    SourceUnavailable,
     Refused(Denied),
     Recorded(Box<VersionRecord>),
     /// A Version recorded meanwhile has migrations this one does not continue.

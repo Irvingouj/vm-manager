@@ -499,13 +499,15 @@ impl Api {
     ) -> Result<Answer, ApiError> {
         let editor = self.editor(name, user, Contributing::SendVersion).await?;
         let input = body.read()?;
-        if input.application_id.is_some_and(|id| id != editor.id()) {
-            return Err(ApiError::NoApplication);
-        }
         let version = input.into_new().map_err(|problem| ApiError::Invalid {
             problem,
             form: super::forms::VERSION_FORM,
         })?;
+        if let crate::registry::VersionSource::Hosted { application_id, .. } = &version.source
+            && *application_id != editor.id()
+        {
+            return Err(ApiError::NoApplication);
+        }
         match editor.send(version).await? {
             Sent::Sent(version) => Ok(Answer::json(
                 StatusCode::CREATED,

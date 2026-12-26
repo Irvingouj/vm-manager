@@ -10,7 +10,7 @@ use super::{Decision, Editor};
 use crate::calendar::Timestamp;
 use crate::hosted_git::{Access, Locked, Outcome, Problem, Request, Snapshot, Tip, Work};
 use crate::platform_db::{Client, DbError, FromRow, column};
-use crate::registry::{contributor::Contributor, ensure_git_namespace};
+use crate::registry::{Registry, contributor::Contributor, ensure_git_namespace, git_namespace};
 
 /// The digest covers the exact decoded publication, including expected tip.
 /// User and Application are checked separately.
@@ -259,6 +259,54 @@ impl Editor<'_> {
             Ok(pushes)
         })
         .await
+    }
+}
+
+/// Verify that the Application's hosted repository can currently be read and
+/// that the selected commit can be packed, under the Application row lock the
+/// caller already holds. Uses only existing bounded Git workers and never
+/// creates a missing store, namespace, repository or ref.
+pub(in crate::registry) async fn verify_repository(
+    registry: &Registry,
+    contributor: &Contributor<'_, '_>,
+    commit: &str,
+) -> Result<Result<(), Problem>, DbError> {
+    let Some(namespace) = git_namespace(contributor.transaction()).await? else {
+        return Ok(Err(Problem::Busy));
+    };
+    if !registered(contributor, &namespace).await? {
+        return Ok(Err(Problem::Busy));
+    }
+    let locked = match registry
+        .git
+        .acquire(&namespace, contributor.id(), Access::Existing)
+        .await
+    {
+        Ok(locked) => locked,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let snapshot = match snapshot(contributor, locked).await? {
+        Ok(snapshot) => snapshot,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    // Check the latest push's installed pack and index before recovery can
+    // link pending files: a Version submission must refuse missing files
+    // and leave them absent, not repair the repository behind it.
+    if let Some(tip) = &snapshot.current
+        && let Some(hash) = &tip.new_pack
+        && let Err(problem) = snapshot.locked.check_installed(hash).await
+    {
+        return Ok(Err(problem));
+    }
+    // Owned: the bounded Git worker outlives this check.
+    let request = Request::Checkout(Some(commit.to_owned()));
+    match registry
+        .git
+        .perform(Work::Hosted { snapshot, request })
+        .await
+    {
+        Ok(Outcome::Checkout { .. }) => Ok(Ok(())),
+        Ok(_) | Err(_) => Ok(Err(Problem::Busy)),
     }
 }
 

@@ -32,6 +32,8 @@ words! {
     NotAContributor => "not-a-contributor",
     NoGrant => "no-grant",
     NotFound => "not-found",
+    /// No recorded hosted Git push matches a Version submission.
+    NoSource => "no-source",
     StandInSignIn => "stand-in-sign-in",
     NoSecretKey => "no-secret-key",
     SignInNotConfirmed => "sign-in-not-confirmed",

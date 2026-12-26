@@ -23,6 +23,7 @@ use crate::own_db::Migration;
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{
     ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, NewVersion, Resource,
+    VersionSource,
 };
 use crate::resource_changes::{LoginsChange, TextChange};
 use crate::resource_name::{JobName, MAX_NAMES, Names, SecretName};
@@ -131,7 +132,7 @@ impl Sends for CreateIn {
 }
 
 /// `POST /v1/applications/<name>/versions`
-pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } }, "secrets": ["<up to 32 distinct Secret names>"] (optional), "jobs": ["<up to 32 distinct Job names>"] (optional) }, "git_commit": "<40 hex characters>", "application_id": <positive integer>, "hosted_receipt": "<source receipt>" (omit both for legacy unverified source), "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
+pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } }, "secrets": ["<up to 32 distinct Secret names>"] (optional), "jobs": ["<up to 32 distinct Job names>"] (optional) }, "git_commit": "<40 hex characters>", "application_id": <positive integer> (required), "hosted_receipt": "<source receipt>" (required), "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
 
 /// The most migrations a Version holds: the whole history of an Application's
 /// migrations is sent each time. Chosen by the agent (ADR 0030): far above
@@ -220,22 +221,47 @@ struct MigrationIn {
     sql: String,
 }
 
+fn source_required() -> FormProblem {
+    FormProblem::Fixed(
+        "application_id and hosted_receipt are required, with a positive application_id and the receipt of a hosted Git push",
+    )
+}
+
 impl VersionIn {
-    /// The Version the body asks for: `git_commit` 40 hex characters, no
-    /// Storage Resource declared with the access `structure`, each of
-    /// `structures` a fingerprint of a database Resource the Version
-    /// declares, `migrations` named by 1 to 200 ASCII letters, digits, `_`
-    /// and `-`, once each, none holding a NUL, which Postgres cannot take.
-    pub(crate) fn into_new(self) -> Result<NewVersion, FormProblem> {
-        match (self.application_id, self.hosted_receipt.as_deref()) {
-            (None, None) => (),
-            (Some(id), Some(receipt)) if id > 0 && crate::hosted_git::publication_id(receipt) => (),
-            _ => {
-                return Err(FormProblem::Fixed(
-                    "Supply application_id and hosted_receipt together",
-                ));
+    /// The Version the installation's API asks for: both verified-source
+    /// fields are required. `git_commit` is 40 hex characters, no Storage
+    /// Resource is declared with the access `structure`, each of
+    /// `structures` is a fingerprint of a database Resource the Version
+    /// declares, and `migrations` are named by 1 to 200 ASCII letters,
+    /// digits, `_` and `-`, once each, none holding a NUL, which Postgres
+    /// cannot take.
+    pub(crate) fn into_new(mut self) -> Result<NewVersion, FormProblem> {
+        let source = match (self.application_id.take(), self.hosted_receipt.take()) {
+            (Some(application_id), Some(receipt))
+                if application_id > 0 && crate::hosted_git::publication_id(&receipt) =>
+            {
+                VersionSource::Hosted {
+                    application_id,
+                    receipt,
+                }
             }
+            _ => return Err(source_required()),
+        };
+        self.into_new_for(source)
+    }
+
+    /// The Version the local run asks for: a local Version has no
+    /// installation submission and no hosted source.
+    pub(crate) fn into_local(mut self) -> Result<NewVersion, FormProblem> {
+        match (self.application_id.take(), self.hosted_receipt.take()) {
+            (None, None) => self.into_new_for(VersionSource::Local),
+            _ => Err(FormProblem::Fixed(
+                "a local Version carries neither application_id nor hosted_receipt",
+            )),
         }
+    }
+
+    fn into_new_for(self, source: VersionSource) -> Result<NewVersion, FormProblem> {
         if self.git_commit.len() != 40 || !self.git_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(FormProblem::Fixed("git_commit is not 40 hex characters"));
         }
@@ -330,7 +356,7 @@ impl VersionIn {
                 jobs,
             },
             git_commit: self.git_commit,
-            hosted_receipt: self.hosted_receipt,
+            source,
             migrations,
             structures,
             static_files,
@@ -368,11 +394,12 @@ impl StaticIn {
     }
 }
 
-/// A Version as the local run reads the SDK tooling's: the same reading as
-/// `POST /v1/applications/<name>/versions`.
+/// A Version as the local run reads the SDK tooling's. A local Version has
+/// no installation submission and no hosted source; `POST
+/// /v1/applications/<name>/versions` requires verified hosted source.
 pub(crate) fn read_version(body: &[u8]) -> Result<NewVersion, ApiError> {
     ApiJson::<VersionIn>::parse(body)?
-        .into_new()
+        .into_local()
         .map_err(|problem| ApiError::Invalid {
             problem,
             form: VERSION_FORM,

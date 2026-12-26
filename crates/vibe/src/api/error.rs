@@ -611,6 +611,7 @@ impl ApiError {
         match refused {
             Sent::Sent(_) => Self::Internal,
             Sent::SourceMissing => Self::NoSource,
+            Sent::SourceUnavailable => Self::Unavailable(Unavailable::Git),
             Sent::Denied(why) => Self::denied_edit(why, Contributing::SendVersion),
             Sent::Diverged => Self::Diverged,
             Sent::MigrationTimedOut { serving } => Self::MigrationTimedOut { serving },
@@ -746,9 +747,9 @@ impl ApiError {
             | Self::NoResource
             | Self::NoGroup
             | Self::NoVersion
-            | Self::NoSource
             | Self::NoStaticFiles
             | Self::NoLimit => RefusalReason::NotFound,
+            Self::NoSource => RefusalReason::NoSource,
             Self::StandInSignIn => RefusalReason::StandInSignIn,
             Self::NoSecretKey(_) => RefusalReason::NoSecretKey,
             Self::SignInNotConfirmed => RefusalReason::SignInNotConfirmed,
