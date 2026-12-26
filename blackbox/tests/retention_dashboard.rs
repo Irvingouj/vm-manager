@@ -9,10 +9,11 @@
 //!
 //! Red now: the page has no `data-vm-retention`.
 
+use blackbox::admin;
 use blackbox::admin_pages::INSTALLATION;
 use blackbox::dashboard::{Dashboard, oidc_page, oidc_sign_in, start};
 use blackbox::people::{administrator, alice};
-use blackbox::retention::{self, assert_dashboard_retention};
+use blackbox::retention::{self, assert_dashboard_retention, assert_unknown_setter_words};
 use blackbox::sessions::{ADA, Installation, ada_administrator};
 
 #[test]
@@ -51,6 +52,29 @@ fn with_the_stand_in_the_page_shows_the_period_and_who_set_it_and_when() {
 
     let refused = Dashboard::new(&vm, &alice()).get(INSTALLATION);
     assert_ne!(refused.status, 200, "{}", refused.describe());
+}
+
+#[test]
+fn with_an_unknown_setter_the_page_shows_30_days_unknown_and_the_date_not_default() {
+    let vm = start();
+    let set = retention::set(&vm, 30);
+    let set_at = set["set_at"].as_str().unwrap_or_default().to_owned();
+    assert!(!set_at.is_empty(), "{set}");
+    let rewritten = admin::rewrite_stored_text(&vm, &administrator().id, "bad\u{7}setter");
+    assert!(
+        rewritten >= 1,
+        "the harness's own check: the setter is stored as written"
+    );
+    let vm = vm.restart();
+    let dashboard = Dashboard::new(&vm, &administrator());
+    let page = dashboard.page(INSTALLATION, 200, "the installation with an unknown setter");
+    let text = assert_dashboard_retention(&page, 30);
+    assert_unknown_setter_words(
+        &text,
+        30,
+        &set_at,
+        "the installation page with an unknown setter",
+    );
 }
 
 #[test]

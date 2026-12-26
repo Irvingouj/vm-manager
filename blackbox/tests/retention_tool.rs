@@ -15,7 +15,9 @@ use blackbox::admin;
 use blackbox::people::{administrator, alice};
 use blackbox::project::help_commands;
 use blackbox::release::read_repository_file;
-use blackbox::retention::{self, assert_says_default_and_settable, fence_after_heading};
+use blackbox::retention::{
+    self, assert_says_default_and_settable, assert_unknown_setter_words, fence_after_heading,
+};
 use blackbox::sharing::tool_json;
 use blackbox::tool::{Machine, assert_associated_data_removed, assert_delete_help, signed_in_as};
 
@@ -90,6 +92,27 @@ fn vibe_retention_prints_the_api_s_object_and_in_words_who_set_it_and_when() {
     assert!(words.contains("5"), "the number of days: {words}");
     assert!(words.contains(&administrator().id), "who set it: {words}");
     assert!(words.contains(date), "when ({set_at}): {words}");
+}
+
+#[test]
+fn with_an_unknown_setter_vibe_retention_names_unknown_the_date_and_never_default() {
+    let vm = admin::start();
+    let set = retention::set(&vm, 30);
+    let set_at = set["set_at"].as_str().unwrap_or_default().to_owned();
+    assert!(!set_at.is_empty(), "{set}");
+    let rewritten = admin::rewrite_stored_text(&vm, &administrator().id, "bad\u{7}setter");
+    assert!(
+        rewritten >= 1,
+        "the harness's own check: the setter is stored as written"
+    );
+    let vm = vm.restart();
+    let machine = signed_in_as(&vm, &alice());
+    let printed = machine.run(&["retention", "--json"]).ok_json();
+    assert_eq!(printed["days"], 30, "{printed}");
+    assert!(printed["set_by"].is_null(), "{printed}");
+    assert_eq!(printed["set_at"], set_at.as_str(), "{printed}");
+    let words = machine.run(&["retention"]).ok_text();
+    assert_unknown_setter_words(&words, 30, &set_at, "vibe retention, unknown setter");
 }
 
 #[test]

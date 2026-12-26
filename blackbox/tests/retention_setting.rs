@@ -281,11 +281,15 @@ fn the_log_says_each_change_and_nothing_when_nothing_changed() {
 }
 
 #[test]
-fn a_stored_row_whose_setter_is_no_valid_user_id_is_written_anew() {
+fn a_stored_row_whose_setter_is_no_valid_user_id_keeps_its_period_until_written_anew() {
     let vm = admin::start();
-    let first = retention::set(&vm, 6);
+    let first = retention::set(&vm, 365);
     assert_eq!(first["changed"], true, "{first}");
+    assert_eq!(first["days"], 365, "{first}");
     assert_eq!(first["set_by"], administrator().id.as_str(), "{first}");
+    let original_set_at = first["set_at"].as_str().unwrap_or_default().to_owned();
+    assert!(!original_set_at.is_empty(), "{first}");
+
     let invalid = "bad\u{7}setter";
     let rewritten = admin::rewrite_stored_text(&vm, &administrator().id, invalid);
     assert!(
@@ -293,14 +297,89 @@ fn a_stored_row_whose_setter_is_no_valid_user_id_is_written_anew() {
         "the harness's own check: the setter is stored as written"
     );
     let vm = vm.restart();
-    let again = retention::set(&vm, 6);
-    assert_eq!(again["days"], 6, "{again}");
-    assert_eq!(again["changed"], true, "{again}");
-    assert_eq!(again["set_by"], administrator().id.as_str(), "{again}");
-    assert!(again["set_at"].is_string(), "{again}");
+
     let read = retention::read(&vm, &alice());
+    assert_eq!(keys_of(&read), retention::members(), "{read}");
+    assert_eq!(
+        read["days"], 365,
+        "a valid stored days still applies: {read}"
+    );
+    assert_eq!(read["default"], 30, "{read}");
+    assert_eq!(read["least"], 1, "{read}");
+    assert_eq!(read["most"], 365, "{read}");
+    assert_eq!(
+        read["set_by"],
+        Value::Null,
+        "an invalid setter is attributed to nobody: {read}"
+    );
+    assert_eq!(
+        read["set_at"],
+        original_set_at.as_str(),
+        "the stored time stays: {read}"
+    );
+
+    // A deletion before the attribution is repaired uses the stored period.
+    let api = vm.api_as(&alice());
+    api.create_application("before-repair").expect_status(201);
+    retention::delete_with_days(&api, "before-repair", 365);
+
+    let repaired = retention::put_as(&vm, &administrator(), &json!(365));
+    repaired.expect_status(200);
+    let repaired = repaired.json();
+    assert_eq!(
+        keys_of(&repaired),
+        retention::changed_members(),
+        "{repaired}"
+    );
+    assert_eq!(repaired["changed"], true, "{repaired}");
+    assert_eq!(repaired["days"], 365, "{repaired}");
+    assert_eq!(
+        repaired["set_by"],
+        administrator().id.as_str(),
+        "{repaired}"
+    );
+    assert_recent_rfc3339(&repaired["set_at"], 300, "repaired set_at");
+    let repaired_set_at = repaired["set_at"].clone();
+
+    let read = retention::read(&vm, &alice());
+    assert_eq!(keys_of(&read), retention::members(), "{read}");
+    assert_eq!(read["days"], 365, "{read}");
     assert_eq!(read["set_by"], administrator().id.as_str(), "{read}");
-    assert_eq!(read["days"], 6, "{read}");
+    assert_eq!(read["set_at"], repaired_set_at, "{read}");
+
+    let repeated = retention::put_as(&vm, &administrator(), &json!(365));
+    repeated.expect_status(200);
+    let repeated = repeated.json();
+    assert_eq!(repeated["changed"], false, "{repeated}");
+    assert_eq!(repeated["set_by"], repaired["set_by"], "{repeated}");
+    assert_eq!(repeated["set_at"], repaired["set_at"], "{repeated}");
+}
+
+#[test]
+fn a_stored_row_of_30_days_with_an_invalid_setter_is_still_stored_not_default() {
+    let vm = admin::start();
+    let set = retention::set(&vm, 30);
+    let set_at = set["set_at"].as_str().unwrap_or_default().to_owned();
+    assert!(!set_at.is_empty(), "{set}");
+    let rewritten = admin::rewrite_stored_text(&vm, &administrator().id, "bad\u{7}setter");
+    assert!(
+        rewritten >= 1,
+        "the harness's own check: the setter is stored as written"
+    );
+    let vm = vm.restart();
+
+    let read = retention::read(&vm, &alice());
+    assert_eq!(keys_of(&read), retention::members(), "{read}");
+    assert_eq!(read["days"], 30, "{read}");
+    assert_eq!(read["default"], 30, "{read}");
+    assert_eq!(read["least"], 1, "{read}");
+    assert_eq!(read["most"], 365, "{read}");
+    assert_eq!(read["set_by"], Value::Null, "{read}");
+    assert_eq!(
+        read["set_at"],
+        set_at.as_str(),
+        "a stored row of 30 days keeps its set_at and is not the default shape: {read}"
+    );
 }
 
 #[test]

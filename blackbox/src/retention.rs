@@ -243,6 +243,34 @@ pub fn assert_says_default_and_settable(text: &str, context: &str, keep_delete_w
     }
 }
 
+/// Fails unless words about a stored row whose setter is unknown show the
+/// number of days, name the setter `unknown`, include the date of `set_at`,
+/// and never call the period the default.
+pub fn assert_unknown_setter_words(text: &str, days: u64, set_at: &str, context: &str) {
+    let words = crate::project::squashed(text).to_lowercase();
+    let date = set_at.get(..10).unwrap_or_default();
+    assert!(
+        !date.is_empty(),
+        "{context}: expected an RFC 3339 stored set_at, got {set_at:?}"
+    );
+    assert!(
+        words.contains(&days.to_string()),
+        "{context}: expected the number of days ({days}) in:\n{text}"
+    );
+    assert!(
+        words.contains("unknown"),
+        "{context}: expected the setter to be named `unknown` in:\n{text}"
+    );
+    assert!(
+        words.contains(date),
+        "{context}: expected the date {date} of set_at {set_at:?} in:\n{text}"
+    );
+    assert!(
+        !words.contains("default"),
+        "{context}: a stored row never says it is the default in:\n{text}"
+    );
+}
+
 /// The text of the first fenced block after `heading` in a Markdown page.
 pub fn fence_after_heading<'a>(page: &'a str, heading: &str, context: &str) -> &'a str {
     let (_, after_heading) = page
