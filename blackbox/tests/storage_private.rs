@@ -915,6 +915,7 @@ fn empty_substituted_root_at_the_same_path_is_not_adopted_and_runtime_restore_wo
     let Storage { vm, place } = s;
     let moved = place.base.join("original-root-substituted");
     let stopped = kill(vm);
+    admin::set_expiry_in_past(&sql, APP, 1);
     std::fs::rename(&root, &moved).unwrap();
     std::fs::create_dir(&root).unwrap();
     let vm = stopped.start();
@@ -996,6 +997,7 @@ fn a_different_storage_root_path_is_not_adopted_while_the_original_root_is_bound
     let wrong = place.base.join("different-empty-root");
     std::fs::create_dir(&wrong).unwrap();
     let stopped = kill(vm);
+    admin::set_expiry_in_past(&sql, APP, 1);
     let vm = stopped.start_with_root(Some(&wrong));
     let s = Storage { vm, place };
     let empty = tree(&wrong);
