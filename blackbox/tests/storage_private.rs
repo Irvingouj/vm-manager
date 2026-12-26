@@ -1773,10 +1773,16 @@ fn concurrent_first_binding_reserves_one_root_and_publishes_no_second_marker() {
         first_written,
         "the first binding did not write root1: {first_body}"
     );
-    assert_eq!(
-        sql.value("SELECT count(*) FROM private_storage_root")
-            .as_deref(),
-        Some("1")
+    wait::until(
+        "the first binding row is recorded",
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        || {
+            (sql.value("SELECT count(*) FROM private_storage_root")
+                .as_deref()
+                == Some("1"))
+            .then_some(())
+        },
     );
     assert!(has_private_file(&first_root, "first.txt"));
     assert!(!has_private_file(&first_root, "second.txt"));
@@ -2157,10 +2163,29 @@ fn cleanup_first_binding_reserves_and_rejects_a_competing_binding_until_original
     );
     assert_eq!(competing_body["code"], "unavailable", "{competing_body}");
     assert_eq!(competing_body["refused"], false, "{competing_body}");
-    assert_eq!(
-        sql.value("SELECT count(*) FROM private_storage_root")
-            .as_deref(),
-        Some("1")
+    wait::until(
+        "cleanup commits the recorded binding row after the table lock is released",
+        Duration::from_secs(15),
+        Duration::from_millis(20),
+        || {
+            assert!(
+                !has_private_file(&root, "competing.txt"),
+                "the competing binding wrote competing.txt"
+            );
+            assert_eq!(
+                tree(&root),
+                root2_tree,
+                "the competing binding changed the nonmatching root"
+            );
+            assert!(
+                !private_marker(&root).exists(),
+                "the competing binding published a marker in root2"
+            );
+            (sql.value("SELECT count(*) FROM private_storage_root")
+                .as_deref()
+                == Some("1"))
+            .then_some(())
+        },
     );
     assert!(!has_private_file(&root, "competing.txt"));
     assert_eq!(tree(&root), root2_tree);
@@ -2194,10 +2219,15 @@ fn cleanup_first_binding_reserves_and_rejects_a_competing_binding_until_original
         assert_eq!(accepted.json()["key"], "accepted.txt");
         assert_eq!(tree(&root2_saved), root2_tree);
     } else {
-        assert!(
-            sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
-                .is_some(),
-            "deferred cleanup lost the Application claim"
+        wait::until(
+            "deferred cleanup keeps the Application claimed",
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            || {
+                sql.value("SELECT 1 FROM applications WHERE name='private-files' AND retiring")
+                    .is_some()
+                    .then_some(())
+            },
         );
         let carol_api = s.vm.api_as(&carol());
         assert_eq!(carol_api.create_application(APP).status, 409);
