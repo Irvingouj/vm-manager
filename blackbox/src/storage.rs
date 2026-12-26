@@ -983,6 +983,32 @@ pub fn place(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
 }
 
+/// The reserved directory beneath a storage root that holds private
+/// namespaces (CONTRACT.md, "Private files").
+pub fn private_root(root: &Path) -> PathBuf {
+    root.join(".vibe-staging").join("private-v1")
+}
+
+/// The directory of an Application private namespace preserved from
+/// before step 29, named by the Application name as the old layout did.
+/// Old User-scoped files before #198 live beside these in the same
+/// reserved subtree and are never erased by an upgrade, expiry or reuse.
+pub fn legacy_private_application(root: &Path, application: &str) -> PathBuf {
+    let mut input = b"application\0".to_vec();
+    input.extend_from_slice(application.as_bytes());
+    private_root(root).join(crate::body::sha256_hex(&input))
+}
+
+/// The old User-scoped directory of `application` and `user` before
+/// #198; it is never erased or exposed by the platform.
+pub fn legacy_private_user(root: &Path, application: &str, user: &str) -> PathBuf {
+    let mut input = b"user\0".to_vec();
+    input.extend_from_slice(application.as_bytes());
+    input.push(0);
+    input.extend_from_slice(user.as_bytes());
+    private_root(root).join(crate::body::sha256_hex(&input))
+}
+
 /// Every entry under `dir`, not following links, as `<relative path>` plus
 /// `/` for a folder, ` -> <target>` for a link, ` |` for a FIFO, sorted;
 /// with each file's size and an empty list when `dir` is not there.

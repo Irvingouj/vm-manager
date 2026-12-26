@@ -130,7 +130,7 @@ fn accelerate_expiry(sql: &Sql, app: &str) -> String {
     .unwrap()
 }
 
-fn check_reuse(t: &Txs, db: &OwnDatabase, id: &str, old_rows: i64, cancelled: &Value) {
+fn check_reuse(t: &Txs, db: &OwnDatabase, id: &str, cancelled: &Value) {
     let app = &db.application;
     let sql = platform_sql(db);
     let name = literal(app);
@@ -155,9 +155,22 @@ fn check_reuse(t: &Txs, db: &OwnDatabase, id: &str, old_rows: i64, cancelled: &V
     install(t.vm(), app, &[]);
     check_generation(t, app, "new-marker");
     let retired = format!(":{id}:{app}");
-    assert_eq!(count_with(&sql, &retired, "h.table_name='stash'"), old_rows);
-    assert_eq!(count_with(&sql, &retired, "h.new->>'v'='old-marker'"), 1);
+    assert_eq!(
+        count_with(&sql, &retired, "true"),
+        0,
+        "the expired Change history was quarantined instead of deleted"
+    );
+    assert_eq!(
+        count_with(&sql, app, "h.new->>'v'='old-marker'"),
+        0,
+        "old Change history survived into the replacement"
+    );
     assert_eq!(count_with(&sql, app, "h.new->>'v'='new-marker'"), 1);
+    assert_eq!(
+        sql.value("SELECT count(*) FROM change_history WHERE application LIKE ':%'")
+            .as_deref(),
+        Some("0")
+    );
     assert!(t.log().contains(cancelled));
 }
 
@@ -230,7 +243,7 @@ fn delete_under_lock(lock: Sql, table: &str, bound: Duration, t: &Txs) {
     assert!(sql.value(&retiring).is_some());
     lock.batch("ROLLBACK");
     drop(lock);
-    check_reuse(t, &t.own, &id, 1, &cancelled);
+    check_reuse(t, &t.own, &id, &cancelled);
 }
 
 #[test]
@@ -307,5 +320,5 @@ fn deletion_interrupts_history_waiting_for_an_operation_place() {
     });
     assert_eq!(count_with(&lock, app, "h.table_name='stash'"), 2);
     let id = accelerate_expiry(&lock, app);
-    check_reuse(t, &db, &id, 2, &cancelled);
+    check_reuse(t, &db, &id, &cancelled);
 }

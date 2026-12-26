@@ -4,10 +4,11 @@ import manifest from "../manifest.ts";
 export default defineApp(manifest, {
   async fetch(request, ctx) {
     const app: Storage = ctx.app().ownStorage();
-    const user: Storage = ctx.user().ownStorage();
-    await user.put("copy", request.body);
+    await app.put("copy", request.body);
     await app.delete("copy");
-    // @expect TS2554 Expected 0 arguments
+    // @expect TS2339 Property 'ownStorage' does not exist on type
+    ctx.user().ownStorage();
+    // @expect TS2339 Property 'ownStorage' does not exist on type
     ctx.user().ownStorage("another-user");
     // @expect TS2554 Expected 0 arguments
     ctx.app().ownStorage("marketing");

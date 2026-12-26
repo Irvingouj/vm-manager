@@ -17,7 +17,7 @@ use blackbox::project::help_commands;
 use blackbox::release::read_repository_file;
 use blackbox::retention::{self, assert_says_default_and_settable, fence_after_heading};
 use blackbox::sharing::tool_json;
-use blackbox::tool::{Machine, assert_delete_help, signed_in_as};
+use blackbox::tool::{Machine, assert_associated_data_removed, assert_delete_help, signed_in_as};
 
 #[test]
 fn the_help_names_retention_and_its_commands_have_json() {
@@ -210,10 +210,12 @@ fn delete_help_confirmation_and_restore_help_say_30_days_by_default_and_settable
     assert_says_default_and_settable(&delete_help, "vibe delete --help", true);
     let missing = machine.run(&["delete", "board"]).text_error(3);
     assert_says_default_and_settable(&missing, "delete without confirmation", false);
+    assert_associated_data_removed(&missing, "delete without confirmation");
     let wrong = machine
         .run(&["delete", "--json", "board", "--confirm", "other"])
         .json_error(3, "confirmation-required");
     assert_says_default_and_settable(&wrong, "delete confirmation-required message", false);
+    assert_associated_data_removed(&wrong, "delete confirmation-required message");
     let restore_help = machine.run(&["admin", "restore", "--help"]).ok_text();
     assert_says_default_and_settable(&restore_help, "vibe admin restore --help", false);
 }
@@ -223,6 +225,7 @@ fn the_commands_page_release_notes_and_deploy_readme_say_the_same() {
     let page = read_repository_file("site/content/commands.md");
     let delete = fence_after_heading(&page, "### `vibe delete`", "site/content/commands.md");
     assert_says_default_and_settable(delete, "site/content/commands.md delete entry", true);
+    assert_associated_data_removed(delete, "site/content/commands.md delete entry");
     let restore = fence_after_heading(
         &page,
         "### `vibe admin restore`",
@@ -231,6 +234,8 @@ fn the_commands_page_release_notes_and_deploy_readme_say_the_same() {
     assert_says_default_and_settable(restore, "site/content/commands.md restore entry", false);
     let notes = read_repository_file("docs/releases/next.md");
     assert_says_default_and_settable(&notes, "docs/releases/next.md", false);
+    assert_associated_data_removed(&notes, "docs/releases/next.md");
     let readme = read_repository_file("deploy/README.md");
     assert_says_default_and_settable(&readme, "deploy/README.md", false);
+    assert_associated_data_removed(&readme, "deploy/README.md");
 }

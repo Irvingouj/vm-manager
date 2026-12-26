@@ -121,6 +121,10 @@ enum Failure {
 fn reuse(failure: Failure) {
     let vm = admin::start_with_board();
     let sql = platform_sql(&vm);
+    let old_id = sql
+        .value("SELECT id FROM applications WHERE name='board'")
+        .unwrap();
+    let retired = format!(":{old_id}:board");
     let owner = vm.api_as(&alice());
     let cursor = kept(&vm, "one");
     let old = kept(&vm, "one");
@@ -141,6 +145,22 @@ fn reuse(failure: Failure) {
     };
     expire_board(&vm, &sql);
     owner.create_with_bundle(APP, &marked_bundle("replacement"));
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM applications WHERE id={old_id} OR name='{retired}'"
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Application row or a quarantined copy remains"
+    );
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT count(*) FROM log_entries WHERE application_id={old_id}"
+        ))
+        .as_deref(),
+        Some("0"),
+        "the expired Application's Logs remain"
+    );
     let first = match pending {
         Some(writer) => release_after_request(&vm, &sql, writer, "replacement"),
         None => kept(&vm, "replacement"),
