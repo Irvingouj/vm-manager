@@ -3326,40 +3326,61 @@ A second kind of Resource: a named place of files (ADR 0019). A Platform adminis
 
 This section builds on "Serving", "The platform's API", "Resources and Grants", "Who is allowed", "The Operation log", "The SDK", "The tool", "Pulling a Resource's structure", "A project", "Deploying", the two sections of the local loop, "The Dashboard", "What Platform administrators see and stop" and "Installing".
 
-### Private files (Application and User Storage, #178)
+### Private files (Application Storage, #178, #198)
 
-The product owner chose both scopes. As with `ownDb()`, the SDK exposes
-`ctx.app().ownStorage()` and `ctx.user().ownStorage()` without arguments.
-Both return the writable Storage interface (`put`, `head`, `get`, `serve`,
-`list`, `delete`) described below. No Manifest Resource, pull, registration
-or Grant is needed. Existing shared calls and their refusals do not change.
+The product owner chose the Application scope; on 2026-12-25 (#198) the
+product owner superseded the User scope and removed built-in User-owned
+Storage. As with `ownDb()`, the SDK exposes `ctx.app().ownStorage()`
+without arguments, returning the writable Storage interface (`put`, `head`,
+`get`, `serve`, `list`, `delete`) described below. `ctx.user()` has no
+`ownStorage()`. No Manifest Resource, pull, registration or Grant is needed.
+Existing shared calls and their refusals do not change; `ctx.user().storage(name)`
+still reaches shared Storage Resources.
 
 - Application files belong to one Application across Versions. Its code
-  decides which Users may use them. User files belong to the pair of that
-  Application and the current User, not their session or Group. The host
-  selects both identities from the live request or authorized Job, never
-  from a guest-supplied owner, path or Resource. An Application handle
-  cannot enumerate or address the User namespaces. There is no fallback.
-  The same key in two scopes, two Applications, two Users and a shared
-  Resource is independent. List cursors are bound to the namespace.
+  decides which Users may use them. The host selects the Application from
+  the live request or authorized Job, never from a guest-supplied owner,
+  path or Resource. On the raw host interface `own: true` requires
+  `as: "application"`; `own: true` with `as: "user"` or without `as` is
+  `malformed` and touches no file. The same key in two Applications and a
+  shared Resource is independent. List cursors are bound to the namespace.
 - Reuse the streaming, key, metadata, conditional and ranged read rules,
   atomic replacement, file and operation limits, cancellations and disk
-  quota errors below. Account for all scopes on the configured filesystem;
-  the 5 GiB bound is per file, not a reservation or a separate disk per User.
-  Write the usual Operation log entry before file access, with the actual
-  User, Application, `actor` (`application` or `user`), `storage.*` operation,
-  null Resource and `own_database` false. No file contents or host paths.
-- Provision private namespaces automatically inside a reserved subtree of
-  the storage root, outside all registrable directories. No links, traversal
-  or collisions with existing Resources. An absent or unusable installation
-  root fails the file call (`unavailable`), never silently switches
-  to shared Storage or affects unrelated calls. Local runs need no pulls
-  and use only project-local state. Do not register private files as Resources.
+  quota errors below. Account for the Application private namespace and
+  shared Resources on the configured filesystem; the 5 GiB bound is per
+  file, not a reservation or a separate disk per namespace. Write the usual
+  Operation log entry before file access, with the actual User, Application,
+  `actor` `application`, `storage.*` operation, null Resource and
+  `own_database` false. No file contents or host paths.
+- Provision the private namespace automatically inside a reserved subtree
+  of the storage root, outside all registrable directories. No links,
+  traversal or collisions with existing Resources. An absent or unusable
+  installation root fails the file call (`unavailable`), never silently
+  switches to shared Storage or affects unrelated calls. Local runs need no
+  pulls and use only project-local state. Do not register private files as
+  Resources.
 - A delete removes only that key in that namespace. Disabling, deploying,
-  going back and restarting do not delete files. Local reset clears the
-  project's private files along with local data, never installed data.
-  Back up and restore the whole storage root, including hidden entries and
-  extended attributes, together with the databases and installation key.
+  going back and restarting do not delete files. Restoring a deleted
+  Application within its retention period keeps its Application private
+  files. At expiry cleanup permanently deletes the Application's private
+  files, under its current id-based namespace or its legacy name-based one.
+  It does not follow links out of the namespace and never touches another
+  Application, a shared Resource, or files already isolated under another
+  name. A failed or interrupted file removal keeps the Application claimed,
+  its name reserved, and is retried. The name is released only after its
+  Application private files are gone. A replacement gets a fresh namespace.
+  Local reset clears the project's private files along with local data,
+  never installed data. Back up and restore the whole storage root,
+  including hidden entries and extended attributes, together with the
+  databases and installation key.
+- **Existing User-scoped files are not erased.** Files written in the old
+  User private scope before #198 stay on disk in their old reserved
+  directories. Upgrading, expiring an Application, or reusing its name with
+  the same User never deletes or exposes them through the SDK, API or raw
+  host interface. An operator may remove them separately after confirming
+  they are not needed. Existing Application-scoped files, including legacy
+  name-based namespaces for Applications from before step 29, remain
+  usable by their Application until expiry.
 
 ### The storage root
 
@@ -3561,7 +3582,7 @@ A key is taken when every one of these holds; otherwise the operation fails `{ e
 Five operations. Each takes exactly one target and optionally `as`, as `query` does ("Operations on the own database"):
 
 - `resource` (the Resource's name) for shared Storage: `as: "application"` is refused `not-own-database`.
-- `own: true` for private files: `as: "user"` (the default) selects the current User's namespace in this Application; `as: "application"` selects this Application's files.
+- `own: true` for private files requires `as: "application"` and selects this Application's private files. `as: "user"` (also the default when `as` is absent) with `own: true`, for User-owned private Storage, is `malformed` and touches no file.
 - Both targets, neither, an `own` other than `true`, or any argument the operation does not take (including an owner id) are `malformed`. A shared SDK call with a missing name never becomes a private call.
 
 ```js
@@ -6600,10 +6621,12 @@ address from service immediately (ADR 0016) leaves the name reserved.
   period ends (30 days by default; a Platform administrator can set another
   period for future deletions), that restoration is unavailable through
   MCP, and that after the retention period cleanup permanently removes the
-  own database, Versions, static files and staged pieces, and the local
-  hosted Git repository and its push records, including platform records of
-  external Git pushes. External Git repositories themselves are untouched.
-  Backups may still contain copies made before removal.
+  own database, Application private Storage, Secrets, Jobs and their
+  history, Application Logs, Change history, Versions, static files and
+  staged pieces, permissions, and the local hosted Git repository and its
+  push records, including platform records of external Git pushes. External
+  Git repositories themselves are untouched. Backups may still contain
+  copies made before removal.
 - `POST /v1/applications/<name>/delete` takes `{"confirm":"<name>"}`.
   Check Contributor standing, including current Group membership, before
   revealing confirmation errors and again under the write lock. Administrator
@@ -6623,18 +6646,21 @@ address from service immediately (ADR 0016) leaves the name reserved.
   revive it. Creation still gives `409 name-taken`. Restore before the
   stored deadline preserves the previous disabled state, serving and older
   Versions including Git commits and static files, own database and Change
-  history, Contributors, sharing and private files. Current permissions
-  still apply. Hosted repositories belong to Git hosting (#52).
+  history, Contributors, sharing and Application private files. Current
+  permissions still apply. Hosted repositories belong to Git hosting (#52).
 - The default retention period is 30 days; a Platform administrator can set
   another period for future deletions (below). Each deletion stores its own
   deadline, and changing the period never moves an existing deadline.
   Preserve Secrets during retention. Cancel unfinished Jobs without replay
-  on restore. Private Storage stays on disk, isolated from replacement
-  Applications even for the same User and for files written before this
-  upgrade.
+  on restore. Application private Storage stays on disk, isolated from
+  replacement Applications and from files written before this upgrade;
+  existing User-scoped files from before #198 also stay on disk, unreachable
+  and not erased by deletion, expiry or reuse (ADR 0046).
 - The deadline survives a restart. Once reached, restore is forbidden
   even if cleanup is delayed. Retry interrupted cleanup in bounded work,
-  releasing the name only after the own database and Versions are gone.
+  releasing the name only after the own database, Versions, Application
+  private Storage and the Application's other associated data are gone
+  (below, #198).
   Before releasing the name of an expired Application, cleanup removes
   its `static_file_pieces` and `static_files` rows in bounded batches.
   This happens only after every Version of that retiring Application, and
@@ -6645,8 +6671,8 @@ address from service immediately (ADR 0016) leaves the name reserved.
   and is retried. Cleanup removes only rows belonging to that retiring
   Application and never touches another Application or rows already under
   a quarantined `:<id>:<name>` name.
-  A replacement starts empty, with no inherited access, data, private
-  files in either scope, Secrets, Jobs or sessions. Keep Operation log
+  A replacement starts empty, with no inherited access, data, Application
+  private files, Secrets, Jobs or sessions. Keep Operation log
   entries readable by administrators across deletion, expiry and reuse.
   Reusing the same Application name and Version number in a running
   installation must execute only the replacement's bundle, including
@@ -6679,9 +6705,9 @@ address from service immediately (ADR 0016) leaves the name reserved.
   work on the replacement. The original owner cannot manage that Job
   through the reused name. New Jobs with the same declaration can run.
   Reusing a Secret name and target host requires a new binding before
-  an authenticated call can reach that host. Private Storage list cursors
-  from either scope cannot continue a listing on the replacement, even
-  for the same User and prefix.
+  an authenticated call can reach that host. A private Storage list cursor
+  cannot continue a listing on the replacement, even for the same User and
+  prefix.
   Shared Resources and external repositories are outside the cleanup.
 - The MCP tool `vibe_delete` requires the same explicit confirmation on
   each call. Missing or different names are refused. A successful call
@@ -6712,16 +6738,67 @@ address from service immediately (ADR 0016) leaves the name reserved.
 - Deletion cancels an in-flight `history` read while it waits for
   shipment, waits for an operation place or reads Change history. Finish
   its original Operation log entry without returning changes. Expiry
-  and reuse of the name must leave the old history isolated, the old
-  database removed and the replacement able to read its own changes.
+  deletes the old history, removes the old database, and leaves the
+  replacement able to read only its own changes.
 - Before dropping a provisioned own database, finish shipping committed
   `vm.outbox` changes, including writes still in flight at expiry. Use
   bounded batches and the immutable Application id. A failed shipment
   leaves its unsent changes in the own database, the name reserved and
   restoration forbidden. Retrying a committed batch after interruption
-  must leave one copy of each change. Quarantine the shipped rows with
-  the same expired id; a replacement has none of them. Resume cleanup
-  when the database was dropped but the reply was lost.
+  must leave one copy of each change before cleanup deletes it. After the
+  own database is gone, cleanup deletes all Change history rows of the
+  retiring Application in bounded batches; no quarantined copy and no row
+  for the replacement remains. Resume cleanup when the database was
+  dropped but the reply was lost.
+
+### Associated data at expiry (#198)
+
+The product owner confirmed on 2026-12-25 (#198; ADR 0050) that once the
+retention period ends, the Application's associated data is permanently
+deleted, not kept hidden under a quarantined name. The Operation log keeps
+its independent audit retention policy, shared Resources are untouched,
+external Git repositories are untouched, and existing User-scoped files
+from before #198 remain on disk untouched and unreachable (ADR 0046).
+
+- On expiry, after cleanup claims the Application, it permanently deletes:
+  its own database, its Application private Storage files (current
+  id-based namespace and legacy name-based namespace), its Application
+  Secrets, all its Jobs and their history, its Application Logs, its Change
+  history, its Versions, its static files and staged pieces, its
+  platform-hosted Git repository and push records and platform records of
+  its external Git pushes, its Contributors and sharing entries, its
+  Application usage, and its Application session and one-time-code rows.
+  The `applications` row itself is removed only after the rest is gone.
+- **No quarantined row for this Application remains.** Cleanup does not
+  rename these rows to `:<id>:<name>`. Already-quarantined rows that belong
+  to some earlier isolated record are not a retiring Application and are
+  left untouched; production retention cleanup no longer creates new ones.
+- Rows are deleted in bounded batches and committed separately. A failed or
+  interrupted batch keeps the Application claimed, its name reserved, and
+  is retried. Each step is safe to repeat after a restart or a lost reply.
+  The name is released only after all associated rows and files are gone.
+- Application private Storage is deleted without following links out of the
+  private namespace. A failed or interrupted Storage removal keeps the name
+  reserved and is retried; no other Application, shared Resource, or old
+  User-scoped files are touched. A replacement Application gets a fresh
+  namespace and no old files.
+- Secrets, Jobs, Logs, Change history, permissions, usage and sessions are
+  gone for a replacement after cleanup, including when the name is reused
+  in the same running installation; no old Secret binding, Job lease or
+  retry deadline, log entry, change, permission, usage count or session
+  applies to the replacement. The Operation log entries of the deleted
+  Application remain readable by Platform administrators across deletion,
+  expiry and reuse.
+- The shared delete help and `confirmation-required` refusal, the command
+  page (`site/content/commands.md`), the release notes
+  (`docs/releases/next.md`) and `deploy/README.md` say that cleanup after
+  the retention period permanently removes these associated data, including
+  Application private Storage, Secrets, Jobs and history, Logs, Change
+  history and permissions, not only the own database and Versions. The
+  Builder reference (`crates/vibe/src/tool/storage.md`), template AGENTS.md
+  and deployment guide say Application private Storage uses
+  `ctx.app().ownStorage()` only; there is no `ctx.user().ownStorage()` and
+  files shared across Applications use a Storage Resource.
 
 ### The retention period setting (#199)
 
