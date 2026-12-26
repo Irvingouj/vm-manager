@@ -414,8 +414,7 @@ async fn drain_pending_key_rotations(
                   LIMIT $1",
                 &[&ROTATION_AUDIT_BATCH],
             )
-            .await
-            .map_err(DbError::from)?;
+            .await?;
         for row in &rows {
             let PendingRotation {
                 generation,
@@ -434,8 +433,7 @@ async fn drain_pending_key_rotations(
                     "UPDATE vm.key_rotations SET emitted = true WHERE generation = $1",
                     &[&generation],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
         }
         if usize::try_from(ROTATION_AUDIT_BATCH).ok() != Some(rows.len()) {
             return Ok(AuditMore::Done);

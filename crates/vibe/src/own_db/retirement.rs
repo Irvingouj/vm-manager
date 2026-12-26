@@ -269,20 +269,19 @@ impl OwnDatabases {
             )
             .await?;
         // Once the fence commits, recheck backends and prepared transactions.
-        // Read the outbox and pending rotation audits in a *fresh* snapshot
-        // after the last writer exited: a late committed rotation must be
-        // reported before the database is dropped. A crash here is recovered
-        // by admit_installer on the next turn.
+        // Read the outbox and whether pending rotation audits remain in a
+        // *fresh* snapshot after the last writer exited: a late committed
+        // rotation must be reported before the database is dropped. The
+        // bounded drain already ran above; only its leftover is checked here
+        // so this turn keeps to its batch bound and a retry drains it. A
+        // crash here is recovered by admit_installer on the next turn.
         if !alone(client).await? {
             return Ok(false);
         }
         let outbox_pending =
             database.has_outbox(client).await? && relay::read_mark(client).await?.is_some();
-        let rotations_more = matches!(
-            drain_rotations(application, &database, client).await?,
-            AuditMore::More
-        );
-        if outbox_pending || rotations_more {
+        let rotations_pending = has_pending_rotations(&database, client).await?;
+        if outbox_pending || rotations_pending {
             return Ok(false);
         }
         drop(target);
@@ -463,6 +462,22 @@ async fn drain_rotations(
         return Ok(AuditMore::Done);
     }
     drain_pending_key_rotations(application, client).await
+}
+
+/// Whether an unemitted rotation audit remains, without draining or logging.
+/// An earlier form has none; a partial database without the table has none;
+/// a ready form with rotation support fails closed when its table is missing.
+async fn has_pending_rotations(database: &Database, client: &Client) -> Result<bool, DbError> {
+    if !database.has_key_rotations(client).await? {
+        return Ok(false);
+    }
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM vm.key_rotations WHERE NOT emitted) AS pending",
+            &[],
+        )
+        .await?;
+    column(&row, "pending")
 }
 
 async fn alone(client: &Client) -> Result<bool, DbError> {
