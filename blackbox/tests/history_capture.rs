@@ -563,6 +563,54 @@ END $$;"#;
 }
 
 #[test]
+fn dynamic_attach_of_a_populated_table_hidden_by_forced_row_security_is_refused() {
+    let own = Own::start();
+    let mut sent = partitions();
+    let db = own.install(APP, &sent);
+    send_later_ok(
+        &own,
+        &mut sent,
+        &[Migration::new(
+            "0001_incoming",
+            &[
+                "CREATE TABLE incoming (id int PRIMARY KEY, v int);",
+                "INSERT INTO incoming VALUES (21, 8);",
+                "ALTER TABLE incoming ENABLE ROW LEVEL SECURITY;",
+                "ALTER TABLE incoming FORCE ROW LEVEL SECURITY;",
+            ],
+        )],
+    );
+    let migration = "0002_dynamic_attach_rls";
+    let statement = r#"DO $$ BEGIN
+  EXECUTE 'ALTER TABLE parts ATTACH PARTITION incoming FOR VALUES FROM (20) TO (30)';
+END $$;"#;
+    assert_partition_capture_refused(
+        &own,
+        &db,
+        &mut sent,
+        migration,
+        &[Migration::new(migration, &[statement])],
+        "line 1",
+        "public.incoming",
+        "dynamic ATTACH of a populated table hidden by forced row security",
+    );
+    assert_eq!(
+        db.superuser()
+            .value(
+                "SELECT relispartition::text FROM pg_class WHERE oid = 'public.incoming'::regclass"
+            )
+            .as_deref(),
+        Some("false"),
+        "expected incoming to remain an ordinary table"
+    );
+    assert_eq!(
+        db.column("SELECT count(*)::text FROM incoming"),
+        vec!["1".to_owned()],
+        "expected incoming's row kept"
+    );
+}
+
+#[test]
 fn dynamic_attach_of_an_empty_table_is_allowed_and_the_next_statement_is_captured() {
     let own = Own::start();
     let mut sent = partitions();
