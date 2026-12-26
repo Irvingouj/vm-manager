@@ -78,6 +78,13 @@ pub const FORM_SEVEN: Earlier = Earlier {
     package: "vibe",
 };
 
+/// Form 9: an earlier program whose ready databases are brought to the
+/// current form (form 10). It has no key generations or retired-key history.
+pub const FORM_NINE: Earlier = Earlier {
+    commit: "eef9e91d612ac83c07ff26d7fe7b16fd0fb0d778",
+    package: "vibe",
+};
+
 /// The own database form this program brings a ready database to.
 pub const CURRENT_FORM: i32 = 10;
 

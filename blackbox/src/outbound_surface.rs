@@ -260,6 +260,7 @@ pub struct DbProxy {
 #[derive(Default)]
 struct ProxyState {
     needle: std::sync::Mutex<Option<Vec<u8>>>,
+    drop_answer_needle: std::sync::Mutex<Option<Vec<u8>>>,
     hold_cancel: std::sync::atomic::AtomicBool,
     cancel_forwarded: std::sync::atomic::AtomicBool,
     first_bytes: std::sync::Mutex<Vec<String>>,
@@ -267,6 +268,7 @@ struct ProxyState {
     released: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
+    answers_dropped: std::sync::atomic::AtomicUsize,
 }
 
 impl DbProxy {
@@ -311,6 +313,26 @@ impl DbProxy {
         if let Ok(mut slot) = self.state.needle.lock() {
             *slot = Some(needle.as_bytes().to_vec());
         }
+    }
+
+    /// Loses the answer of the first transaction whose statement text holds
+    /// `needle`: the statement reaches Postgres, and once PostgreSQL's
+    /// ReadyForQuery says the transaction committed, the answer is dropped
+    /// and both ends of the connection are closed. A statement inside an
+    /// explicit transaction gets its answer; the transaction's COMMIT answer
+    /// is the one dropped. Later connections pass untouched.
+    pub fn drop_answer_after_commit(&self, needle: &str) {
+        if let Ok(mut slot) = self.state.drop_answer_needle.lock() {
+            *slot = Some(needle.as_bytes().to_vec());
+        }
+    }
+
+    /// How many connections the proxy has dropped the answer of after a
+    /// committed transaction.
+    pub fn dropped_answers(&self) -> usize {
+        self.state
+            .answers_dropped
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Hold the first Postgres CancelRequest on a new connection. Only
@@ -425,6 +447,50 @@ fn forward_startup(
     Ok(Startup::Cancel)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DropAnswerPhase {
+    #[default]
+    Inactive,
+    Buffering,
+    Forwarding,
+    Dropping,
+}
+
+#[derive(Default)]
+struct DropAnswerControl {
+    phase: std::sync::Mutex<DropAnswerPhase>,
+}
+
+fn phase_of(control: &DropAnswerControl) -> DropAnswerPhase {
+    control.phase.lock().map(|p| *p).unwrap_or_default()
+}
+
+fn set_phase(control: &DropAnswerControl, phase: DropAnswerPhase) {
+    if let Ok(mut slot) = control.phase.lock() {
+        *slot = phase;
+    }
+}
+
+fn take_drop_answer_needle(state: &ProxyState, bytes: &[u8]) -> bool {
+    let Ok(mut slot) = state.drop_answer_needle.lock() else {
+        return false;
+    };
+    let found = slot
+        .as_ref()
+        .is_some_and(|n| !n.is_empty() && bytes.windows(n.len()).any(|w| w == n.as_slice()));
+    if found {
+        *slot = None;
+    }
+    found
+}
+
+fn contains_ignore_ascii_case(bytes: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn proxy_pair(
     client: std::net::TcpStream,
     server: std::net::TcpStream,
@@ -438,11 +504,88 @@ fn proxy_pair(
         return;
     };
     let (mut server_in, mut client_out) = (server, client);
-    // Server to client: plain.
+    let control = Arc::new(DropAnswerControl::default());
+    // Server to client: plain, except while a deliberately lost answer is
+    // buffered until PostgreSQL says its transaction committed.
+    let server_state = Arc::clone(state);
+    let server_control = Arc::clone(&control);
     thread::spawn(move || {
         let mut chunk = [0_u8; 16 * 1024];
-        while let Ok(n) = server_in.read(&mut chunk) {
-            if n == 0 || client_out.write_all(&chunk[..n]).is_err() {
+        let mut buffered = Vec::new();
+        loop {
+            let Ok(n) = server_in.read(&mut chunk) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let phase = phase_of(&server_control);
+            if phase == DropAnswerPhase::Buffering || phase == DropAnswerPhase::Dropping {
+                buffered.extend_from_slice(&chunk[..n]);
+                let mut cursor = 0_usize;
+                let mut ready = None;
+                let mut command_complete = false;
+                while let Some(header) = buffered.get(cursor..cursor + 5) {
+                    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+                    let Ok(len) = usize::try_from(len) else {
+                        break;
+                    };
+                    let Some(total) = len.checked_add(1) else {
+                        break;
+                    };
+                    if total < 5 || buffered.len() - cursor < total {
+                        break;
+                    }
+                    if buffered[cursor] == b'C' {
+                        command_complete = true;
+                    }
+                    if buffered[cursor] == b'Z' {
+                        ready = Some(buffered.get(cursor + 5).copied().unwrap_or(b'?'));
+                        break;
+                    }
+                    cursor += total;
+                }
+                let Some(status) = ready else {
+                    continue;
+                };
+                match phase {
+                    DropAnswerPhase::Dropping => {
+                        server_state.answers_dropped.fetch_add(1, SeqCst);
+                        drop(server_in.shutdown(Shutdown::Both));
+                        drop(client_out.shutdown(Shutdown::Both));
+                        return;
+                    }
+                    DropAnswerPhase::Buffering if status == b'T' => {
+                        let forwarded = client_out.write_all(&buffered);
+                        buffered.clear();
+                        if forwarded.is_err() {
+                            break;
+                        }
+                        set_phase(&server_control, DropAnswerPhase::Forwarding);
+                        continue;
+                    }
+                    DropAnswerPhase::Buffering if status == b'I' && command_complete => {
+                        server_state.answers_dropped.fetch_add(1, SeqCst);
+                        drop(server_in.shutdown(Shutdown::Both));
+                        drop(client_out.shutdown(Shutdown::Both));
+                        return;
+                    }
+                    DropAnswerPhase::Buffering => {
+                        let forwarded = client_out.write_all(&buffered);
+                        buffered.clear();
+                        if forwarded.is_err() {
+                            break;
+                        }
+                        if status != b'I' {
+                            set_phase(&server_control, DropAnswerPhase::Inactive);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if client_out.write_all(&chunk[..n]).is_err() {
                 break;
             }
         }
@@ -450,6 +593,7 @@ fn proxy_pair(
     });
     // Client to server: held when armed and a DELETE goes by.
     let state = Arc::clone(state);
+    let client_control = Arc::clone(&control);
     thread::spawn(move || {
         if state.hold_cancel.load(SeqCst) {
             match forward_startup(&mut client_in, &mut server_out, &state) {
@@ -495,6 +639,18 @@ fn proxy_pair(
                 }
                 Ok(n) => {
                     let bytes = &chunk[..n];
+                    if phase_of(&client_control) == DropAnswerPhase::Inactive
+                        && take_drop_answer_needle(&state, bytes)
+                    {
+                        set_phase(&client_control, DropAnswerPhase::Buffering);
+                    }
+                    if matches!(
+                        phase_of(&client_control),
+                        DropAnswerPhase::Buffering | DropAnswerPhase::Forwarding
+                    ) && contains_ignore_ascii_case(bytes, b"commit")
+                    {
+                        set_phase(&client_control, DropAnswerPhase::Dropping);
+                    }
                     if let Some(buffer) = held.as_mut() {
                         if let Ok(mut seen) = state.first_bytes.lock() {
                             seen.push(String::from_utf8_lossy(&bytes[..n.min(120)]).into_owned());

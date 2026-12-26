@@ -1,6 +1,7 @@
 //! Rotating the Change history identity keys (CONTRACT.md, "Rotating the
 //! Change history identity keys"; ADR 0051).
 
+use std::sync::Barrier;
 use std::time::Duration;
 
 use blackbox::changed_outside::stop;
@@ -8,11 +9,21 @@ use blackbox::history::{
     APP, NO_IDENTITY, attempt, base64, from_hex, history, history_standard, identity_now,
     session_as, table_rows,
 };
+use blackbox::history_earlier::{
+    CURRENT_FORM, FORM_NINE, assert_form, duplicate_ids, with_programs,
+};
 use blackbox::out_of_reach::capture_triggers;
+use blackbox::outbound_surface::DbProxy;
 use blackbox::own_database::{Own, OwnDatabase, assert_ok, ident, literal, own_execute, own_query};
 use blackbox::people::{administrator, alice};
-use blackbox::transactions::{Target, Txs, begin, commit, execute_in, insert_marker, sleep, step};
-use blackbox::{Response, Vm, assert_api_error};
+use blackbox::postgres::{Platform, shared};
+use blackbox::scenario::Scenario;
+use blackbox::shared_database::token;
+use blackbox::transactions::{
+    Target, Txs, begin, commit, execute_in, insert_marker, query_in, sleep, step,
+};
+use blackbox::vm::VmOptions;
+use blackbox::{Request, Response, Vm, assert_api_error};
 use serde_json::{Value, json};
 
 struct Keys {
@@ -61,13 +72,24 @@ fn rotated_records(vm: &Vm) -> Vec<Value> {
         .collect()
 }
 
-fn rotate_as_admin(vm: &Vm, application: &str, body: Option<&str>) -> Response {
-    let api = vm.api_as(&administrator());
+fn rotate_request_without_body(vm: &Vm, application: &str) -> Request {
     let path = format!("/v1/applications/{application}/history-keys/rotate");
+    vm.api_as(&administrator()).request(&path).method("POST")
+}
+
+fn rotate_as_admin(vm: &Vm, application: &str, body: Option<&str>) -> Response {
+    let path = format!("/v1/applications/{application}/history-keys/rotate");
+    let api = vm.api_as(&administrator());
     match body {
         Some(body) => api.post_raw(&path, body),
         None => api.request(&path).method("POST").send(),
     }
+}
+
+fn rotate_as_admin_within(vm: &Vm, application: &str, timeout: Duration) -> Response {
+    rotate_request_without_body(vm, application)
+        .timeout(timeout)
+        .send()
 }
 
 fn current_ctx(own: &Own, actor: &str) -> String {
@@ -108,16 +130,90 @@ fn assert_old_ctx_refused(db: &OwnDatabase, ctx: &str) {
     sql.batch("ROLLBACK");
 }
 
-fn rotation_in_open_transaction(
+fn read_key_pair_without_generation(db: &OwnDatabase) -> (String, String) {
+    let rows = db.rows(
+        "SELECT encode(k1, 'hex'), encode(k2, 'hex'),
+                octet_length(k1)::text, octet_length(k2)::text
+           FROM vm.keys",
+    );
+    assert_eq!(rows.len(), 1, "expected one row in vm.keys, got {rows:?}");
+    let row = &rows[0];
+    let text = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+    assert_eq!(text(2), "32", "expected k1 to be 32 bytes: {row:?}");
+    assert_eq!(text(3), "32", "expected k2 to be 32 bytes: {row:?}");
+    assert_ne!(text(0), text(1), "expected k1 and k2 to differ: {row:?}");
+    (text(0), text(1))
+}
+
+fn forged_old_key_ctx_sql(keys: &Keys) -> String {
+    let identity = json!({
+        "user_id": "alice",
+        "application": APP,
+        "actor": "user",
+        "request": "forged-with-retired-key",
+    })
+    .to_string();
+    format!(
+        "WITH i AS (SELECT {}::text AS id)
+         SELECT set_config('vm.ctx',
+           encode(sha256(decode('{}', 'hex') || sha256(decode('{}', 'hex') || convert_to(
+             'vm.ctx v1' || chr(10) || vm.transaction_key() || chr(10) || i.id, 'UTF8'))), 'hex') || i.id,
+           true)
+           FROM i",
+        literal(&identity),
+        keys.k2,
+        keys.k1
+    )
+}
+
+fn assert_old_key_refused_in_new_write_transaction(db: &OwnDatabase, keys: &Keys) {
+    let sql = session_as(db, Some(&db.runtime));
+    sql.batch("BEGIN");
+    let set = attempt(&sql, &forged_old_key_ctx_sql(keys));
+    assert!(
+        set.is_ok(),
+        "expected setting a forged vm.ctx under the retired key to succeed, got {set:?}"
+    );
+    let identity = identity_now(&sql);
+    assert!(
+        matches!(&identity, Err(error) if error.code == NO_IDENTITY),
+        "expected the retired key in a new read-write transaction to fail with {NO_IDENTITY}, got {identity:?}"
+    );
+    let write = attempt(
+        &sql,
+        "INSERT INTO things (title) VALUES ('forged with the retired key')",
+    );
+    assert!(
+        matches!(&write, Err(error) if error.code == NO_IDENTITY),
+        "expected a write with the retired key to fail with {NO_IDENTITY}, got {write:?}"
+    );
+    sql.batch("ROLLBACK");
+}
+
+fn retired_history(db: &OwnDatabase) -> Vec<(String, String)> {
+    db.rows(
+        "SELECT retired_before_xid::text, retired_at::text
+           FROM vm.key_history ORDER BY retired_before_xid",
+    )
+    .into_iter()
+    .map(|row| {
+        let text = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+        (text(0), text(1))
+    })
+    .collect()
+}
+
+fn in_open_write_transaction(
     t: &Txs,
-    rotations: usize,
     before: &str,
     after: &str,
+    sleep_ms: u64,
+    during: impl FnOnce(&Txs) -> Vec<Value>,
 ) -> (Response, Vec<Value>, Vec<Value>) {
     let steps = [
         begin(Target::Own("user"), "write", "t"),
         execute_in("t", &insert_marker(Target::Own("user"), before)),
-        sleep(1500),
+        sleep(sleep_ms),
         execute_in("t", &insert_marker(Target::Own("user"), after)),
         commit("t"),
     ];
@@ -153,6 +249,26 @@ fn rotation_in_open_transaction(
             ("1", "1"),
             "expected the first write complete and the transaction open before rotation"
         );
+        let extra = during(t);
+        let still_open = own_sql.value(&idle).unwrap_or_default();
+        assert_eq!(
+            still_open, "1",
+            "the rotation work must finish while the transaction is still open"
+        );
+        let (response, answers) = handle
+            .join()
+            .unwrap_or_else(|_| panic!("the transaction request thread failed"));
+        (response, answers, extra)
+    })
+}
+
+fn rotation_in_open_transaction(
+    t: &Txs,
+    rotations: usize,
+    before: &str,
+    after: &str,
+) -> (Response, Vec<Value>, Vec<Value>) {
+    in_open_write_transaction(t, before, after, 1500, |t| {
         let mut rotated = Vec::new();
         for _ in 0..rotations {
             let answer = rotate_as_admin(t.vm(), APP, None);
@@ -164,23 +280,16 @@ fn rotation_in_open_transaction(
             );
             rotated.push(answer.json());
         }
-        let still_open = own_sql.value(&idle).unwrap_or_default();
-        assert_eq!(
-            still_open, "1",
-            "rotation must finish while the transaction is still open"
-        );
-        let (response, answers) = handle
-            .join()
-            .unwrap_or_else(|_| panic!("the transaction request thread failed"));
-        (response, answers, rotated)
+        rotated
     })
 }
 
-fn assert_transaction_committed(
+fn assert_transaction_committed_with_sleep(
     t: &Txs,
     response: &Response,
     answers: &[Value],
     markers: [&str; 2],
+    slept_ms: u64,
 ) {
     assert_eq!(answers.len(), 5, "{answers:?}");
     for index in [0, 1, 3, 4] {
@@ -190,7 +299,7 @@ fn assert_transaction_committed(
             answers[index]
         );
     }
-    assert_eq!(answers[2]["slept"], json!(1500), "{}", answers[2]);
+    assert_eq!(answers[2]["slept"], json!(slept_ms), "{}", answers[2]);
     assert!(
         answers.iter().all(|answer| answer.get("error").is_none()),
         "no step of the transaction may fail: {answers:?}"
@@ -243,6 +352,88 @@ fn assert_transaction_committed(
     );
 }
 
+fn assert_transaction_committed(
+    t: &Txs,
+    response: &Response,
+    answers: &[Value],
+    markers: [&str; 2],
+) {
+    assert_transaction_committed_with_sleep(t, response, answers, markers, 1500);
+}
+
+fn in_open_read_transaction(
+    t: &Txs,
+    sleep_ms: u64,
+    during: impl FnOnce(&Txs) -> Vec<Value>,
+) -> (Response, Vec<Value>, Vec<Value>) {
+    let steps = [
+        begin(Target::Own("user"), "read", "r"),
+        sleep(sleep_ms),
+        query_in("r", "SELECT user_id FROM vm.identity()"),
+        commit("r"),
+    ];
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| t.run(&alice(), APP, &steps));
+        let platform = blackbox::history::platform_sql(&t.own);
+        let own_sql = t.own.superuser();
+        let idle = format!(
+            "SELECT count(*)::text FROM pg_stat_activity
+              WHERE datname = {} AND usename = {} AND state = 'idle in transaction'",
+            literal(&t.own.name),
+            literal(&t.own.runtime)
+        );
+        let (logged, open) = blackbox::wait::poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            || {
+                (
+                    platform
+                        .value(
+                            "SELECT count(*)::text FROM operation_log
+                              WHERE application = 'board' AND operation = 'begin'
+                                AND outcome = 'allowed'",
+                        )
+                        .unwrap_or_default(),
+                    own_sql.value(&idle).unwrap_or_default(),
+                )
+            },
+            |(logged, open)| logged == "1" && open == "1",
+        );
+        assert_eq!(
+            (logged.as_str(), open.as_str()),
+            ("1", "1"),
+            "expected the read-only transaction open before rotation"
+        );
+        let extra = during(t);
+        let still_open = own_sql.value(&idle).unwrap_or_default();
+        assert_eq!(
+            still_open, "1",
+            "the rotation work must finish while the read-only transaction is still open"
+        );
+        let (response, answers) = handle
+            .join()
+            .unwrap_or_else(|_| panic!("the transaction request thread failed"));
+        (response, answers, extra)
+    })
+}
+
+fn assert_read_transaction_verified_alice(response: &Response, answers: &[Value]) {
+    assert_eq!(response.status, 200, "{}", response.describe());
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    assert!(
+        answers.iter().all(|answer| answer.get("error").is_none()),
+        "no step of the read-only transaction may fail: {answers:?}"
+    );
+    assert_eq!(answers[1]["slept"], json!(6000), "{}", answers[1]);
+    assert_eq!(
+        answers[2]["ok"]["rows"],
+        json!([["alice"]]),
+        "expected the read-only transaction to verify its old identity after eight rotations: {}",
+        answers[2]
+    );
+    assert_eq!(answers[3]["ok"], json!({}), "{}", answers[3]);
+}
+
 #[test]
 fn rotation_is_administrators_only_and_refusals_follow_the_api_order() {
     let own = Own::start();
@@ -286,7 +477,7 @@ fn rotation_is_administrators_only_and_refusals_follow_the_api_order() {
             "non-admin on an Application without an own database",
         ),
     ];
-    for (response, context) in forbidden {
+    for (response, _context) in forbidden {
         assert_api_error(&response, 403, "not-an-administrator");
         texts.push(response.text());
     }
@@ -640,4 +831,881 @@ fn rotation_when_the_own_database_refuses_connections_is_503_unavailable_and_not
         rotated_records(&own.vm).is_empty(),
         "expected no audit record for an unavailable rotation"
     );
+}
+
+#[test]
+fn retirement_is_ordered_by_transaction_id_not_by_clock() {
+    let t = Txs::start();
+    let alice = alice();
+    let (_, context) = t.run(
+        &alice,
+        APP,
+        &[step(
+            "query",
+            json!({ "own": true, "as": "user", "sql": "SELECT current_setting('vm.ctx') AS ctx" }),
+        )],
+    );
+    let old_ctx = context[0]["ok"]["rows"][0][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected old vm.ctx, got {}", context[0]))
+        .to_owned();
+    let initial = read_keys(&t.own);
+    assert_eq!(initial.generation, 1, "generation starts at 1");
+    let (response, answers, _) = in_open_write_transaction(
+        &t,
+        "before-xid-retirement",
+        "after-xid-retirement",
+        6000,
+        |t| {
+            let rotated = rotate_as_admin(t.vm(), APP, None);
+            rotated.expect_status(200);
+            assert_eq!(rotated.json(), json!({"application": APP, "generation": 2}));
+            let after_rotation = read_keys(&t.own);
+            assert_eq!(after_rotation.generation, 2);
+            assert_ne!(after_rotation.k1, initial.k1);
+            assert_ne!(after_rotation.k2, initial.k2);
+            let retired = retired_history(&t.own);
+            assert_eq!(retired.len(), 1, "expected one retired pair: {retired:?}");
+            assert!(
+                !retired[0].0.is_empty(),
+                "expected a recorded retired_before_xid: {retired:?}"
+            );
+            assert!(
+                !retired[0].1.is_empty(),
+                "expected a recorded retired_at: {retired:?}"
+            );
+            t.own.rows(
+                "UPDATE vm.key_history
+                    SET retired_at = '2999-01-01T00:00:00+00'::timestamptz",
+            );
+            t.own.rows(
+                "UPDATE vm.key_rotations
+                    SET rotated_at = '2999-01-01T00:00:00+00'::timestamptz",
+            );
+            assert_old_key_refused_in_new_write_transaction(&t.own, &initial);
+            t.own.rows(
+                "UPDATE vm.key_history
+                    SET retired_at = '1999-01-01T00:00:00+00'::timestamptz",
+            );
+            t.own.rows(
+                "UPDATE vm.key_rotations
+                    SET rotated_at = '1999-01-01T00:00:00+00'::timestamptz",
+            );
+            assert_old_key_refused_in_new_write_transaction(&t.own, &initial);
+            Vec::new()
+        },
+    );
+    assert_transaction_committed_with_sleep(
+        &t,
+        &response,
+        &answers,
+        ["before-xid-retirement", "after-xid-retirement"],
+        6000,
+    );
+    assert_eq!(
+        read_keys(&t.own).generation,
+        2,
+        "the open transaction's commit must leave the rotation in place"
+    );
+    assert_old_ctx_refused(&t.own, &old_ctx);
+}
+
+#[test]
+fn sequential_rotations_keep_retired_pairs_bounded_to_eight() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let admin = administrator();
+    let mut previous = read_keys(&db);
+    assert_eq!(previous.generation, 1, "generation starts at 1");
+    for generation in 2_i64..=12 {
+        let answer = rotate_as_admin(&own.vm, APP, None);
+        assert_eq!(answer.status, 200, "{}", answer.describe());
+        assert_eq!(
+            answer.json(),
+            json!({"application": APP, "generation": generation})
+        );
+        let current = read_keys(&db);
+        assert_eq!(current.generation, generation);
+        assert_ne!(current.k1, previous.k1, "k1 must change at {generation}");
+        assert_ne!(current.k2, previous.k2, "k2 must change at {generation}");
+        let retired = retired_history(&db);
+        assert!(
+            retired.len() <= 8,
+            "expected at most 8 retired pairs, got {}: {retired:?}",
+            retired.len()
+        );
+        let records = rotated_records(&own.vm);
+        assert_eq!(
+            records.len(),
+            usize::try_from(generation - 1).unwrap(),
+            "{records:?}"
+        );
+        let last = records.last().unwrap();
+        assert_eq!(last["application"], APP);
+        assert_eq!(last["by"], admin.id);
+        assert_eq!(last["generation"], generation);
+        previous = current;
+    }
+    assert!(
+        retired_history(&db).len() <= 8,
+        "expected at most 8 retired pairs after sequential rotations"
+    );
+}
+
+#[test]
+fn a_ninth_rotation_with_a_write_transaction_needing_eight_retired_pairs_is_503_and_changes_nothing()
+ {
+    let t = Txs::start();
+    let alice = alice();
+    let (_, context) = t.run(
+        &alice,
+        APP,
+        &[step(
+            "query",
+            json!({ "own": true, "as": "user", "sql": "SELECT current_setting('vm.ctx') AS ctx" }),
+        )],
+    );
+    let old_ctx = context[0]["ok"]["rows"][0][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected old vm.ctx, got {}", context[0]))
+        .to_owned();
+    let (response, answers, _) =
+        in_open_write_transaction(&t, "before-bound", "after-bound", 6000, |t| {
+            let mut previous = read_keys(&t.own);
+            assert_eq!(previous.generation, 1);
+            for generation in 2_i64..=9 {
+                let answer = rotate_as_admin(t.vm(), APP, None);
+                assert_eq!(answer.status, 200, "{}", answer.describe());
+                assert_eq!(
+                    answer.json(),
+                    json!({"application": APP, "generation": generation})
+                );
+                let current = read_keys(&t.own);
+                assert_eq!(current.generation, generation);
+                assert_ne!(current.k1, previous.k1);
+                assert_ne!(current.k2, previous.k2);
+                assert!(
+                    retired_history(&t.own).len() <= 8,
+                    "expected at most 8 retired pairs at generation {generation}"
+                );
+                previous = current;
+            }
+            assert_eq!(read_keys(&t.own).generation, 9);
+            assert_eq!(
+                retired_history(&t.own).len(),
+                8,
+                "all eight retired pairs are still needed by the open transaction"
+            );
+            assert_eq!(rotated_records(t.vm()).len(), 8);
+            let audits_before = t.own.column("SELECT count(*)::text FROM vm.key_rotations");
+            assert_eq!(audits_before, vec!["8".to_owned()]);
+            let refused = rotate_as_admin(t.vm(), APP, None);
+            assert_api_error(&refused, 503, "unavailable");
+            let at_bound = previous;
+            let unchanged = read_keys(&t.own);
+            assert_eq!(unchanged.generation, at_bound.generation);
+            assert_eq!(unchanged.k1, at_bound.k1);
+            assert_eq!(unchanged.k2, at_bound.k2);
+            assert_eq!(retired_history(&t.own).len(), 8);
+            assert_eq!(rotated_records(t.vm()).len(), 8);
+            assert_eq!(
+                t.own.column("SELECT count(*)::text FROM vm.key_rotations"),
+                audits_before
+            );
+            assert_no_key_material(
+                &refused.text(),
+                &unchanged,
+                "the refused ninth rotation's answer",
+            );
+            Vec::new()
+        });
+    assert_transaction_committed_with_sleep(
+        &t,
+        &response,
+        &answers,
+        ["before-bound", "after-bound"],
+        6000,
+    );
+    assert_eq!(
+        read_keys(&t.own).generation,
+        9,
+        "the committed transaction must leave generation 9"
+    );
+    let before_next = read_keys(&t.own);
+    let next = rotate_as_admin(t.vm(), APP, None);
+    next.expect_status(200);
+    assert_eq!(next.json(), json!({"application": APP, "generation": 10}));
+    let after_next = read_keys(&t.own);
+    assert_eq!(after_next.generation, 10);
+    assert_ne!(after_next.k1, before_next.k1);
+    assert_ne!(after_next.k2, before_next.k2);
+    let retired_after = retired_history(&t.own);
+    assert!(
+        retired_after.len() < 8,
+        "expected pruning to free retired pairs after the transaction ended, got {}: {retired_after:?}",
+        retired_after.len()
+    );
+    assert!(retired_after.len() <= 8);
+    let records = rotated_records(t.vm());
+    assert_eq!(records.len(), 9, "{records:?}");
+    let last = records.last().unwrap();
+    assert_eq!(last["application"], APP);
+    assert_eq!(last["by"], administrator().id);
+    assert_eq!(last["generation"], 10);
+    assert_eq!(
+        t.own.column("SELECT count(*)::text FROM vm.key_rotations"),
+        vec!["9".to_owned()]
+    );
+    assert_old_ctx_refused(&t.own, &old_ctx);
+}
+
+#[test]
+fn a_ninth_rotation_with_a_read_only_transaction_is_503_then_restart_prunes_and_next_rotation_succeeds()
+ {
+    let t = Txs::start();
+    let alice = alice();
+    let (_, context) = t.run(
+        &alice,
+        APP,
+        &[step(
+            "query",
+            json!({ "own": true, "as": "user", "sql": "SELECT current_setting('vm.ctx') AS ctx" }),
+        )],
+    );
+    let old_ctx = context[0]["ok"]["rows"][0][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected old vm.ctx, got {}", context[0]))
+        .to_owned();
+    let (response, answers, _) = in_open_read_transaction(&t, 6000, |t| {
+        let mut previous = read_keys(&t.own);
+        assert_eq!(previous.generation, 1);
+        for generation in 2_i64..=9 {
+            let answer = rotate_as_admin(t.vm(), APP, None);
+            assert_eq!(answer.status, 200, "{}", answer.describe());
+            assert_eq!(
+                answer.json(),
+                json!({"application": APP, "generation": generation})
+            );
+            let current = read_keys(&t.own);
+            assert_eq!(current.generation, generation);
+            assert_ne!(current.k1, previous.k1);
+            assert_ne!(current.k2, previous.k2);
+            assert!(
+                retired_history(&t.own).len() <= 8,
+                "expected at most 8 retired pairs at generation {generation}"
+            );
+            previous = current;
+        }
+        assert_eq!(read_keys(&t.own).generation, 9);
+        assert_eq!(
+            retired_history(&t.own).len(),
+            8,
+            "the open read-only transaction keeps all eight retired pairs retained"
+        );
+        assert_eq!(rotated_records(t.vm()).len(), 8);
+        let audits_before = t.own.column("SELECT count(*)::text FROM vm.key_rotations");
+        assert_eq!(audits_before, vec!["8".to_owned()]);
+        let refused = rotate_as_admin(t.vm(), APP, None);
+        assert_api_error(&refused, 503, "unavailable");
+        let at_bound = previous;
+        let unchanged = read_keys(&t.own);
+        assert_eq!(unchanged.generation, at_bound.generation);
+        assert_eq!(unchanged.k1, at_bound.k1);
+        assert_eq!(unchanged.k2, at_bound.k2);
+        assert_eq!(retired_history(&t.own).len(), 8);
+        assert_eq!(rotated_records(t.vm()).len(), 8);
+        assert_eq!(
+            t.own.column("SELECT count(*)::text FROM vm.key_rotations"),
+            audits_before
+        );
+        Vec::new()
+    });
+    assert_read_transaction_verified_alice(&response, &answers);
+    let before_restart_retired = retired_history(&t.own).len();
+    assert!(
+        before_restart_retired > 0,
+        "expected retired pairs retained before the restart"
+    );
+    assert!(before_restart_retired <= 8);
+    let Txs { scenario, own: db } = t;
+    let Scenario { vm, .. } = scenario;
+    let stopped = stop(Own { vm });
+    let restarted = stopped.start();
+    let after_restart = read_keys(&db);
+    assert_eq!(after_restart.generation, 9);
+    let after_restart_retired = retired_history(&db).len();
+    assert!(
+        after_restart_retired < before_restart_retired,
+        "expected start to prune retired pairs without a rotation: {before_restart_retired} before, {after_restart_retired} after"
+    );
+    assert!(after_restart_retired <= 8);
+    let next = rotate_as_admin(&restarted.vm, APP, None);
+    next.expect_status(200);
+    assert_eq!(next.json(), json!({"application": APP, "generation": 10}));
+    let records = rotated_records(&restarted.vm);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["application"], APP);
+    assert_eq!(records[0]["by"], administrator().id);
+    assert_eq!(records[0]["generation"], 10);
+    assert!(retired_history(&db).len() <= 8);
+    assert_old_ctx_refused(&db, &old_ctx);
+    let (_, written) = restarted.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (title) VALUES ('after the read-only bound')",
+        ),
+    );
+    assert_ok(&written, "a write after the read-only bound");
+}
+
+#[test]
+fn a_committed_rotation_whose_answer_is_lost_is_503_reconciled_audited_and_served_without_restart()
+{
+    let postgres = shared();
+    let target = format!("{}:{}", postgres.host(), postgres.port())
+        .parse()
+        .expect("the shared Postgres's address");
+    let proxy = DbProxy::start(target);
+    let name = format!("vm_platform_history_key_lost_{}", token());
+    let platform = Platform::on_address(postgres, &name, proxy.address());
+    let own = Own::start_with(&VmOptions::new().platform(&platform));
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    let (_, seeded) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (4001, 'before lost answer', 1)",
+        ),
+    );
+    assert_ok(&seeded, "seeding a row before the lost answer");
+    let old_ctx = current_ctx(&own, "user");
+    let rows_before = table_rows(&db, "things");
+    let history_before = history(&db);
+    let initial = read_keys(&db);
+    assert_eq!(initial.generation, 1);
+    proxy.drop_answer_after_commit("rotate_keys");
+    let answer = rotate_as_admin_within(&own.vm, APP, Duration::from_secs(60));
+    assert_api_error(&answer, 503, "unavailable");
+    let answer_text = answer.text();
+    let dropped = blackbox::wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        || proxy.dropped_answers(),
+        |dropped| *dropped >= 1,
+    );
+    assert_eq!(
+        dropped, 1,
+        "expected the proxy to drop exactly one committed transaction's answer"
+    );
+    let after = read_keys(&db);
+    assert_eq!(
+        after.generation, 2,
+        "the rotation committed in the own database and must stand"
+    );
+    assert_ne!(after.k1, initial.k1);
+    assert_ne!(after.k2, initial.k2);
+    let records = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || rotated_records(&own.vm),
+        |records| !records.is_empty(),
+    );
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["application"], APP);
+    assert_eq!(records[0]["by"], admin.id);
+    assert_eq!(records[0]["generation"], 2);
+    let emitted = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || {
+            db.superuser()
+                .value("SELECT emitted::text FROM vm.key_rotations WHERE generation = 2")
+        },
+        |emitted| emitted.as_deref() == Some("true"),
+    );
+    assert_eq!(
+        emitted.as_deref(),
+        Some("true"),
+        "the reconciled durable audit row must be marked emitted"
+    );
+    assert_eq!(table_rows(&db, "things"), rows_before);
+    assert_eq!(history(&db), history_before);
+    assert_no_key_material(&answer_text, &initial, "the lost-answer response");
+    assert_no_key_material(&answer_text, &after, "the lost-answer response");
+    let raw_log = own
+        .vm
+        .lines()
+        .into_iter()
+        .map(|line| line.raw)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_no_key_material(&raw_log, &initial, "the program log after reconciliation");
+    assert_no_key_material(&raw_log, &after, "the program log after reconciliation");
+
+    let (_, written) = own.one(
+        &alice,
+        APP,
+        &own_execute("user", "UPDATE things SET size = 2 WHERE id = 4001"),
+    );
+    assert_ok(&written, "a write using the reconciled new key");
+    let after_write = history(&db);
+    assert_eq!(after_write.len(), history_before.len() + 1);
+    assert_eq!(&after_write[..history_before.len()], &history_before[..]);
+    assert_old_ctx_refused(&db, &old_ctx);
+    assert_old_key_refused_in_new_write_transaction(&db, &initial);
+    let next = rotate_as_admin(&own.vm, APP, None);
+    next.expect_status(200);
+    assert_eq!(next.json(), json!({"application": APP, "generation": 3}));
+    assert_eq!(read_keys(&db).generation, 3);
+    let records = rotated_records(&own.vm);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[1]["generation"], 3);
+}
+
+#[test]
+fn a_committed_rotation_unknown_to_the_program_is_audited_on_start_and_not_logged_again() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    let (_, seeded) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (5001, 'before direct rotation', 1)",
+        ),
+    );
+    assert_ok(&seeded, "seeding a row before a direct rotation");
+    let old_ctx = current_ctx(&own, "user");
+    let rows_before = table_rows(&db, "things");
+    let history_before = history(&db);
+    let initial = read_keys(&db);
+    let rotated_rows = db.rows(&format!(
+        "SELECT generation::text, encode(k1, 'hex'), encode(k2, 'hex')
+           FROM vm.rotate_keys({})",
+        literal(&admin.id)
+    ));
+    assert_eq!(rotated_rows.len(), 1, "{rotated_rows:?}");
+    let rotated_row = &rotated_rows[0];
+    let rotated_gen = rotated_row[0]
+        .as_deref()
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or_else(|| panic!("expected a generation, got {rotated_rows:?}"));
+    let rotated_k1 = rotated_row[1].clone().unwrap_or_default();
+    let rotated_k2 = rotated_row[2].clone().unwrap_or_default();
+    assert_eq!(rotated_gen, 2);
+    assert_eq!(from_hex(&rotated_k1).map(|bytes| bytes.len()), Some(32));
+    assert_eq!(from_hex(&rotated_k2).map(|bytes| bytes.len()), Some(32));
+    let rotated_keys = Keys {
+        generation: rotated_gen,
+        k1: rotated_k1,
+        k2: rotated_k2,
+    };
+    assert_ne!(rotated_keys.k1, initial.k1);
+    assert_ne!(rotated_keys.k2, initial.k2);
+    let pending = db.rows(
+        "SELECT generation::text, by_user, emitted::text
+           FROM vm.key_rotations ORDER BY generation",
+    );
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0][0].as_deref(), Some("2"));
+    assert_eq!(pending[0][1].as_deref(), Some(admin.id.as_str()));
+    assert_eq!(pending[0][2].as_deref(), Some("false"));
+    assert!(
+        rotated_records(&own.vm).is_empty(),
+        "the program cannot know of a rotation it did not make"
+    );
+
+    let stopped = stop(own);
+    let restarted = stopped.start();
+    let records = blackbox::wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || rotated_records(&restarted.vm),
+        |records| !records.is_empty(),
+    );
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["application"], APP);
+    assert_eq!(records[0]["by"], admin.id);
+    assert_eq!(records[0]["generation"], 2);
+    assert_eq!(
+        db.superuser()
+            .value("SELECT emitted::text FROM vm.key_rotations WHERE generation = 2")
+            .as_deref(),
+        Some("true"),
+        "startup reconciliation must mark the audit row emitted"
+    );
+    let after_start = read_keys(&db);
+    assert_eq!(after_start.generation, 2);
+    assert_eq!(after_start.k1, rotated_keys.k1);
+    assert_eq!(after_start.k2, rotated_keys.k2);
+    assert_eq!(table_rows(&db, "things"), rows_before);
+    assert_eq!(history(&db), history_before);
+    let raw_log = restarted
+        .vm
+        .lines()
+        .into_iter()
+        .map(|line| line.raw)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_no_key_material(&raw_log, &initial, "the restarted program's log");
+    assert_no_key_material(&raw_log, &rotated_keys, "the restarted program's log");
+
+    let (_, written) = restarted.one(
+        &alice,
+        APP,
+        &own_execute("user", "UPDATE things SET size = 2 WHERE id = 5001"),
+    );
+    assert_ok(&written, "a write after startup reconciliation");
+    let after_write = history(&db);
+    assert_eq!(after_write.len(), history_before.len() + 1);
+    assert_eq!(&after_write[..history_before.len()], &history_before[..]);
+    assert_old_ctx_refused(&db, &old_ctx);
+    assert_old_key_refused_in_new_write_transaction(&db, &initial);
+
+    let stopped_again = stop(restarted);
+    let restarted_again = stopped_again.start();
+    assert!(
+        rotated_records(&restarted_again.vm).is_empty(),
+        "an already emitted rotation must not be logged again"
+    );
+    let next = rotate_as_admin(&restarted_again.vm, APP, None);
+    next.expect_status(200);
+    assert_eq!(next.json(), json!({"application": APP, "generation": 3}));
+    let records = rotated_records(&restarted_again.vm);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["application"], APP);
+    assert_eq!(records[0]["by"], admin.id);
+    assert_eq!(records[0]["generation"], 3);
+    let after_next = read_keys(&db);
+    assert_eq!(after_next.generation, 3);
+    assert_ne!(after_next.k1, rotated_keys.k1);
+    assert_ne!(after_next.k2, rotated_keys.k2);
+    assert_eq!(
+        db.superuser()
+            .value("SELECT count(*)::text FROM vm.key_rotations"),
+        Some("2".to_owned())
+    );
+}
+
+#[test]
+fn concurrent_rotations_of_one_application_apply_in_some_order() {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    let (_, seeded) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (6001, 'before concurrent rotation', 1)",
+        ),
+    );
+    assert_ok(&seeded, "seeding a row before concurrent rotations");
+    let old_ctx = current_ctx(&own, "user");
+    let rows_before = table_rows(&db, "things");
+    let history_before = history(&db);
+    let initial = read_keys(&db);
+    let barrier = Barrier::new(2);
+    let answers: Vec<Response> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = &barrier;
+                let vm = &own.vm;
+                scope.spawn(move || {
+                    barrier.wait();
+                    rotate_as_admin(vm, APP, None)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a rotation thread failed"))
+            .collect()
+    });
+    let mut generations = Vec::new();
+    for answer in &answers {
+        assert_eq!(answer.status, 200, "{}", answer.describe());
+        let body = answer.json();
+        assert_eq!(body["application"], APP);
+        generations.push(
+            body["generation"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("expected a generation in {body}")),
+        );
+    }
+    generations.sort_unstable();
+    assert_eq!(generations, vec![2, 3]);
+    let after = read_keys(&db);
+    assert_eq!(after.generation, 3);
+    assert_ne!(after.k1, initial.k1);
+    assert_ne!(after.k2, initial.k2);
+    let retired = retired_history(&db).len();
+    assert!(
+        (1..=8).contains(&retired),
+        "expected between 1 and 8 retired pairs, got {retired}"
+    );
+    let records = rotated_records(&own.vm);
+    assert_eq!(records.len(), 2, "{records:?}");
+    let mut record_generations: Vec<i64> = records
+        .iter()
+        .map(|record| {
+            record["generation"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("expected a generation in {record}"))
+        })
+        .collect();
+    record_generations.sort_unstable();
+    assert_eq!(record_generations, vec![2, 3]);
+    for record in &records {
+        assert_eq!(record["application"], APP);
+        assert_eq!(record["by"], admin.id);
+    }
+    assert_eq!(table_rows(&db, "things"), rows_before);
+    assert_eq!(history(&db), history_before);
+    assert_old_ctx_refused(&db, &old_ctx);
+    let (_, written) = own.one(
+        &alice,
+        APP,
+        &own_execute("user", "UPDATE things SET size = 2 WHERE id = 6001"),
+    );
+    assert_ok(&written, "a write after concurrent rotations");
+    assert_eq!(history(&db).len(), history_before.len() + 1);
+}
+
+#[test]
+fn rotating_one_application_changes_no_other_and_different_applications_rotate_independently() {
+    const OTHER: &str = "ledger";
+    let own = Own::start();
+    let a_db = own.install(APP, &history_standard());
+    let b_db = own.install(OTHER, &history_standard());
+    let alice = alice();
+    let admin = administrator();
+    let (_, seeded_a) = own.one(
+        &alice,
+        APP,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (7001, 'a before', 1)",
+        ),
+    );
+    assert_ok(&seeded_a, "seeding the first Application's row");
+    let (_, seeded_b) = own.one(
+        &alice,
+        OTHER,
+        &own_execute(
+            "user",
+            "INSERT INTO things (id, title, size) VALUES (7002, 'b before', 1)",
+        ),
+    );
+    assert_ok(&seeded_b, "seeding the second Application's row");
+    let a_ctx = current_ctx(&own, "user");
+    let a_rows_before = table_rows(&a_db, "things");
+    let b_rows_before = table_rows(&b_db, "things");
+    let a_history_before = history(&a_db);
+    let b_history_before = history(&b_db);
+    let a_initial = read_keys(&a_db);
+    let b_initial = read_keys(&b_db);
+    assert_eq!(a_initial.generation, 1);
+    assert_eq!(b_initial.generation, 1);
+    let b_retired_before = retired_history(&b_db);
+    assert!(b_retired_before.is_empty());
+    let b_rotations_before = b_db.rows(
+        "SELECT generation::text, by_user, emitted::text
+           FROM vm.key_rotations ORDER BY generation",
+    );
+    assert!(b_rotations_before.is_empty());
+
+    let first_a = rotate_as_admin(&own.vm, APP, None);
+    first_a.expect_status(200);
+    assert_eq!(first_a.json(), json!({"application": APP, "generation": 2}));
+    let a_after_first = read_keys(&a_db);
+    assert_eq!(a_after_first.generation, 2);
+    assert_ne!(a_after_first.k1, a_initial.k1);
+    assert_ne!(a_after_first.k2, a_initial.k2);
+    assert_eq!(read_keys(&b_db).generation, b_initial.generation);
+    assert_eq!(read_keys(&b_db).k1, b_initial.k1);
+    assert_eq!(read_keys(&b_db).k2, b_initial.k2);
+    assert_eq!(retired_history(&b_db), b_retired_before);
+    assert_eq!(
+        b_db.rows(
+            "SELECT generation::text, by_user, emitted::text
+               FROM vm.key_rotations ORDER BY generation",
+        ),
+        b_rotations_before
+    );
+    assert_eq!(table_rows(&b_db, "things"), b_rows_before);
+    assert_eq!(history(&b_db), b_history_before);
+    let records_after_first = rotated_records(&own.vm);
+    assert_eq!(records_after_first.len(), 1, "{records_after_first:?}");
+    assert_eq!(records_after_first[0]["application"], APP);
+    let (_, written_b) = own.one(
+        &alice,
+        OTHER,
+        &own_execute("user", "UPDATE things SET size = 2 WHERE id = 7002"),
+    );
+    assert_ok(
+        &written_b,
+        "a write in the second Application after the first rotated",
+    );
+    let b_history_after_write = history(&b_db);
+    assert_eq!(b_history_after_write.len(), b_history_before.len() + 1);
+    assert_eq!(
+        &b_history_after_write[..b_history_before.len()],
+        &b_history_before[..]
+    );
+    let b_rows_after_write = table_rows(&b_db, "things");
+
+    let barrier = Barrier::new(2);
+    let answers: Vec<(&str, Response)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = [APP, OTHER]
+            .into_iter()
+            .map(|application| {
+                let barrier = &barrier;
+                let vm = &own.vm;
+                scope.spawn(move || {
+                    barrier.wait();
+                    (application, rotate_as_admin(vm, application, None))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a rotation thread failed"))
+            .collect()
+    });
+    for (application, answer) in &answers {
+        assert_eq!(answer.status, 200, "{}", answer.describe());
+        let expected = if *application == APP { 3 } else { 2 };
+        assert_eq!(
+            answer.json(),
+            json!({"application": application, "generation": expected})
+        );
+    }
+    let a_after = read_keys(&a_db);
+    let b_after = read_keys(&b_db);
+    assert_eq!(a_after.generation, 3);
+    assert_eq!(b_after.generation, 2);
+    assert_ne!(a_after.k1, a_after_first.k1);
+    assert_ne!(a_after.k2, a_after_first.k2);
+    assert_ne!(b_after.k1, b_initial.k1);
+    assert_ne!(b_after.k2, b_initial.k2);
+    assert_eq!(table_rows(&a_db, "things"), a_rows_before);
+    assert_eq!(history(&a_db), a_history_before);
+    assert_eq!(table_rows(&b_db, "things"), b_rows_after_write);
+    assert_eq!(history(&b_db), b_history_after_write);
+    let records = rotated_records(&own.vm);
+    assert_eq!(records.len(), 3, "{records:?}");
+    let a_records: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["application"] == APP)
+        .collect();
+    let b_records: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["application"] == OTHER)
+        .collect();
+    assert_eq!(a_records.len(), 2, "{a_records:?}");
+    assert_eq!(b_records.len(), 1, "{b_records:?}");
+    assert_eq!(b_records[0]["by"], admin.id);
+    assert_eq!(b_records[0]["generation"], 2);
+    assert_eq!(a_records[0]["generation"], 2);
+    assert_eq!(a_records[1]["generation"], 3);
+    assert_eq!(
+        a_db.column("SELECT count(*)::text FROM vm.key_rotations"),
+        vec!["2".to_owned()]
+    );
+    assert_eq!(
+        b_db.column("SELECT count(*)::text FROM vm.key_rotations"),
+        vec!["1".to_owned()]
+    );
+    assert_old_ctx_refused(&a_db, &a_ctx);
+}
+
+#[test]
+fn form_nine_database_upgrades_to_current_form_preserving_keys_rows_and_history() {
+    let test = "form_nine_database_upgrades_to_current_form_preserving_keys_rows_and_history";
+    with_programs(test, &FORM_NINE, |programs| {
+        let earlier = Own::start();
+        let db = earlier.install(APP, &history_standard());
+        earlier.api().share_with_everyone(APP);
+        assert_form(&db, 9);
+        let alice = alice();
+        let admin = administrator();
+        let (_, seeded) = earlier.one(
+            &alice,
+            APP,
+            &own_execute(
+                "user",
+                "INSERT INTO things (id, title, size) VALUES (8001, 'in form 9', 1)",
+            ),
+        );
+        assert_ok(&seeded, "seeding a row in form 9");
+        let (_, updated) = earlier.one(
+            &alice,
+            APP,
+            &own_execute("user", "UPDATE things SET size = 2 WHERE id = 8001"),
+        );
+        assert_ok(&updated, "updating a row in form 9");
+        let old_ctx = current_ctx(&earlier, "user");
+        let rows_before = table_rows(&db, "things");
+        let history_before = history(&db);
+        assert_eq!(history_before.len(), 2, "{history_before:?}");
+        let (old_k1, old_k2) = read_key_pair_without_generation(&db);
+        let initial = Keys {
+            generation: 1,
+            k1: old_k1,
+            k2: old_k2,
+        };
+        let stopped = stop(earlier);
+        programs.use_current();
+        let current = stopped.start();
+        assert_form(&db, CURRENT_FORM);
+        let upgraded = read_keys(&db);
+        assert_eq!(
+            upgraded.generation, 1,
+            "a form 9 database brought to form 10 starts at generation 1"
+        );
+        assert_eq!(
+            upgraded.k1, initial.k1,
+            "the form 9 key pair must be preserved by the upgrade"
+        );
+        assert_eq!(upgraded.k2, initial.k2);
+        assert_eq!(table_rows(&db, "things"), rows_before);
+        let after_upgrade_history = history(&db);
+        assert_eq!(after_upgrade_history, history_before);
+        assert_eq!(duplicate_ids(&after_upgrade_history), Vec::<i64>::new());
+
+        let rotated = rotate_as_admin(&current.vm, APP, None);
+        rotated.expect_status(200);
+        assert_eq!(rotated.json(), json!({"application": APP, "generation": 2}));
+        let after_rotation = read_keys(&db);
+        assert_eq!(after_rotation.generation, 2);
+        assert_ne!(after_rotation.k1, initial.k1);
+        assert_ne!(after_rotation.k2, initial.k2);
+        assert_eq!(table_rows(&db, "things"), rows_before);
+        assert_eq!(history(&db), history_before);
+        let records = rotated_records(&current.vm);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["application"], APP);
+        assert_eq!(records[0]["by"], admin.id);
+        assert_eq!(records[0]["generation"], 2);
+        let (_, written) = current.one(
+            &alice,
+            APP,
+            &own_execute("user", "UPDATE things SET size = 3 WHERE id = 8001"),
+        );
+        assert_ok(&written, "a write after the form 9 upgrade and rotation");
+        let after_write = history(&db);
+        assert_eq!(after_write.len(), history_before.len() + 1);
+        assert_eq!(&after_write[..history_before.len()], &history_before[..]);
+        assert_old_ctx_refused(&db, &old_ctx);
+        assert_old_key_refused_in_new_write_transaction(&db, &initial);
+    });
 }
