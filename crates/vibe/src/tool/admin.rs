@@ -112,6 +112,14 @@ pub enum AdminCommand {
     /// Enable a disabled Application: it is served again by the Version
     /// that serves now.
     Enable(SwitchArgs),
+    /// Restore a deleted Application within its retention period: 30 days by
+    /// default, and a Platform administrator can set another period for
+    /// future deletions. After the retention period ends, cleanup permanently
+    /// removes the own database, Application private Storage, Secrets, Jobs
+    /// and their history, Application Logs, Change history, Versions, static
+    /// files and staged pieces, permissions, and hosted Git repository push
+    /// records; external Git repositories are untouched.
+    Restore(SwitchArgs),
     /// Read the Operation log, newest page first, filtered.
     OperationLog(OperationLogArgs),
     /// Allow Applications to call a host, or stop allowing it: add,
@@ -122,6 +130,9 @@ pub enum AdminCommand {
     /// Set a limit of every request, or put it back to its default: set,
     /// reset.
     Limits(super::limits::LimitsAdminArgs),
+    /// Set the retention period for future deletions, or put it back to its
+    /// default: set, reset.
+    Retention(super::retention::RetentionAdminArgs),
     /// Every Resource of the installation, a page at a time, or one by
     /// name: its logins (never their values), whether it is served, its
     /// Grants and its place.
@@ -511,6 +522,50 @@ pub struct SwitchArgs {
     pub output: Output,
 }
 
+#[derive(clap::Args)]
+pub struct DeleteArgs {
+    /// The Application whose name the Builder must confirm.
+    #[arg(value_parser = any_application_name)]
+    pub application: ApplicationName,
+    /// Repeat the exact Application name after asking the Builder on this invocation.
+    #[arg(long, value_name = "APPLICATION")]
+    pub confirm: Option<String>,
+    #[command(flatten)]
+    pub output: Output,
+}
+
+pub(super) async fn delete(
+    application: &ApplicationName,
+    confirm: Option<String>,
+) -> Result<Done, Ending> {
+    let kept = signed_in()?;
+    let name = application.as_str();
+    let answer: crate::api::wire::Deleted = send_signed_in(
+        &kept,
+        Method::POST,
+        &ApiPath::Delete(name).target(),
+        &crate::api::wire::DeleteBody { confirm },
+    )
+    .await?;
+    let words = format!(
+        "Deleted {name}. A Platform administrator can restore it before {}.\n",
+        answer.expires_at.text()
+    );
+    Ok(Done::of(&answer, words)?)
+}
+
+async fn restore(application: &ApplicationName) -> Result<Done, Ending> {
+    let kept = signed_in()?;
+    let answer: crate::api::wire::Restored = send_signed_in(
+        &kept,
+        Method::POST,
+        &ApiPath::Restore(application.as_str()).target(),
+        &crate::api::wire::NoMembers {},
+    )
+    .await?;
+    Ok(Done::of(&answer, format!("Restored {application}.\n"))?)
+}
+
 /// `vibe admin operation-log`.
 #[derive(clap::Args)]
 pub struct OperationLogArgs {
@@ -674,11 +729,13 @@ impl AdminArgs {
             AdminCommand::Applications(args) => args.output.run(applications(&args)),
             AdminCommand::Drift(page) => page.run(None),
             AdminCommand::Disable(args) => args.output.run(switch(&args, Switch::Disable)),
+            AdminCommand::Restore(args) => args.output.run(restore(&args.application)),
             AdminCommand::Enable(args) => args.output.run(switch(&args, Switch::Enable)),
             AdminCommand::OperationLog(args) => args.output.run(operation_log(&args)),
             AdminCommand::Outbound(args) => args.dispatch(),
             AdminCommand::Secret(args) => args.dispatch(),
             AdminCommand::Limits(args) => args.dispatch(),
+            AdminCommand::Retention(args) => args.dispatch(),
             AdminCommand::Resources(args) => args.output.run(resources(&args)),
             AdminCommand::Resource(args) => args.dispatch(),
             AdminCommand::Grant(args) => args.output.run(grant(&args)),

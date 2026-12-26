@@ -38,7 +38,7 @@ fn a_malformed_version_says_that_a_declared_resource_is_a_postgres_or_a_storage(
     let s = Storage::start();
     let api = s.vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
-    let refused = api.send_version("board", &json!({ "bundle": "x" }));
+    let refused = api.send_version_raw("board", &json!({ "bundle": "x" }));
     assert_api_error(&refused, 400, "malformed");
     let message = refused.json()["error"]["message"]
         .as_str()

@@ -41,14 +41,14 @@
 //! 64 KiB of messages and 160 KiB of errors, besides its path (as long as
 //! the request's head allows) and a few hundred bytes of facts and record
 //! overhead; the whole queue, [`QUEUE`] of them, at worst about 230 MiB.
-//! The counts of dropped entries are one number per Application that has
-//! some; the writer's counts since the last trim are one number per
-//! Application that has had an entry since the program started.
+//! The registry owns one set of counts per Application until retirement.
+//! Only observations, queued entries and the current batch can keep those
+//! counts alive afterwards. The writer groups at most BATCH identities.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::platform_db::Client;
@@ -56,7 +56,7 @@ use crate::task::OwnedTask;
 use hyper::{Method, StatusCode};
 use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_postgres::types::Json;
 
@@ -65,7 +65,7 @@ use crate::open::Open;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column};
-use crate::registry::ApplicationName;
+use crate::registry::{ApplicationName, LogCounts};
 use crate::user::UserId;
 
 /// Entries waiting for the writer. When full, an entry is dropped and
@@ -182,6 +182,7 @@ pub enum Phase {
 /// The Logs writer borrows only attribution and bounded observations.
 /// Ingress keeps these until the response head has been decided.
 pub(crate) struct Observation {
+    pub log_counts: Arc<LogCounts>,
     pub request: Arc<str>,
     pub application: ApplicationName,
     pub version: u64,
@@ -356,6 +357,7 @@ fn cut(text: &mut String, bytes: usize) -> bool {
 /// One log entry, waiting to be written.
 #[derive(Debug)]
 pub struct Entry {
+    log_counts: Arc<LogCounts>,
     application: ApplicationName,
     version: u64,
     /// When the request ended; the epoch when the clock cannot be read.
@@ -372,41 +374,9 @@ pub struct Entry {
     dropped_before: u64,
 }
 
-/// The entries dropped and not yet told, by Application. One number per
-/// Application that has some; `pending` lets the common case (none) pass
-/// without the lock.
-#[derive(Default)]
-struct Dropped {
-    pending: AtomicBool,
-    by_application: Mutex<HashMap<ApplicationName, u64>>,
-}
-
-impl Dropped {
-    fn add(&self, application: &ApplicationName, count: u64) {
-        let mut by = self.by_application.lock();
-        let counted = by.entry(application.clone()).or_insert(0);
-        *counted = counted.saturating_add(count);
-        self.pending.store(true, Ordering::SeqCst);
-    }
-
-    /// The count for `application`, which is then told.
-    fn take(&self, application: &ApplicationName) -> u64 {
-        if !self.pending.load(Ordering::SeqCst) {
-            return 0;
-        }
-        let mut by = self.by_application.lock();
-        let count = by.remove(application).unwrap_or(0);
-        if by.is_empty() {
-            self.pending.store(false, Ordering::SeqCst);
-        }
-        count
-    }
-}
-
 /// The handle every request uses: hands entries to the writer, and reads.
 pub struct Logs {
     sender: mpsc::Sender<Entry>,
-    dropped: Arc<Dropped>,
     database: Arc<PlatformDatabase>,
     /// Entries handed to the writer, and those it has done with (written
     /// or counted as dropped): for [`Logs::settled`].
@@ -459,18 +429,15 @@ pub fn start(database: Arc<PlatformDatabase>) -> Started {
     // Bound: QUEUE entries waiting. When full, `keep` drops the entry and
     // counts it.
     let (sender, receiver) = mpsc::channel(QUEUE);
-    let dropped = Arc::new(Dropped::default());
     let progress = Arc::new(Progress::default());
     let task = OwnedTask::spawn(write_all(
         receiver,
         Arc::clone(&database),
-        Arc::clone(&dropped),
         Arc::clone(&progress),
     ));
     Started {
         logs: Logs {
             sender,
-            dropped,
             database,
             progress,
         },
@@ -497,6 +464,7 @@ impl Logs {
     ) {
         let kept = observation.collected.take();
         self.keep(Entry {
+            log_counts: Arc::clone(&observation.log_counts),
             application: observation.application.clone(),
             version: observation.version,
             made_at: Timestamp::now().unwrap_or(Timestamp::from_unix_seconds(0)),
@@ -520,16 +488,19 @@ impl Logs {
     /// Hands `entry` to the writer without waiting: dropped and counted
     /// when the queue is full.
     fn keep(&self, mut entry: Entry) {
-        entry.dropped_before = self.dropped.take(&entry.application);
-        // Counted before it is sent, so that the writer's count never
-        // passes it.
+        // Serialize only the nonblocking handoff for this Application. A
+        // full or closed queue leaves the count for the next successful send.
+        let counts = Arc::clone(&entry.log_counts);
+        let mut dropped = counts.queue_drops.lock();
         self.progress.queued.fetch_add(1, Ordering::SeqCst);
-        match self.sender.try_send(entry) {
-            Ok(()) => {}
-            Err(TrySendError::Full(entry) | TrySendError::Closed(entry)) => {
+        match self.sender.try_reserve() {
+            Ok(place) => {
+                entry.dropped_before = std::mem::take(&mut *dropped);
+                place.send(entry);
+            }
+            Err(_) => {
+                *dropped = dropped.saturating_add(1);
                 self.progress.finish(1);
-                self.dropped
-                    .add(&entry.application, entry.dropped_before.saturating_add(1));
             }
         }
     }
@@ -580,7 +551,7 @@ pub async fn read(
                                        e.dropped_before
                                      FROM log_entries e
                                      JOIN applications a ON a.id = e.application_id
-                                     WHERE a.name = $1 AND e.id > $2
+                                     WHERE a.expires_at IS NULL AND a.name = $1 AND e.id > $2
                                        AND ($3::text IS NULL OR e.request = $3)
                                      ORDER BY e.id LIMIT $4",
                             &[&application.as_str(), after, &request, &limit],
@@ -595,7 +566,7 @@ pub async fn read(
                                        e.dropped_before
                                      FROM log_entries e
                                      JOIN applications a ON a.id = e.application_id
-                                     WHERE a.name = $1
+                                     WHERE a.expires_at IS NULL AND a.name = $1
                                        AND ($2::text IS NULL OR e.request = $2)
                                      ORDER BY e.id DESC LIMIT $3) newest
                                      ORDER BY id",
@@ -722,6 +693,7 @@ fn as_text<S: serde::Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Er
 /// An entry as the writer sends it to the database, in one JSON array.
 #[derive(Debug, Serialize)]
 struct Row<'a> {
+    application_id: i64,
     application: &'a ApplicationName,
     version: u64,
     made_at: Timestamp,
@@ -757,6 +729,7 @@ fn storable(text: &str) -> Cow<'_, str> {
 impl<'a> Row<'a> {
     fn of(entry: &'a Entry) -> Self {
         Self {
+            application_id: entry.log_counts.id,
             application: &entry.application,
             version: entry.version,
             made_at: entry.made_at,
@@ -782,18 +755,29 @@ impl<'a> Row<'a> {
     }
 }
 
+struct BatchCount {
+    counts: Arc<LogCounts>,
+    entries: u64,
+}
+
+impl BatchCount {
+    fn due(&self) -> Option<i64> {
+        self.counts
+            .writer
+            .lock()
+            .since_trim
+            .is_none_or(|since| since.saturating_add(self.entries) > TRIM_EVERY)
+            .then_some(self.counts.id)
+    }
+}
+
 /// The writer: takes what is waiting, writes it, until every handle is
 /// gone.
 async fn write_all(
     mut receiver: mpsc::Receiver<Entry>,
     database: Arc<PlatformDatabase>,
-    dropped: Arc<Dropped>,
     progress: Arc<Progress>,
 ) {
-    // Entries written for each Application since its last trim: one number
-    // per Application that has had an entry since the program started. An
-    // Application not here has not been trimmed since then.
-    let mut since_trim: HashMap<ApplicationName, u64> = HashMap::new();
     let mut batch = Vec::with_capacity(BATCH);
     loop {
         // Returns as soon as one entry waits, with up to BATCH of them: no
@@ -801,19 +785,24 @@ async fn write_all(
         if receiver.recv_many(&mut batch, BATCH).await == 0 {
             return;
         }
-        let mut in_batch: BTreeMap<&ApplicationName, u64> = BTreeMap::new();
-        for entry in &batch {
-            *in_batch.entry(&entry.application).or_insert(0) += 1;
+        let mut in_batch = BTreeMap::new();
+        for entry in &mut batch {
+            let counts = &entry.log_counts;
+            let group = in_batch.entry(counts.id).or_insert_with(|| {
+                // The next entry may already be queued when a write fails.
+                // Carry the loss on the first entry of this identity only.
+                let mut writer = counts.writer.lock();
+                entry.dropped_before = entry
+                    .dropped_before
+                    .saturating_add(std::mem::take(&mut writer.unwritten));
+                BatchCount {
+                    counts: Arc::clone(counts),
+                    entries: 0,
+                }
+            });
+            group.entries += 1;
         }
-        let due: Vec<&str> = in_batch
-            .iter()
-            .filter(|(application, n)| {
-                since_trim
-                    .get(**application)
-                    .is_none_or(|since| since.saturating_add(**n) > TRIM_EVERY)
-            })
-            .map(|(application, _)| application.as_str())
-            .collect();
+        let due: Vec<i64> = in_batch.values().filter_map(BatchCount::due).collect();
         let written = tokio::time::timeout(WRITE_TIMEOUT, write(&database, &batch, &due)).await;
         let failed = match written {
             Ok(Ok(())) => None,
@@ -825,20 +814,30 @@ async fn write_all(
         };
         match failed {
             None => {
-                for (application, n) in &in_batch {
-                    let since = since_trim.entry((*application).clone()).or_insert(0);
-                    *since = if due.contains(&application.as_str()) {
+                for group in in_batch.values() {
+                    let mut writer = group.counts.writer.lock();
+                    writer.since_trim = Some(if due.contains(&group.counts.id) {
                         0
                     } else {
-                        since.saturating_add(*n)
-                    };
+                        writer
+                            .since_trim
+                            .unwrap_or_default()
+                            .saturating_add(group.entries)
+                    });
                 }
             }
             Some(error) => {
                 // Not written (or, past the time, not known to be): counted
                 // as dropped, told by the next entry kept.
                 for entry in &batch {
-                    dropped.add(&entry.application, entry.dropped_before.saturating_add(1));
+                    let mut writer = entry.log_counts.writer.lock();
+                    writer.unwritten = writer
+                        .unwritten
+                        .saturating_add(entry.dropped_before)
+                        .saturating_add(1);
+                    // A timeout may have lost the commit reply. Trim on the
+                    // next write even if this batch was below the threshold.
+                    writer.since_trim = None;
                 }
                 log::report(&LogEntriesUnwritten {
                     entries: batch.len(),
@@ -854,7 +853,7 @@ async fn write_all(
 /// Inserts `batch`, in its order, in one statement, and trims each
 /// Application of `due` to its newest [`KEPT`] entries, in one
 /// transaction. An entry of an Application that is not there is skipped.
-async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Result<(), DbError> {
+async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[i64]) -> Result<(), DbError> {
     let rows: Vec<Row<'_>> = batch.iter().map(Row::of).collect();
     let offset = KEPT - 1;
     database
@@ -871,14 +870,14 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                             r.request, r.user_id, r.method, r.path, r.status, r.printed,
                             r.uncaught, r.limits, r.truncated, r.dropped_before
                      FROM ROWS FROM (jsonb_to_recordset($1::jsonb) AS (
-                              application text, version integer, made_at timestamptz,
+                              application_id bigint, application text, version integer, made_at timestamptz,
                               request text, user_id text, method text, path text,
                               status integer, printed jsonb, uncaught jsonb, limits jsonb,
                               truncated boolean, dropped_before bigint))
-                          WITH ORDINALITY AS r(application, version, made_at, request,
+                          WITH ORDINALITY AS r(application_id, application, version, made_at, request,
                               user_id, method, path, status, printed, uncaught, limits,
                               truncated, dropped_before, ord)
-                     JOIN applications a ON a.name = r.application
+                     JOIN applications a ON a.id = r.application_id AND a.name = r.application
                      ORDER BY r.ord",
                     &[&Json(&rows)],
                 )
@@ -898,7 +897,7 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                                     (SELECT l.id FROM log_entries l
                                      WHERE l.application_id = a.id
                                      ORDER BY l.id DESC OFFSET $2::bigint LIMIT 1) AS oldest_kept
-                             FROM applications a WHERE a.name = ANY($1::text[]))
+                             FROM applications a WHERE a.id = ANY($1::bigint[]))
                          DELETE FROM log_entries e
                          USING k
                          WHERE e.application_id = k.id AND e.id < k.oldest_kept",

@@ -181,7 +181,7 @@ fn an_installation_is_taken_down_when_the_test_fails() {
 #[ignore = "the install tests' harness, run with them: scripts/install-gate.sh"]
 fn the_walks_harness_signs_in_deploys_and_signs_out_through_a_tls_front_before_the_program() {
     use blackbox::connection::{Connection, SecretKey, hide, setup_credential};
-    use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
+    use blackbox::deploy::{Deployed, commit_all, deploy_approved_with_env, init_repository};
     use blackbox::install::Reach;
     use blackbox::project::new_project_in_repository;
     use blackbox::sessions::{ADA, ada};
@@ -248,7 +248,7 @@ fn the_walks_harness_signs_in_deploys_and_signs_out_through_a_tls_front_before_t
     let project = new_project_in_repository(&machine, "greeter");
     init_repository(&project.dir);
     commit_all(&project.dir, "A new project");
-    let run = deploy_with_env(
+    let run = deploy_approved_with_env(
         &machine,
         &project.dir,
         &[],

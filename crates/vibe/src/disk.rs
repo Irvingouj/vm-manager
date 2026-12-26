@@ -24,13 +24,15 @@
 //! `create_new`. Its temporary in the target's folder and its removal on a
 //! failure are what these do too.
 
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use rustix::fs::RawMode;
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RawMode};
 
 /// A file only its owner reads or writes: a credential, a key, a state
 /// file, the control file of a running `vibe dev`.
@@ -42,6 +44,9 @@ pub const PRIVATE_EXECUTABLE: u32 = 0o700;
 /// A folder only its owner enters: the kept sign-in's folder, a scratch
 /// folder, the data folder of the local Postgres.
 pub const PRIVATE_FOLDER: u32 = 0o700;
+
+/// [`PRIVATE_FOLDER`] for descriptor-relative directory creation.
+pub const PRIVATE_FOLDER_RAW: RawMode = 0o700;
 
 /// [`PRIVATE_FILE`] as the raw mode `rustix` takes (a probe file).
 pub const PRIVATE_FILE_RAW: RawMode = 0o600;
@@ -105,12 +110,35 @@ pub fn create_private_folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(PRIVATE_FOLDER).create(path)
 }
 
+pub(crate) async fn private_directory(path: &Path) -> io::Result<()> {
+    tokio::fs::DirBuilder::new()
+        .mode(PRIVATE_FOLDER)
+        .create(path)
+        .await
+}
+
+pub(crate) async fn private_tree(path: &Path) -> io::Result<()> {
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_FOLDER)
+        .create(path)
+        .await
+}
+
 /// A folder moved to `to` in one step (`from` and `to` on the same file
 /// system): what a folder built beside its place becomes it by, whole or
 /// not there. Where `to` is a folder that is not empty the system refuses,
 /// and the caller says what that means.
 pub fn move_folder(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
+}
+
+/// Publish a completed checkout without replacing even an empty directory
+/// that appeared while Git was running.
+pub(crate) fn publish_folder(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    Ok(())
 }
 
 /// Writes `content` to `path` whole or not at all: to `how.temporary`, made
@@ -245,6 +273,118 @@ fn write_new_with(
         drop(folder.sync_all());
     }
     Ok(())
+}
+
+/// [`write_new_atomic`] for a target named in an already-open folder: the
+/// same temporary naming, stale-leftover cleanup and no-replace
+/// publication, all through that descriptor and never by building a path
+/// again. Publication is one hard link with no replace: where the file
+/// system refuses it the write fails so the caller refuses or retries, and
+/// no final name is ever written directly.
+pub(crate) fn write_new_atomic_at(
+    folder: BorrowedFd<'_>,
+    name: &str,
+    content: &[u8],
+    mode: Option<u32>,
+) -> Result<(), WriteNew> {
+    let prefix = format!(".{name}.");
+    remove_leftovers_at(folder, &prefix);
+    let tag = crate::random::hex::<8>().map_err(|_| WriteNew::NoRandomness)?;
+    let temporary = format!("{prefix}{tag}.partial");
+    if let Err(error) = create_new_at(folder, &temporary, content, mode) {
+        return Err(error.into());
+    }
+    let linked = rustix::fs::linkat(folder, temporary.as_str(), folder, name, AtFlags::empty());
+    // The temporary is this invocation's: remove it however the link ended.
+    rustix::fs::unlinkat(folder, temporary.as_str(), AtFlags::empty()).ok();
+    linked.map_err(io::Error::from)?;
+    rustix::fs::fsync(folder)
+        .map_err(io::Error::from)
+        .map_err(WriteNew::Io)
+}
+
+/// The default mode of a file made without one, before the umask.
+const NEW_FILE_MODE: RawMode = 0o666;
+
+fn create_new_at(
+    folder: BorrowedFd<'_>,
+    name: &str,
+    content: &[u8],
+    mode: Option<u32>,
+) -> io::Result<()> {
+    let fd = rustix::fs::openat(
+        folder,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode.unwrap_or(NEW_FILE_MODE)),
+    )
+    .map_err(io::Error::from)?;
+    if let Some(mode) = mode
+        && let Err(error) = rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode))
+    {
+        drop(fd);
+        rustix::fs::unlinkat(folder, name, AtFlags::empty()).ok();
+        return Err(io::Error::from(error));
+    }
+    let mut file = File::from(fd);
+    let filled = file.write_all(content).and_then(|()| file.sync_all());
+    if let Err(error) = filled {
+        drop(file);
+        rustix::fs::unlinkat(folder, name, AtFlags::empty()).ok();
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Most directory entries one leftover scan reads before leaving the rest
+/// for the next call.
+const LEFTOVER_SCAN_BOUND: usize = 1024;
+
+/// Most matching leftover names one scan holds at once.
+const LEFTOVER_NAMES_BOUND: usize = 64;
+
+fn remove_leftovers_at(folder: BorrowedFd<'_>, prefix: &str) {
+    let Ok(entries) = Dir::read_from(folder) else {
+        return;
+    };
+    let mut names: Vec<CString> = Vec::new();
+    for (scanned, entry) in entries.enumerate() {
+        if scanned >= LEFTOVER_SCAN_BOUND || names.len() >= LEFTOVER_NAMES_BOUND {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_owned();
+        let Ok(text) = std::str::from_utf8(name.as_bytes()) else {
+            continue;
+        };
+        let Some(tag) = text
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(".partial"))
+        else {
+            continue;
+        };
+        if tag.len() != 16 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        names.push(name);
+    }
+    for name in names {
+        let Ok(stat) = rustix::fs::statat(folder, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+        else {
+            continue;
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            continue;
+        }
+        let Some(modified) = crate::clock::unix_time_of(stat.st_mtime, stat.st_mtime_nsec) else {
+            continue;
+        };
+        if modified.elapsed().is_ok_and(|age| age > LEFTOVER_AGE) {
+            rustix::fs::unlinkat(folder, name.as_c_str(), AtFlags::empty()).ok();
+        }
+    }
 }
 
 /// A new file at `path`, written and synced.

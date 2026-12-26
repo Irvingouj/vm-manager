@@ -340,6 +340,52 @@ impl Site {
         ("VIBE_CA_FILE", text_of(&self.ca_file))
     }
 
+    /// The request lines the site's TLS front saw after its first `from`
+    /// connections, masked for diagnostics; fails unless every new
+    /// connection completed a TLS handshake for `api.<domain>` and sent
+    /// `Host: api.<domain>:<port>`. No header or raw request is returned.
+    pub fn api_request_lines_since(&self, from: usize, context: &str) -> Vec<String> {
+        let front = self
+            .front
+            .as_ref()
+            .unwrap_or_else(|| panic!("{context}: the site has no TLS front"));
+        let seen = front.settled();
+        let fresh = seen.get(from..).unwrap_or_default();
+        assert!(
+            !fresh.is_empty(),
+            "{context}: expected requests through the TLS front\n{}",
+            front.describe()
+        );
+        let name = crate::tls::api_name();
+        assert!(
+            fresh.iter().all(|s| {
+                s.handshake == crate::tls::Handshake::Completed
+                    && s.server_name.as_deref() == Some(name.as_str())
+            }),
+            "{context}: expected every new connection to ask for {name} and complete TLS\n{}",
+            front.describe()
+        );
+        let requests: Vec<crate::tls::SeenRequest> = fresh
+            .iter()
+            .flat_map(|s| crate::tls::requests(&s.received))
+            .collect();
+        let host = format!("{name}:{}", self.port());
+        let hosts: Vec<String> = requests
+            .iter()
+            .flat_map(|r| r.header_values("host"))
+            .map(|h| crate::connection::masked(&h, &[]))
+            .collect();
+        assert!(
+            !hosts.is_empty() && hosts.iter().all(|h| h.as_str() == host.as_str()),
+            "{context}: expected Host: {host} through the TLS front, got {hosts:?}\n{}",
+            front.describe()
+        );
+        requests
+            .iter()
+            .map(|r| crate::connection::masked(&r.line, &[]))
+            .collect()
+    }
+
     /// `--domain <domain> --resolve 127.0.0.1 --port <the front's port>`:
     /// where the tool reaches the installation.
     pub fn place(&self) -> Vec<String> {
@@ -380,22 +426,36 @@ impl Site {
     }
 
     /// `name`, made by `sub` through the platform's API with
-    /// `description`, its first Version the fixture [`FIXTURE`], shared
-    /// with nobody. Returns `sub`'s tool credential.
-    pub fn application_of(&self, sub: &str, name: &str, description: Option<&str>) -> String {
+    /// `description`, with no Version and no source, so its hosted
+    /// repository starts empty. Returns `sub`'s tool credential.
+    pub fn empty_application_of(&self, sub: &str, name: &str, description: Option<&str>) -> String {
         let credential = self.credential_for(sub);
         let created = bearer(&self.at.vm, "/v1/applications", &credential)
             .method("POST")
             .json(&json!({ "name": name, "description": description }))
             .send();
         created.expect_status(201);
+        credential
+    }
+
+    /// `name`, made by `sub` through the platform's API with
+    /// `description`, its first Version the fixture [`FIXTURE`] with
+    /// verified hosted Git source, shared with nobody. Returns `sub`'s
+    /// tool credential.
+    pub fn application_of(&self, sub: &str, name: &str, description: Option<&str>) -> String {
+        let credential = self.empty_application_of(sub, name, description);
+        let body = self.at.verified_credential_body(
+            &credential,
+            name,
+            &version_body(&fixture_bundle(FIXTURE)),
+        );
         let sent = bearer(
             &self.at.vm,
             &format!("/v1/applications/{name}/versions"),
             &credential,
         )
         .method("POST")
-        .json(&version_body(&fixture_bundle(FIXTURE)))
+        .json(&body)
         .send();
         sent.expect_status(201);
         credential

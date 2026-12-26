@@ -15,6 +15,7 @@ name = "vibe"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 authz = { path = "../authz" }
 # What the program and an engine process say to each other (ADR 0024).
 vibe-protocol = { path = "../protocol", features = ["sql"] }

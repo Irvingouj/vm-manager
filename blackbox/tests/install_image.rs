@@ -18,6 +18,9 @@ use blackbox::install::{
 use blackbox::program::{run_to_exit, vm_binary};
 use blackbox::sdk::repository_root;
 use blackbox::shared_database::token;
+#[path = "support/debian_packages.rs"]
+mod debian_packages;
+use debian_packages::{PACKAGES, copyright_path};
 
 /// Where the image holds the notices of what it is built from.
 const LICENSES: &str = "/usr/share/doc/vibe/THIRD-PARTY-LICENSES";
@@ -228,21 +231,34 @@ fn the_images_labels_say_where_it_comes_from() {
     );
 }
 
-/// The paths of the entries of a tar file (`docker export`), without a
-/// leading `./` or `/`.
-fn tar_paths(file: &Path) -> Vec<String> {
+/// One entry of the exported tar, with the metadata the rootfs checks need.
+struct TarEntry {
+    path: String,
+    is_file: bool,
+    size: u64,
+}
+
+/// Every entry of an exported image rootfs, with its path without a leading
+/// `./` or `/`, whether it is a regular file, and its size.
+fn tar_entries(file: &Path) -> Vec<TarEntry> {
     let mut archive = tar::Archive::new(std::fs::File::open(file).unwrap());
     archive
         .entries()
         .unwrap()
         .map(|e| {
             let e = e.unwrap();
-            e.path()
+            let path = e
+                .path()
                 .unwrap()
                 .to_string_lossy()
                 .trim_start_matches("./")
                 .trim_start_matches('/')
-                .to_owned()
+                .to_owned();
+            TarEntry {
+                path,
+                is_file: e.header().entry_type().is_file(),
+                size: e.size(),
+            }
         })
         .collect()
 }
@@ -263,17 +279,53 @@ fn the_image_holds_no_compiler_no_package_manager_no_shell_and_no_source() {
         ],
         EXPORT_WAIT,
     );
-    let paths = tar_paths(&exported);
+    let entries = tar_entries(&exported);
+    let wanted: BTreeMap<String, &str> = PACKAGES
+        .iter()
+        .map(|package| (copyright_path(package), *package))
+        .collect();
+    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in &entries {
+        let Some(package) = wanted.get(&entry.path) else {
+            continue;
+        };
+        assert!(
+            entry.is_file,
+            "expected /{} to be a regular file in the image, got not a regular file",
+            entry.path
+        );
+        assert!(
+            entry.size > 0,
+            "expected /{} to be non-empty in the image",
+            entry.path
+        );
+        sizes.insert((*package).to_owned(), entry.size);
+    }
+    let missing: Vec<&str> = PACKAGES
+        .iter()
+        .copied()
+        .filter(|package| !sizes.contains_key(*package))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "expected /usr/share/doc/<package>/copyright for every added Debian package in the image, each as a non-empty regular file (including libsmartcols1, even if its contents equal util-linux's); missing: {missing:?}; found sizes: {sizes:?}"
+    );
+    let paths: Vec<String> = entries.into_iter().map(|entry| entry.path).collect();
     assert!(
         paths.iter().any(|p| p == LICENSES.trim_start_matches('/')),
         "expected {LICENSES} in the image"
     );
+    let added_copyrights: BTreeSet<String> = PACKAGES
+        .iter()
+        .map(|package| copyright_path(package))
+        .collect();
     let base_copyrights = paths
         .iter()
         .filter(|p| {
             p.starts_with("usr/share/doc/")
                 && p.ends_with("/copyright")
                 && p.matches('/').count() == 4
+                && !added_copyrights.contains(p.as_str())
         })
         .count();
     assert!(
@@ -712,4 +764,43 @@ fn the_images_notices_are_what_third_party_licenses_sh_writes_for_its_target() {
         in_image == written,
         "expected the image's {LICENSES} to be what `scripts/third-party-licenses.sh --target {target}` writes (CONTRACT.md, \"The first release: The scripts that make it\")"
     );
+}
+
+#[test]
+#[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
+fn prlimit_can_run_git_as_the_image_user_with_only_private_scratch_and_git_data() {
+    let image = image();
+    assert_eq!(inspect_image(&image)["Config"]["User"], "65532:65532");
+    // Anonymous volume populated from the image and removed with the
+    // container. No shell, network, host configuration or host repository.
+    for args in [
+        &[
+            "init",
+            "--bare",
+            "--template=",
+            "/var/lib/vibe/git-data/probe.git",
+        ][..],
+        &["init", "--bare", "--template=", "/tmp/probe.git"],
+        &["hash-object", "--stdin"],
+    ] {
+        let mut run = vec![
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--volume=/var/lib/vibe/git-data",
+            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m,uid=65532,gid=65532,mode=0700",
+            "--entrypoint=/usr/bin/prlimit",
+            &image,
+            "--core=0",
+            "--",
+            "git",
+        ];
+        run.extend_from_slice(args);
+        docker_ok(&run, DOCKER_WAIT);
+    }
 }

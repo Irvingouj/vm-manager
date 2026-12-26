@@ -17,7 +17,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use blackbox::api::{assert_api_error, marked_bundle};
-use blackbox::deploy::{BUILDERS, Deployed, commit_all, deploy, deploy_in_words, signed_in};
+use blackbox::deploy::{
+    BUILDERS, Deployed, commit_all, deploy, deploy_approved, deploy_approved_in_words, signed_in,
+};
 use blackbox::people::{administrator, alice, bob, dana};
 use blackbox::project::{Report, check, manifest_ts};
 use blackbox::sdk::TempProject;
@@ -45,7 +47,7 @@ fn a_deploy_carries_the_files_sends_them_and_the_page_is_served() {
     let machine = signed_in(&vm);
     let files = site();
     let project = static_project("static-deploy", APP, Some(STATIC_PUBLIC), &files);
-    let run = deploy(&machine, &project.dir, &[]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.version, 1);
     let carried_files = carried(&files);
@@ -106,7 +108,7 @@ fn the_manifests_not_found_is_kept_with_the_version_and_a_navigation_is_answered
     let vm = vm();
     let machine = signed_in(&vm);
     let project = static_project("static-spa", APP, Some(STATIC_SPA), &site());
-    Deployed::of(&deploy(&machine, &project.dir, &[]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     let list = vm
@@ -134,14 +136,14 @@ fn a_second_deploy_sends_only_the_files_the_installation_does_not_have() {
     let machine = signed_in(&vm);
     let files = site();
     let project = static_project("static-twice", APP, Some(STATIC_PUBLIC), &files);
-    let first = deploy(&machine, &project.dir, &[]);
+    let first = deploy_approved(&machine, &project.dir, &[]);
     Deployed::of(&first);
     let count = carried(&files).len();
     assert_eq!(first.json()["static"]["sent"], count);
     // Nothing changed: the files are there for this name; none is sent.
     fs::write(project.dir.join("README.md"), "a change outside public\n").unwrap();
     commit_all(&project.dir, "a file outside public");
-    let second = deploy(&machine, &project.dir, &[]);
+    let second = deploy_approved(&machine, &project.dir, &[]);
     Deployed::of(&second);
     assert_eq!(
         second.json()["static"],
@@ -153,7 +155,7 @@ fn a_second_deploy_sends_only_the_files_the_installation_does_not_have() {
     fs::write(project.dir.join("public/app.js"), "console.log(\"two\");\n").unwrap();
     fs::write(project.dir.join("public/new.txt"), "new\n").unwrap();
     commit_all(&project.dir, "two files");
-    let third = deploy_in_words(&machine, &project.dir, &[]);
+    let third = deploy_approved_in_words(&machine, &project.dir, &[]);
     let words = third.ok_text();
     assert!(
         blackbox::project::holds_number(&words, count + 1)
@@ -191,13 +193,13 @@ fn a_deploy_without_static_after_one_with_it_serves_no_file_and_going_back_serve
     let vm = vm();
     let machine = signed_in(&vm);
     let project = static_project("static-without", APP, Some(STATIC_PUBLIC), &site());
-    Deployed::of(&deploy(&machine, &project.dir, &[]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     vm.api_as(&dana().in_groups(&[BUILDERS]))
         .share_with_everyone(APP);
     assert!(get(&vm, "/app.js").header("etag").is_some());
     project.write("manifest.ts", &manifest_with(APP, None));
     commit_all(&project.dir, "no static");
-    let second = deploy(&machine, &project.dir, &[]);
+    let second = deploy_approved(&machine, &project.dir, &[]);
     let printed = Deployed::of(&second);
     assert_eq!(printed.version, 2);
     assert!(
@@ -768,7 +770,7 @@ fn a_version_that_names_a_file_the_installation_lacks_for_its_name_is_refused_an
     let before = api.versions(APP);
     let lacking = File::new("b.txt", "never sent");
     let listing = [first[0].clone(), lacking.clone()];
-    let refused = api.send_version(
+    let refused = api.send_version_verified(
         APP,
         &version_with(&marked_bundle("two"), &static_member("handler", &listing)),
     );
@@ -787,7 +789,7 @@ fn a_version_that_names_a_file_the_installation_lacks_for_its_name_is_refused_an
     let other = vm.api_as(&bob());
     other.create_application("elsewhere").expect_status(201);
     put_file(&other, "elsewhere", lacking.bytes.as_slice()).expect_status(201);
-    let again = api.send_version(
+    let again = api.send_version_verified(
         APP,
         &version_with(&marked_bundle("two"), &static_member("handler", &listing)),
     );
@@ -795,7 +797,7 @@ fn a_version_that_names_a_file_the_installation_lacks_for_its_name_is_refused_an
     // Sending it for this name, the Version is taken, and is Version 2.
     put_file(&api, APP, lacking.bytes.as_slice()).expect_status(201);
     let made = api
-        .send_version(
+        .send_version_verified(
             APP,
             &version_with(&marked_bundle("two"), &static_member("handler", &listing)),
         )
@@ -822,7 +824,8 @@ fn a_version_that_breaks_a_rule_of_the_list_is_refused_naming_the_rule_and_makes
         if let Some((k, v)) = extra {
             member[k] = v;
         }
-        api.send_version(APP, &version_with(&marked_bundle("x"), &member))
+        let body = api.verified_version_body(APP, &version_with(&marked_bundle("x"), &member));
+        api.send_version_raw(APP, &body)
     };
     let entry =
         |path: &str, sha: &str, size: u64| json!({ "path": path, "sha256": sha, "size": size });
@@ -899,15 +902,19 @@ fn a_static_member_that_is_not_the_shape_asked_for_is_malformed() {
         json!([]),
     ];
     for member in bad {
-        let refused = api.send_version(APP, &version_with(&marked_bundle("x"), &member));
+        let body = api.verified_version_body(APP, &version_with(&marked_bundle("x"), &member));
+        let refused = api.send_version_raw(APP, &body);
         assert_api_error(&refused, 400, "malformed");
     }
     assert!(api.versions(APP).is_empty());
     // Absent and null are no static files.
     let mut body = blackbox::api::version_body(&marked_bundle("x"));
-    api.send_version(APP, &body).expect_status(201);
+    api.send_version_verified(APP, &body).expect_status(201);
     body["static"] = Value::Null;
-    let made = api.send_version(APP, &body).expect_status(201).json();
+    let made = api
+        .send_version_verified(APP, &body)
+        .expect_status(201)
+        .json();
     assert!(made.get("static").is_none(), "{made}");
 }
 
@@ -922,7 +929,7 @@ fn a_version_records_its_files_and_one_without_static_has_no_member_and_no_listi
     ];
     publish(&api, APP, "one", "single-page-application", &files);
     let plain = api
-        .send_bundle(APP, &marked_bundle("two"))
+        .send_bundle_verified(APP, &marked_bundle("two"))
         .expect_status(201)
         .json();
     assert!(plain.get("static").is_none(), "{plain}");
@@ -984,7 +991,7 @@ fn going_back_serves_that_versions_files_and_not_found_and_a_version_without_sta
     ];
     publish(&api, APP, "one", "handler", &one);
     send_site_two(&api, &two);
-    api.send_bundle(APP, &marked_bundle("three"))
+    api.send_bundle_verified(APP, &marked_bundle("three"))
         .expect_status(201);
     let text = |target: &str| get(&vm, target);
     let nav = |target: &str| ask(&vm, "GET", target, blackbox::static_files::NAVIGATION);

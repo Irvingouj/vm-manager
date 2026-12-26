@@ -11,6 +11,7 @@ use crate::platform_db::{DbError, FromRow, Transaction, column};
 use crate::user::User;
 
 struct Locked {
+    private: super::types::PrivateFiles,
     id: i64,
     serving: Option<u64>,
 }
@@ -21,6 +22,7 @@ impl FromRow for Locked {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             id: column(row, "id")?,
+            private: super::types::PrivateFiles::from_row(row)?,
             serving: column::<Option<i32>>(row, "serving_version")?
                 .map(number_of)
                 .transpose()?,
@@ -38,6 +40,10 @@ pub(super) struct Contributor<'a, 'db> {
 }
 
 impl<'a, 'db> Contributor<'a, 'db> {
+    pub(super) fn private_files(&self) -> super::types::PrivateFiles {
+        self.locked.private
+    }
+
     pub(super) fn id(&self) -> i64 {
         self.locked.id
     }
@@ -102,7 +108,7 @@ impl<'a, 'db> Checked<'a, 'db> {
 
 enum Purpose {
     Edit,
-    Record(i64),
+    Record,
 }
 
 impl Registry {
@@ -111,9 +117,10 @@ impl Registry {
         transaction: Transaction<'db>,
         name: &'a ApplicationName,
         user: &'a User,
+        expected: i64,
     ) -> Result<Decision<Contributor<'a, 'db>>, DbError> {
         let checked = self
-            .check_write(transaction, name, user, Purpose::Edit)
+            .check_write(transaction, name, user, expected, Purpose::Edit)
             .await?;
         Ok(match checked {
             Decision::Allowed(checked) => Decision::Allowed(checked.contributor),
@@ -128,7 +135,7 @@ impl Registry {
         user: &'a User,
         prepared_for: i64,
     ) -> Result<Decision<Checked<'a, 'db>>, DbError> {
-        self.check_write(transaction, name, user, Purpose::Record(prepared_for))
+        self.check_write(transaction, name, user, prepared_for, Purpose::Record)
             .await
     }
 
@@ -137,46 +144,24 @@ impl Registry {
         transaction: Transaction<'db>,
         name: &'a ApplicationName,
         user: &'a User,
+        expected: i64,
         purpose: Purpose,
     ) -> Result<Decision<Checked<'a, 'db>>, DbError> {
         let Some(found) = transaction
             .query_opt(
-                "SELECT id, serving_version FROM applications WHERE name = $1 FOR UPDATE",
-                &[&name.as_str()],
+                "SELECT id, serving_version, private_by_id FROM applications WHERE expires_at IS NULL AND name = $1 AND id = $2 FOR UPDATE",
+                &[&name.as_str(),&expected],
             )
             .await?
         else {
             return Ok(Decision::Refused(Denied::Missing));
         };
         let locked = Locked::from_row(&found)?;
-        let recording = match purpose {
-            Purpose::Edit => false,
-            Purpose::Record(expected) if locked.id == expected => true,
-            Purpose::Record(_) => return Ok(Decision::Refused(Denied::Missing)),
-        };
         // The signed-in directory Groups stay with this User. Take their
         // platform Groups from memory only after the wait. An unknown
         // membership still lets a direct or directory entry decide.
-        let platform = self.membership().groups_of(user.id.as_str());
-        let row = transaction
-            .query_one(
-                concat!(
-                    "SELECT ",
-                    is_contributor!("$1", "$2", "$3", "$4"),
-                    " AS is_contributor,
-                        CASE WHEN $5 THEN (
-                            SELECT v.migrations FROM versions v WHERE v.application_id = $1
-                            ORDER BY v.number DESC LIMIT 1
-                        ) END AS migrations"
-                ),
-                &[
-                    &locked.id,
-                    &user.id.as_str(),
-                    &user.groups,
-                    &platform,
-                    &recording,
-                ],
-            )
+        let row = self
+            .current_standing(&transaction, locked.id, user, purpose)
             .await?;
         if let Some(why) = Standing::from_row(&row)?.edit_refusal() {
             return Ok(Decision::Refused(why));
@@ -190,5 +175,57 @@ impl Registry {
             },
             previous: recorded_of(column(&row, "migrations")?),
         }))
+    }
+
+    /// Recheck standing under the Application lock the caller already holds,
+    /// taking mutable platform Group membership as it is now.
+    pub(super) async fn recheck_standing(
+        &self,
+        contributor: &Contributor<'_, '_>,
+        user: &User,
+    ) -> Result<Decision<()>, DbError> {
+        let row = self
+            .current_standing(
+                contributor.transaction(),
+                contributor.id(),
+                user,
+                Purpose::Edit,
+            )
+            .await?;
+        Ok(match Standing::from_row(&row)?.edit_refusal() {
+            Some(why) => Decision::Refused(why),
+            None => Decision::Allowed(()),
+        })
+    }
+
+    async fn current_standing(
+        &self,
+        transaction: &Transaction<'_>,
+        id: i64,
+        user: &User,
+        purpose: Purpose,
+    ) -> Result<Row, DbError> {
+        let platform = self.membership().groups_of(user.id.as_str());
+        let row = transaction
+            .query_one(
+                concat!(
+                    "SELECT ",
+                    is_contributor!("$1", "$2", "$3", "$4"),
+                    " AS is_contributor,
+                        CASE WHEN $5 THEN (
+                            SELECT v.migrations FROM versions v WHERE v.application_id = $1
+                            ORDER BY v.number DESC LIMIT 1
+                        ) END AS migrations"
+                ),
+                &[
+                    &id,
+                    &user.id.as_str(),
+                    &user.groups,
+                    &platform,
+                    &matches!(purpose, Purpose::Record),
+                ],
+            )
+            .await?;
+        Ok(row)
     }
 }

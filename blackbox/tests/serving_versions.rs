@@ -55,7 +55,7 @@ fn once_the_first_version_is_sent_requests_are_served_by_it() {
     api.create_application("board").expect_status(201);
     // Shared with everyone: this test is not about who can open it.
     api.share_with_everyone("board");
-    api.send_bundle("board", &marked_bundle("first"))
+    api.send_bundle_verified("board", &marked_bundle("first"))
         .expect_status(201);
     assert_eq!(api.application("board")["serving_version"], 1);
     for user in [alice(), bob().in_groups(&["staff"]), carol()] {
@@ -74,7 +74,7 @@ fn the_second_version_takes_over_the_first_is_unchanged_and_both_are_listed() {
     let first_read_before = api.get_version("board", 1);
     first_read_before.expect_status(200);
 
-    let second = api.send_bundle("board", &marked_bundle("second"));
+    let second = api.send_bundle_verified("board", &marked_bundle("second"));
     second.expect_status(201);
     let second = second.json();
     assert_eq!(second["number"], 2, "number in {second}");
@@ -125,7 +125,7 @@ fn every_request_sent_after_the_201_is_served_by_the_new_version() {
     api.create_with_bundle("board", &marked_bundle("v1"));
     for n in 2..=8_u64 {
         let marker = format!("v{n}");
-        api.send_bundle("board", &marked_bundle(&marker))
+        api.send_bundle_verified("board", &marked_bundle(&marker))
             .expect_status(201);
         let response = vm.get_as(&bob().in_groups(&["staff"]), "board", "/");
         assert_served_by(&vm, &response, "board", &marker, n);
@@ -149,7 +149,7 @@ fn a_request_in_flight_finishes_on_the_version_it_started_on() {
         let started = vm.wait_for_record("the slow request to have started", |r| {
             event(r) == "printed" && r["message"].as_str().is_some_and(|m| m.contains(token))
         });
-        let sent = api.send_bundle("board", &marked_bundle("second"));
+        let sent = api.send_bundle_verified("board", &marked_bundle("second"));
         sent.expect_status(201);
         let received_201 = Instant::now();
         let after = vm.get_as(&carol(), "board", "/");
@@ -195,7 +195,7 @@ fn under_steady_traffic_no_request_sent_after_a_201_is_served_by_an_older_versio
         let mut received = Vec::new();
         for n in 2..=6_u64 {
             thread::sleep(Duration::from_millis(100));
-            api.send_bundle("board", &marked_bundle(&format!("n{n}")))
+            api.send_bundle_verified("board", &marked_bundle(&format!("n{n}")))
                 .expect_status(201);
             received.push((n, Instant::now()));
         }
@@ -244,14 +244,14 @@ fn a_bundle_that_throws_at_load_is_refused_and_makes_no_version() {
     let vm = vm();
     let api = vm.api_as(&alice());
     api.create_application("broken").expect_status(201);
-    let refused = api.send_bundle("broken", &fixture_bundle("throws-at-load.js"));
+    let refused = api.send_bundle_verified("broken", &fixture_bundle("throws-at-load.js"));
     blackbox::assert_api_error(&refused, 422, "load-threw");
     assert_eq!(api.versions("broken"), Vec::<serde_json::Value>::new());
     assert_eq!(
         api.application("broken")["serving_version"],
         serde_json::Value::Null
     );
-    api.send_bundle("broken", &marked_bundle("fixed"))
+    api.send_bundle_verified("broken", &marked_bundle("fixed"))
         .expect_status(201);
     assert_served_by(
         &vm,
@@ -281,14 +281,14 @@ fn a_bundle_that_is_not_javascript_or_has_no_handler_is_refused_and_makes_no_ver
     {
         let name = format!("not-a-script-{n}");
         api.create_application(&name).expect_status(201);
-        let refused = api.send_bundle(&name, bundle);
+        let refused = api.send_bundle_verified(&name, bundle);
         blackbox::assert_api_error(&refused, 422, reason);
         assert_eq!(
             api.versions(&name),
             Vec::<serde_json::Value>::new(),
             "{bundle:?}: no Version"
         );
-        let sent = api.send_bundle(&name, &marked_bundle("good"));
+        let sent = api.send_bundle_verified(&name, &marked_bundle("good"));
         sent.expect_status(201);
         assert_eq!(sent.json()["number"], 1, "{bundle:?}: no number used up");
     }

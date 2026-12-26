@@ -50,14 +50,13 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
-use crate::application_name::ApplicationName;
 use crate::boundary::{
     BodyDescription, BodyHandoff, BodyMessage, CallAnswer, CallHead, EngineAnswer,
-    EngineAnswerBody, EngineEnd, EngineMessage, EngineRequest, HeaderText, LoadError, RequestBody,
-    RequestHead, VersionKey,
+    EngineAnswerBody, EngineApplication, EngineEnd, EngineMessage, EngineRequest, HeaderText,
+    LoadError, RequestBody, RequestHead, VersionKey,
 };
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BODY_CHUNK: usize = 64 * 1024;
@@ -324,7 +323,7 @@ impl From<h2::Error> for ExchangeError {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EngineConfig {
-    pub application: ApplicationName,
+    pub application: EngineApplication,
     pub threads: usize,
     pub requests_per_thread: usize,
     pub queue_per_thread: usize,

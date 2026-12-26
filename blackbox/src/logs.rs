@@ -402,14 +402,11 @@ pub fn read_after(
     panic!("the harness's own bound: more than 100,000 pages of logs");
 }
 
-/// A `git_commit` of 40 hex digits told apart from the others by any of
-/// its first digits: `n`'s hex digit, 40 times (`n` from 1 to 15).
+/// The `n`th real commit of the hosted-source fixture (`n` from 1 to 15),
+/// as 40 lowercase hex digits. Tests that need distinct commits use these
+/// so every Version's source can be published and verified in built-in Git.
 pub fn commit_of(n: u64) -> String {
-    assert!(
-        (1..16).contains(&n),
-        "the harness's own bound: commit_of(1..=15)"
-    );
-    format!("{n:x}").repeat(40)
+    crate::source::commit_of(n)
 }
 
 /// The body of a Version: this bundle, nothing declared, this commit.

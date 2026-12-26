@@ -4,6 +4,7 @@
 //! reads its `AGENTS.md`.
 
 use blackbox::project::{new_project, squashed};
+use blackbox::release::read_repository_file;
 use blackbox::tool::Machine;
 
 #[test]
@@ -19,6 +20,10 @@ fn agents_md_says_a_files_body_is_a_stream_and_how_a_download_and_an_upload_are_
             "Storage is reached through `ctx.user().storage(name)`",
         ),
         ("ctx.user().db(", "beside `ctx.user().db(name)`"),
+        (
+            "ctx.app().ownStorage()",
+            "Application private Storage uses `ctx.app().ownStorage()`",
+        ),
         (
             "kind: \"storage\"",
             "a Storage Resource is declared with `kind: \"storage\"`",
@@ -54,6 +59,10 @@ fn agents_md_says_a_files_body_is_a_stream_and_how_a_download_and_an_upload_are_
     assert!(
         flat.contains("stream"),
         "expected AGENTS.md to say that a file's body is a stream\n{text}"
+    );
+    assert!(
+        !flat.contains("ctx.user().ownStorage()"),
+        "expected AGENTS.md to mention no built-in User Storage\n{text}"
     );
     assert!(
         text.lines().count() <= 120,
@@ -92,4 +101,30 @@ fn agents_md_says_how_a_players_range_request_is_answered() {
         "expected at most 120 lines, got {}",
         text.lines().count()
     );
+}
+
+#[test]
+fn storage_reference_and_deployment_guide_name_only_application_private_storage() {
+    let machine = Machine::new();
+    let docs = machine.run(&["docs", "storage", "--json"]).ok_json();
+    let body = docs["topics"][0]["body"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the storage docs have no body: {docs}"));
+    let file = read_repository_file("crates/vibe/src/tool/storage.md");
+    let readme = read_repository_file("deploy/README.md");
+    for (name, text) in [
+        ("vibe docs storage", body),
+        ("crates/vibe/src/tool/storage.md", file.as_str()),
+        ("deploy/README.md", readme.as_str()),
+    ] {
+        let flat = squashed(text);
+        assert!(
+            flat.contains("ctx.app().ownStorage()"),
+            "{name} does not name `ctx.app().ownStorage()`\n{text}"
+        );
+        assert!(
+            !flat.contains("ctx.user().ownStorage()"),
+            "{name} still names the removed `ctx.user().ownStorage()`\n{text}"
+        );
+    }
 }

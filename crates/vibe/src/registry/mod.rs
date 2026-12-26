@@ -79,6 +79,7 @@ use tokio::sync::Semaphore;
 use crate::log;
 use crate::own_db::OwnDatabases;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
+use crate::storage::PrivateRoot;
 
 /// SQL: whether the entry `e` (of `application_entries`) names the person
 /// whose id is `$user`, whose Groups from the directory are `$groups` and
@@ -127,6 +128,7 @@ mod commands;
 mod contributor;
 pub(crate) mod drift;
 mod memory;
+mod retention;
 mod rows;
 mod static_files;
 mod types;
@@ -138,7 +140,7 @@ use types::Lists;
 
 pub use admin::{AdminApplication, SwitchChange, Switched};
 pub use applications::BoundLists;
-pub(crate) use commands::Editor;
+pub(crate) use commands::{Attempt, Editor, Push};
 pub(crate) use contributor::Decision;
 pub use contributor::Denied;
 pub use memory::{ForRequest, Known};
@@ -148,11 +150,54 @@ pub use types::{
     DeclaredAccess, Disabled, Entry, Found, GroupsUnknown, Held, Kept, List, ListedApplication,
     Listing, MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewStatic, NewVersion,
     Resource, Seen, Sent, Serving, ShownApplication, ShownPerson, Standing, StaticSummary, Stop,
-    Switch, VersionRecord, WentBack, is_dns_label,
+    Switch, VersionRecord, VersionSource, WentBack, is_dns_label,
 };
 pub(crate) use visibility::{Summary, Viewing};
 
+async fn git_namespace(db: &impl crate::platform_db::Prepared) -> Result<Option<String>, DbError> {
+    db.query_opt("SELECT namespace FROM hosted_git_store WHERE scope=0", &[])
+        .await?
+        .map(|row| crate::platform_db::column(&row, "namespace"))
+        .transpose()
+}
+
+async fn ensure_git_namespace(
+    client: &impl crate::platform_db::Prepared,
+) -> Result<String, DbError> {
+    if let Some(existing) = git_namespace(client).await? {
+        return Ok(existing);
+    }
+    let candidate = crate::random::hex::<16>()
+        .map_err(|_| DbError::unexpected("no randomness for Git storage"))?;
+    client
+        .execute(
+            "INSERT INTO hosted_git_store (namespace) VALUES ($1) ON CONFLICT DO NOTHING",
+            &[&candidate],
+        )
+        .await?;
+    git_namespace(client)
+        .await?
+        .ok_or_else(|| DbError::unexpected("missing Git namespace"))
+}
+
+/// Shared by every Version and retained across deletion until restoration
+/// is permanently closed. A late Logs write holds only its original counts.
+#[derive(Debug)]
+pub(crate) struct LogCounts {
+    pub id: i64,
+    pub queue_drops: Mutex<u64>,
+    pub writer: Mutex<LogProgress>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LogProgress {
+    pub unwritten: u64,
+    pub since_trim: Option<u64>,
+}
+
 pub struct Registry {
+    pub(crate) source_installation: String,
+    git: crate::hosted_git::Repositories,
     issuer: crate::serving::Issuer,
     database: Arc<PlatformDatabase>,
     own: Arc<OwnDatabases>,
@@ -166,14 +211,21 @@ pub struct Registry {
     /// crate::resources: at most [`crate::resources::READ_BACKS`] in the
     /// program. A request that finds them all taken is `503` at once.
     reading_back: Arc<Semaphore>,
-    /// Each Application's [`Stop`], by name: one per Application a request
-    /// was given (so at most one per Application). Taken only while
+    /// One per Application with requests or a pending deletion. Taken only while
     /// [`Registry::held`] is held (read or written), after it, and never
     /// across an await.
-    stops: Mutex<HashMap<Arc<ApplicationName>, Arc<Stop>>>,
+    requests: Mutex<HashMap<Arc<ApplicationName>, memory::Requests>>,
+    /// At most one per live or restorable Application. Insert only during
+    /// lookup under `held`, before deletion can invalidate the snapshot.
+    log_counts: Mutex<HashMap<i64, Arc<LogCounts>>>,
     /// Who is in each Group of the platform (crate::administrators follows
     /// it): what an opening is decided with, taken at each request.
     groups: Arc<crate::platform_groups::GroupsMemory>,
+    /// The installation's retention period for future deletions, from memory.
+    retention: Arc<crate::retention::Installation>,
+    /// The bound private Storage root, for deleting an expired
+    /// Application's private namespaces.
+    private_root: Arc<PrivateRoot>,
     /// What loads a bundle sent to be a Version (the runner, given once it is
     /// started by `platform`). Until then a Version cannot be loaded, and
     /// is not made ("A Version is never made unchecked").
@@ -213,7 +265,10 @@ impl ProjectVersions<'_> {
         builder: &crate::user::User,
         keep: u32,
     ) -> Result<Sent, DbError> {
-        let sent = self.0.send_version(name, version, builder).await?;
+        let sent = match self.0.edit(name, builder).await? {
+            Decision::Allowed(editor) => editor.send(version).await?,
+            Decision::Refused(why) => Sent::Denied(why),
+        };
         if matches!(sent, Sent::Sent(_)) {
             self.0.forget_versions(name, keep).await?;
         }
@@ -222,6 +277,10 @@ impl ProjectVersions<'_> {
 }
 
 impl Registry {
+    pub(crate) async fn stop_git(&self, limit: std::time::Duration) {
+        self.git.stop(limit).await;
+    }
+
     pub(crate) fn project_versions<'a>(
         self: &'a Arc<Self>,
         project: &'a crate::platform_db::project::Project,
@@ -262,7 +321,15 @@ impl Registry {
         own: Arc<OwnDatabases>,
         reading_back: Arc<Semaphore>,
         groups: Arc<crate::platform_groups::GroupsMemory>,
+        retention: Arc<crate::retention::Installation>,
+        private_root: Arc<PrivateRoot>,
     ) -> Result<Self, DbError> {
+        let namespace = database
+            .pool()
+            .run(async |client: &mut Client| ensure_git_namespace(client).await)
+            .await?;
+        let source_installation =
+            crate::hex::sha256(format!("vibe-source-installation-v2\0{namespace}").as_bytes());
         let (applications, entries, mut files) = database
             .pool()
             .run(async |client: &mut Client| {
@@ -273,7 +340,7 @@ impl Registry {
                     .batch_execute("SET LOCAL synchronous_commit = off")
                     .await?;
                 let locked = transaction
-                    .query("SELECT id FROM applications FOR SHARE SKIP LOCKED", &[])
+                    .query("SELECT id FROM applications WHERE expires_at IS NULL FOR SHARE SKIP LOCKED", &[])
                     .await?;
                 let locked: Vec<i64> = locked
                     .iter()
@@ -283,7 +350,7 @@ impl Registry {
                 let applications = transaction
                     .query(
                         "SELECT a.id, a.name, a.lists_generation, a.serving_generation,
-                                a.id = ANY ($1) AS locked, v.number AS serving_number,
+                                a.id = ANY ($1) AS locked, a.id AS serving_id, a.private_by_id, v.number AS serving_number,
                                 v.not_found AS serving_not_found,
                                 v.bundle AS serving_bundle,
                                 v.declared_access AS serving_declared_access,
@@ -291,7 +358,7 @@ impl Registry {
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
-                                             AND a.id = ANY ($1)",
+                                             AND a.id = ANY ($1) WHERE a.expires_at IS NULL",
                         &[&locked],
                     )
                     .await?;
@@ -326,7 +393,10 @@ impl Registry {
             if !loaded.locked {
                 unknown.push(Arc::clone(&name));
                 let epoch = forgotten.fetch_add(1, Ordering::Relaxed);
-                let seen = Seen::default();
+                let seen = Seen {
+                    id: loaded.id,
+                    ..Seen::default()
+                };
                 held.insert(name, Held::Unknown { seen, epoch });
                 continue;
             }
@@ -343,15 +413,20 @@ impl Registry {
             ));
         }
         Ok(Self {
+            source_installation,
             issuer: crate::serving::Issuer::default(),
             database,
             own,
             held: RwLock::new(held),
             forgotten,
             reading_back,
-            stops: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
+            log_counts: Mutex::default(),
             groups,
+            retention,
+            private_root,
             loader: std::sync::OnceLock::new(),
+            git: crate::hosted_git::Repositories::default(),
         })
     }
 

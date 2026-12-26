@@ -138,10 +138,12 @@ pub(super) struct Scratch {
 
 impl Scratch {
     pub(super) fn make(who: &Who) -> io::Result<Self> {
+        Self::under(who, &crate::config::settings().temp_dir)
+    }
+
+    pub(super) fn under(who: &Who, parent: &Path) -> io::Result<Self> {
         let hex = crate::random::hex::<16>().map_err(io::Error::other)?;
-        let path = crate::config::settings()
-            .temp_dir
-            .join(format!("{}-{hex}", who.folder));
+        let path = parent.join(format!("{}-{hex}", who.folder));
         crate::disk::create_private_folder(&path)?;
         Ok(Self { path })
     }
@@ -270,11 +272,14 @@ impl<'a> Cx<'a> {
     /// bounded by `out` and `err`, inside the command's time).
     pub(super) async fn git<O: Sink, E: Sink>(
         &self,
+        repository: &super::source::Repository,
         args: &[&OsStr],
         out: O,
         err: E,
     ) -> io::Result<child::Ran<O, E>> {
-        child::run("git", self.project, self.own, args, out, err).await
+        let mut command = repository.command(self.project);
+        command.args(args).env("TMPDIR", self.own);
+        child::run_command(command, out, err).await
     }
 }
 

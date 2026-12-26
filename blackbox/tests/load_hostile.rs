@@ -51,7 +51,7 @@ fn send_beside_the_other(vm: &Vm, name: &str, bundle: &str) -> Response {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application(name).expect_status(201);
     thread::scope(|scope| {
-        let sent = scope.spawn(|| api.send_bundle(name, bundle));
+        let sent = scope.spawn(|| api.send_bundle_verified(name, bundle));
         thread::sleep(Duration::from_millis(200));
         other_is_served(vm, "while the load runs");
         let sent = sent.join().unwrap();
@@ -104,7 +104,7 @@ fn nine_loads_that_never_end_at_once_are_all_answered_and_none_is_a_version() {
             .iter()
             .map(|name| {
                 let api = &api;
-                scope.spawn(move || api.send_bundle(name, "for (;;) {}\n"))
+                scope.spawn(move || api.send_bundle_verified(name, "for (;;) {}\n"))
             })
             .collect();
         sent.into_iter().map(|s| s.join().unwrap()).collect()

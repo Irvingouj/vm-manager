@@ -202,7 +202,6 @@ function context(raw, structures) {
         }
         return db;
     };
-    let userFiles;
     let appFiles;
     const files = (name, as) => {
         // A call forced past the types still goes to the shared target reader.
@@ -244,7 +243,6 @@ function context(raw, structures) {
                 }),
                 db: (name) => handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
                 ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
-                ownStorage: () => (userFiles ??= storageHandle({ own: true, as: OperationActorWords.user }, run)),
                 storage: (name) => files(name, OperationActorWords.user),
             });
         },

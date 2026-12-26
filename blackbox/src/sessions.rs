@@ -66,6 +66,47 @@ pub fn post_as_tool(at: &Installation, credential: &str, target: &str, body: &Va
         .send()
 }
 
+/// The ordinary Version fixture body with verified hosted Git source
+/// attached for the holder of `credential` (product decision #202).
+pub fn verified_tool_body(
+    at: &Installation,
+    credential: &str,
+    application: &str,
+    body: &Value,
+) -> Value {
+    crate::source::verified_version_body_bearer(&at.vm, credential, application, body)
+}
+
+/// Sends an ordinary fixture Version with a tool credential, attaching
+/// verified hosted Git source. Fails loudly on a malformed body.
+pub fn send_tool_version_verified(
+    at: &Installation,
+    credential: &str,
+    application: &str,
+    body: &Value,
+) -> Response {
+    let verified = verified_tool_body(at, credential, application, body);
+    post_as_tool(
+        at,
+        credential,
+        &format!("/v1/applications/{application}/versions"),
+        &verified,
+    )
+}
+
+impl Installation {
+    /// The ordinary Version fixture body with verified source for the holder
+    /// of `credential` (used by walks and tool-credential tests).
+    pub fn verified_credential_body(
+        &self,
+        credential: &str,
+        application: &str,
+        body: &Value,
+    ) -> Value {
+        verified_tool_body(self, credential, application, body)
+    }
+}
+
 /// Creates the Application `name` as the holder of `credential` and sends
 /// `fixtures/honest.js` as its first Version, shared with nobody; fails
 /// unless each is `201`.
@@ -77,10 +118,10 @@ pub fn application_of_tool(at: &Installation, credential: &str, name: &str) {
         &serde_json::json!({ "name": name }),
     );
     assert_eq!(made.status, 201, "creating {name:?}\n{}", made.describe());
-    let sent = post_as_tool(
+    let sent = send_tool_version_verified(
         at,
         credential,
-        &format!("/v1/applications/{name}/versions"),
+        name,
         &crate::api::version_body(&crate::vm::fixture_bundle(crate::sharing::TRACED)),
     );
     assert_eq!(

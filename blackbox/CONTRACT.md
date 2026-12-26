@@ -235,7 +235,7 @@ The creator is its first Contributor. A `description` of `null` is the same as n
   "git_commit": "<40 hex characters>" }
 ```
 
-All three fields are required (and, from the ticket "Static files", an optional `static`: "Static files: On the platform's API"). `declared_access.resources` may be an empty object; `kind` is `postgres`; `access` is `structure`, `read` or `write`. `bundle` is any text, and a Version is made only of a bundle that loads ("A Version is made only of a bundle that loads": until that ticket what did not run was still a Version). Answers `201` with the Version, which from then on is the Application's serving Version:
+All three fields are required (and, from the ticket "Static files", an optional `static`: "Static files: On the platform's API"; and from Git hosting, the required verified-source fields `application_id` and `hosted_receipt`: "Every new Version requires verified source" below). `declared_access.resources` may be an empty object; `kind` is `postgres`; `access` is `structure`, `read` or `write`. `bundle` is any text, and a Version is made only of a bundle that loads ("A Version is made only of a bundle that loads": until that ticket what did not run was still a Version). Answers `201` with the Version, which from then on is the Application's serving Version:
 
 ```json
 { "application": "incident-board", "number": 1, "declared_access": { ... }, "git_commit": "...",
@@ -478,7 +478,20 @@ env.VM.invoke("query",   { resource: "devops", sql, params })          // as bef
 - **Acting as the Application is only for the own database.** `as: "application"` with a `resource` is refused with `not-own-database` (`refusal.resource` names it), whatever is declared or granted: Grants are held by Users. It is checked right after `no-request`, before anything about the Resource.
 - Everything else is as on a shared database: `query` runs in a read-only transaction and `execute` in a read-write one, as the runtime role; one statement; the statement check; the limits; the answers and errors; a connection returned only clean.
 - The identity label has a fourth setting, `vm.actor`: `user` or `application`. `vm.user` is the User in flight for both actors. It stays a label here too; what cannot be forged is `vm.identity()` ("Identity and Change history in the own database").
-- Before an Application's first Version there is no own database; there is also no Version to serve, so no operation can reach that state.
+- Before the first deployment attempt there is no own database. A failed
+  first attempt may leave one under that Application id. Until a Version
+  is recorded there is no Application code to serve.
+- If Postgres creates the own database but the platform loses the reply,
+  or installation commits in the own database but publishing readiness
+  and the form fails, the failed attempt records no Version and runs no
+  Application migration. Release the setup locks. Retrying the deployment,
+  including after a restart, uses the same database and roles, finishes
+  setup, and applies the pending migration once. A restart alone must not
+  publish an unfinished first deployment.
+- On expiry, reclaim an unfinished own database even if the `vm` schema
+  was never installed. Close its logins, drain any existing outbox and
+  keep the name reserved until the database is gone. A replacement with
+  the same name can deploy with a fresh database and fresh roles.
 - At startup with the installation key, provision an empty own database for an Application whose Versions all predate platform structure step 3 (which introduced own databases), with empty migration lists and no existing own database record. Preserve its Versions and serving selection. Resume an interrupted provisioning at the next start. Never infer an empty database from a missing record for a later Version or one with migrations.
 - If `vibe serve` fails before listening in the test rig, include a bounded tail of the server log from the Postgres instance selected for that platform database, including a private fixture. Mask credentials and omit SQL statements and parameters from this diagnostic.
 
@@ -1472,6 +1485,14 @@ original exit status and existing command error mappings are preserved and
 are never changed or replaced by supervisor or cleanup status. On a
 platform without an equivalent unprivileged completion primitive, a timeout
 or fixed delay is not reported as success.
+This Linux completion guarantee includes an approved `vibe_push` to an
+existing Application while local Git verifies the pack before upload.
+If MCP input closes while Git has stopped consuming a pack larger than
+its input pipe, the session finishes within its usual shutdown bound.
+At successful session exit the supervisor, CLI, guard, Git and its
+descendants have exited. The remote tip, push records and serving Version
+remain unchanged. This check concerns cancellation before transmission.
+
 On Linux the supervisor's control connection is a connected Unix stream
 socket on standard input (chosen by the agent). If given a pipe, a regular
 file or a terminal instead, the internal supervisor entry exits nonzero
@@ -1720,7 +1741,7 @@ vibe deploy [--project <directory>] [--allow-data-loss] [--timeout <seconds>] [-
 The project, `node`, the packages, the folder of its own in `TMPDIR`, the process groups, an interruption and the way a tool's words are quoted are as for `vibe check`. `--timeout` (300 seconds without it; `deploy-timed-out`, the message naming what it was doing) holds everything the command does on the machine; sending the Version has its own end, below. What is looked at, in this order, each ending the command when it does not hold:
 
 1. The command line (`2`), the project (`not-a-project`), the sign-in (`4`).
-2. **Git.** `git` on the `PATH` (`git-missing`, exit code `1`); the project is inside a Git repository with at least one commit (`not-a-repository`, exit code `1`; also a repository whose commits are not named by 40 hex digits, the SHA-256 object format, since the platform records a commit by them); and **nothing of the project's folder is uncommitted**: no file changed, staged, removed or untracked (ignored files do not count), else reason `uncommitted-changes`, exit code `1`, with `"files": [ "<path relative to the project>", ... ]` (each file by its own path, also those of a folder git does not know and those whose names have spaces or other letters, a file renamed by both its names, in the order of their paths; at most 50, and `"more": <n>` when there are more), and a message that says to commit them and deploy again. The Version's commit is the repository's `HEAD`.
+2. **Git.** `git` on the `PATH` (`git-missing`, exit code `1`); the project directory is the working-tree root of a Git repository with at least one commit as Git itself reports it through read-only discovery (`not-a-repository`, exit code `1` for missing or invalid repository metadata or no commit; also a repository whose commits are not named by 40 hex digits, the SHA-256 object format, since the platform records a commit by them); a project for which Git reports a different working-tree root, including a stale `.git` marker inside an enclosing repository, `core.worktree` elsewhere or a strict subdirectory is refused as `nested-project` (see "A dedicated repository rooted at the project" under "Git hosting"); and **nothing of the project's folder is uncommitted**: no file changed, staged, removed or untracked (ignored files do not count), else reason `uncommitted-changes`, exit code `1`, with `"files": [ "<path relative to the project>", ... ]` (each file by its own path, also those of a folder git does not know and those whose names have spaces or other letters, a file renamed by both its names, in the order of their paths; at most 50, and `"more": <n>` when there are more), and a message that says to commit them and deploy again. The Version's commit is the repository's `HEAD`.
 3. `node` and the packages, as for `vibe check`.
 4. **The Application.** A Manifest that cannot be read has no name to look for: this step is left out and the checks of step 6 end the deploy. When the installation has an Application of the Manifest's name and the User is not a Contributor of it: exit code `3`, reason `not-a-contributor`; the message names its Contributors and says to ask one of them, or to choose another `name` in `manifest.ts`. Nothing is built or sent. When it has none, the deploy will create it.
 5. **Each declared Resource is pulled again**, as `vibe pull` does. A structure that has changed since it was pulled is written into `resources/<name>/` (the only files a deploy changes in the project). A Resource the User holds no Grant on cannot be pulled, and neither can one whose shared database does not answer (`structure-unavailable`): the pulled definition in the project is used as it is, with the fingerprint its second line gives, and the deploy warns (below). A declared Resource that is not registered, or not pulled, is left to the checks.
@@ -1754,8 +1775,11 @@ Exit code `0`:
 - `migration-failed` (`422`): exit code `1`, the reason, and beside it `migration`, `code` and `database_message` as the API gave them; the message has the database's error and says that nothing was changed and that the Version that was serving, when there was one, goes on serving.
 - `migration-refused` (`422`): exit code `1`, with `rule` and `migration`.
 - `not-a-contributor` (`403`, when the User stopped being one meanwhile), `migrations-diverged` (`409`), `too-large` (`413`: the bundle and the migrations together are over 16 MiB): the API's reason and message, exit code `3` for the first and `1` for the others.
-- **An Application this deploy created stays** when its Version is then not taken, whichever way the deploy ends after creating it (a refusal above, no answer): it has no Version and nothing is at its address. The error then has `"created": true` beside its reason, and its message says that the Application now exists with no Version. The next deploy has `created` false.
-- Sending a Version waits up to 120 seconds for the answer (migrations run before it). Past that: exit code `1`, reason `unreachable`, and the message says the Version may or may not have gone live and to look with `vibe applications` before deploying again.
+- **A creation is confirmed only by its successful matching `201` answer** (`POST /v1/applications`: the requested name, `contributor: true`, and a positive `application_id`). That confirmation is the fact that this deploy created an Application; it is not a claim that the same-name Application exists now or has no Version if it was later deleted or replaced. A later failed identity check stops the deploy and never replaces or adopts that Application's identity or a same-name lookup's id; its error does not assert that the current same-name Application is that creation or has no Version. A definite refusal of the create request, including `409 name-taken`, proves this deploy did not create an Application: it keeps its normal refusal with neither `"created": true` nor a may-have-been-created warning.
+- **A create request whose outcome is unknown is not a confirmation.** If the request to create the Application may have reached the installation but no answer establishes whether it was created (lost or cut connection, timeout, interruption after sending, malformed or incomplete answer, or an ambiguous `5xx`), the error must not set `"created": true` and must not say that the Application exists or has no Version. It says the Application may have been created, tells the person to check `vibe applications`, and requires a fresh explicit confirmation before trying again. It never queries a same-name Application to adopt its id or to continue this deployment. A failure proved to happen before the request was sent keeps its existing pre-send error without that warning.
+- **An Application this deploy created stays** when its Version is then not taken, whichever way the deploy ends after creating it. `"created": true` records that confirmed creation even when the Application is later deleted or replaced; it does not by itself say that the same-name Application exists now or has no Version. Only while the same confirmed Application is still live under that name and its Version is definitely not sent or a refusal establishes that it was not taken may the message say that it now exists with no Version. When the Version request may have reached the installation but its outcome is unknown (lost answer, timeout, interruption after sending, a `5xx` whose commit result is unconfirmed, or a `2xx` answer that cannot be verified), the error still has `"created": true`, but it must not say or imply that the Application has no Version: it says the Version may or may not have gone live and tells the person to check `vibe applications` and `vibe versions` (and `vibe pushes` when a source push was recorded or may remain) before retrying. An unverified success answer or a `5xx` refusal is not proof that the Version was not taken. If that Application is later deleted or replaced, do not assert that it still exists or has no Version. The next deploy after a definite refusal has `created` false.
+- Sending a Version waits up to 120 seconds for the answer (migrations run before it). Past that: exit code `1`, reason `unreachable`, and the message says the Version may or may not have gone live and to look with `vibe applications` and `vibe versions` before deploying again.
+- **The sending stage has one bounded outer fallback, computed from the steps this deploy can take.** `--timeout` does not cover it. Each possible installation request counts both its connection limit (5 seconds, including TLS) and its answer limit: create and the post-create pushes check and Source publication and each static-missing query answer within 30 seconds; every unique static file that may be sent costs its bounded local read (30 seconds) plus a 5-second connection plus its 120-second PUT; the Version costs 5 plus 120 seconds. Static-missing queries are counted for each query group of at most 2,000 unique digests (today one group; individual files, not duplicate paths, are counted once), and a map-capable SDK's load-position mapping costs its 10-second limit (below). A fixed 5-second scheduling slack is added once. All arithmetic saturates. The fallback is strictly above the sum of every possible inner limit, so a request, read, mapping or Version outcome happens before it; if a wait escapes its own bound, the fallback ends it with the existing unknown outcome rules for what has been sent, and a signal still ends it at once with the same progress and recovery facts. MCP's 75-minute foreground limit and EOF shutdown remain separate and unchanged.
 
 ### From a new project
 
@@ -1838,6 +1862,12 @@ The platform keeps, for each request an Application was given, what its code pri
   - A NUL character in a message or an error is kept as U+FFFD (the platform database cannot hold it); the program's log has it as it was.
   - The platform keeps the newest 5,000 entries of an Application; older ones are deleted as new ones are written, at the latest when 100 more have been: an Application never has more than 5,100.
   - When entries are made faster than the platform database takes them (more than 1,024 waiting), entries are dropped, not requests held: the next entry kept has in `dropped_before` how many were dropped before it.
+  - Attribute both queue drops and failed writes to the immutable Application
+    identity. Within a running installation the next kept entry of that
+    Application reports the count once. A replacement using the same name
+    inherits neither the count nor the entries, even when an old write
+    fails late. Reading with an old request id or cursor cannot expose
+    the previous Application's entries.
 - Logs hold what the Application chose to print. They are not the Operation log: a Platform administrator's record of every operation is that one, and nothing here replaces or feeds it.
 - Entries of an Application stay when a Version is gone back from. Any other method on the path is `405`. (A request a static file answers has no entry: "Static files: Serving".)
 - The program's own log (standard error) is as before: every record, unchanged.
@@ -2369,9 +2399,10 @@ The Application, wherever the API answers it (`POST /v1/applications`, `GET /v1/
 
 - `contributors` and `shared_with` are in the order they were added; an entry added again keeps its place, its `added_by` and its `added_at`. Every person's entry, in either list, has `name` and `email`; every entry has `added_by` and `added_at` (the creator's entry: the creator and the Application's `created_at`). Wherever an entry is answered (here, in the tool's `added`, `removed` and `visible_to`) it has these members; a removed one is shown as it was kept. `name` and `email` of a person are what the platform last read of them at a sign-in, null for someone who never signed in here (and always with the stand-in, which keeps no record of people). `contributor` says whether the asker is one.
 - `GET /v1/applications/<name>`: by whoever can open it, and by a Platform administrator. Anyone else: `403` `not-shared` (after `not-found`), the message saying to ask one of its Contributors. To someone who is neither a Contributor nor a Platform administrator, `shared_with` is null: they see who maintains it, not who else uses it.
+- A Version list, one Version and its static manifest each bind the authorization decision and the data returned to one live Application id. If that Application is deleted and the name reused while the request waits between checks, the request never returns the replacement's Versions, metadata or static files; it gets `404 not-found`, as the original is no longer served. Normal reads and the same-Application restore keep their existing answers.
 - `GET /v1/applications/<name>/versions` and `GET /v1/applications/<name>/versions/<number>`: by a Contributor, and by a Platform administrator, as the logs are; someone it is only shared with uses the Application and does not read how it is made. Anyone else: `403` `not-a-contributor`, after the `not-found` of the Application and `method-not-allowed`, and before anything is said of a Version or of `?limit` (so that a Version's `not-found` tells nobody else how many there are): a number the Application has, one it has not, and a `<number>` that is no number are all that same `403` to them. `vibe versions`: exit code `3`.
 - `GET /v1/applications`: the Applications the User is a Contributor of (`contributor` true) and those they can open besides (`contributor` false), by name, each once; exactly those, for a Platform administrator as for anyone. An Application with no serving Version is listed like any other.
-- `POST /v1/applications/<name>/contributors` and `POST /v1/applications/<name>/sharing`, by a Contributor, with `{ "add": [ <entry>, ... ], "remove": [ <entry>, ... ] }` (each optional, together 1 to 100 entries): the change is made whole or not at all, and the answer is `200` with the Application as it is after and two more members, `added` and `removed`: the entries this request added and the entries it removed, as kept (a removed one as it was kept), in the order of the list (those added as the request gives them, those removed as they stood in it); both empty when everything was so already. Someone else's change at the same moment is never in them.
+- `POST /v1/applications/<name>/contributors` and `POST /v1/applications/<name>/sharing`, by a Contributor, with `{ "add": [ <entry>, ... ], "remove": [ <entry>, ... ] }` (each optional, together 1 to 100 entries): the change is made whole or not at all, and the answer is `200` with the Application as it is after (including `application_id` when the asker is still a Contributor, as `GET` does) and two more members, `added` and `removed`: the entries this request added and the entries it removed, as kept (a removed one as it was kept), in the order of the list (those added as the request gives them, those removed as they stood in it); both empty when everything was so already. Someone else's change at the same moment is never in them.
   - An entry is `{ "user": "<id>" }`, `{ "group": "<Group>" }`, for `sharing` also `{ "everyone": true }`, or **`{ "email": "<address>" }`**: the one person the platform knows by that email address (as last read at their sign-in; letter case ignored). The entry kept is that person's `{ "user": ... }`.
   - Adding an entry that is there, and removing one that is not, change nothing and are not refused. `400` `malformed`: the same entry in `add` and in `remove` (also when one names a person by `user` and the other the same person by `email`: that one is judged once the emails are resolved, so after `unknown-email` and `ambiguous-email`, and changes nothing); `{ "everyone": true }` for the Contributors (or `"everyone"` with another value than `true`); an entry that names two things or none; a body with neither `add` nor `remove`, with no entry in all, or with more than 100.
   - Refusals, after the ones every request of the API has (`not-found`, `method-not-allowed`, `not-a-contributor`, `malformed`, in that order): `422` `unknown-email` (nobody who signed in here has that address: the message says to use their user id, which `vibe whoami` shows them, or to ask them to sign in once), `409` `ambiguous-email` (more than one person has it: use the user id), `409` `last-contributor` (the change would leave no Contributor), `409` `too-many` (the list as it would be after the whole change has more than 100 Contributors or 1,000 entries of whom it is shared with: one removed and one added at the bound is taken). Each names what it is about and changes nothing: `unknown-email` and `ambiguous-email` have `error.entry`, the `{ "email": ... }` as given; `last-contributor` has `error.entries`, the entries the request would have removed, and `too-many` the entries it would have added, each as the API answers an entry anywhere (a person's with `name` and `email`). Only what the change would really have done is in them: an entry asked to be removed that is not there, or asked to be added that is there, is left out. They are in the order of the list: those removed as they stand in it, those added as the request gives them.
@@ -3300,40 +3331,61 @@ A second kind of Resource: a named place of files (ADR 0019). A Platform adminis
 
 This section builds on "Serving", "The platform's API", "Resources and Grants", "Who is allowed", "The Operation log", "The SDK", "The tool", "Pulling a Resource's structure", "A project", "Deploying", the two sections of the local loop, "The Dashboard", "What Platform administrators see and stop" and "Installing".
 
-### Private files (Application and User Storage, #178)
+### Private files (Application Storage, #178, #198)
 
-The product owner chose both scopes. As with `ownDb()`, the SDK exposes
-`ctx.app().ownStorage()` and `ctx.user().ownStorage()` without arguments.
-Both return the writable Storage interface (`put`, `head`, `get`, `serve`,
-`list`, `delete`) described below. No Manifest Resource, pull, registration
-or Grant is needed. Existing shared calls and their refusals do not change.
+The product owner chose the Application scope; on 2026-12-25 (#198) the
+product owner superseded the User scope and removed built-in User-owned
+Storage. As with `ownDb()`, the SDK exposes `ctx.app().ownStorage()`
+without arguments, returning the writable Storage interface (`put`, `head`,
+`get`, `serve`, `list`, `delete`) described below. `ctx.user()` has no
+`ownStorage()`. No Manifest Resource, pull, registration or Grant is needed.
+Existing shared calls and their refusals do not change; `ctx.user().storage(name)`
+still reaches shared Storage Resources.
 
 - Application files belong to one Application across Versions. Its code
-  decides which Users may use them. User files belong to the pair of that
-  Application and the current User, not their session or Group. The host
-  selects both identities from the live request or authorized Job, never
-  from a guest-supplied owner, path or Resource. An Application handle
-  cannot enumerate or address the User namespaces. There is no fallback.
-  The same key in two scopes, two Applications, two Users and a shared
-  Resource is independent. List cursors are bound to the namespace.
+  decides which Users may use them. The host selects the Application from
+  the live request or authorized Job, never from a guest-supplied owner,
+  path or Resource. On the raw host interface `own: true` requires
+  `as: "application"`; `own: true` with `as: "user"` or without `as` is
+  `malformed` and touches no file. The same key in two Applications and a
+  shared Resource is independent. List cursors are bound to the namespace.
 - Reuse the streaming, key, metadata, conditional and ranged read rules,
   atomic replacement, file and operation limits, cancellations and disk
-  quota errors below. Account for all scopes on the configured filesystem;
-  the 5 GiB bound is per file, not a reservation or a separate disk per User.
-  Write the usual Operation log entry before file access, with the actual
-  User, Application, `actor` (`application` or `user`), `storage.*` operation,
-  null Resource and `own_database` false. No file contents or host paths.
-- Provision private namespaces automatically inside a reserved subtree of
-  the storage root, outside all registrable directories. No links, traversal
-  or collisions with existing Resources. An absent or unusable installation
-  root fails the file call (`unavailable`), never silently switches
-  to shared Storage or affects unrelated calls. Local runs need no pulls
-  and use only project-local state. Do not register private files as Resources.
+  quota errors below. Account for the Application private namespace and
+  shared Resources on the configured filesystem; the 5 GiB bound is per
+  file, not a reservation or a separate disk per namespace. Write the usual
+  Operation log entry before file access, with the actual User, Application,
+  `actor` `application`, `storage.*` operation, null Resource and
+  `own_database` false. No file contents or host paths.
+- Provision the private namespace automatically inside a reserved subtree
+  of the storage root, outside all registrable directories. No links,
+  traversal or collisions with existing Resources. An absent or unusable
+  installation root fails the file call (`unavailable`), never silently
+  switches to shared Storage or affects unrelated calls. Local runs need no
+  pulls and use only project-local state. Do not register private files as
+  Resources.
 - A delete removes only that key in that namespace. Disabling, deploying,
-  going back and restarting do not delete files. Local reset clears the
-  project's private files along with local data, never installed data.
-  Back up and restore the whole storage root, including hidden entries and
-  extended attributes, together with the databases and installation key.
+  going back and restarting do not delete files. Restoring a deleted
+  Application within its retention period keeps its Application private
+  files. At expiry cleanup permanently deletes the Application's private
+  files, under its current id-based namespace or its legacy name-based one.
+  It does not follow links out of the namespace and never touches another
+  Application, a shared Resource, or files already isolated under another
+  name. A failed or interrupted file removal keeps the Application claimed,
+  its name reserved, and is retried. The name is released only after its
+  Application private files are gone. A replacement gets a fresh namespace.
+  Local reset clears the project's private files along with local data,
+  never installed data. Back up and restore the whole storage root,
+  including hidden entries and extended attributes, together with the
+  databases and installation key.
+- **Existing User-scoped files are not erased.** Files written in the old
+  User private scope before #198 stay on disk in their old reserved
+  directories. Upgrading, expiring an Application, or reusing its name with
+  the same User never deletes or exposes them through the SDK, API or raw
+  host interface. An operator may remove them separately after confirming
+  they are not needed. Existing Application-scoped files, including legacy
+  name-based namespaces for Applications from before step 29, remain
+  usable by their Application until expiry.
 
 ### The storage root
 
@@ -3501,6 +3553,8 @@ export interface Storage<Name extends string = string> extends ReadOnlyStorage<N
 - `ctx.user().db("marketing")` when `marketing` is declared `storage`: the message lists the names declared `postgres`.
 - `put` or `delete` through a handle declared at `read`: the message contains `'marketing' is declared at 'read' in manifest.ts. Declare it at 'write' to change files.`
 - `ctx.app().storage(...)`: `Property 'storage' does not exist on type 'ActingAsApplication'.`
+- `ctx.user().ownStorage()`: the compiler's natural diagnostic for the removed member (`TS2551` suggesting `storage` if the pinned compiler emits that, otherwise `TS2339`), with no type workaround forcing one code over the other.
+- `ctx.user()()`: the acting-as-User handle is not callable. An unrelated function has no `storage` member (no global augmentation of `CallableFunction` or other types).
 
 Forced past the types, each ends at the host: `not-declared`, `declared-lower`, `not-own-database` (`ctx.app().storage(name)` exists at run time for that reason).
 
@@ -3535,7 +3589,7 @@ A key is taken when every one of these holds; otherwise the operation fails `{ e
 Five operations. Each takes exactly one target and optionally `as`, as `query` does ("Operations on the own database"):
 
 - `resource` (the Resource's name) for shared Storage: `as: "application"` is refused `not-own-database`.
-- `own: true` for private files: `as: "user"` (the default) selects the current User's namespace in this Application; `as: "application"` selects this Application's files.
+- `own: true` for private files requires `as: "application"` and selects this Application's private files. `as: "user"` (also the default when `as` is absent) with `own: true`, for User-owned private Storage, is `malformed` and touches no file.
 - Both targets, neither, an `own` other than `true`, or any argument the operation does not take (including an owner id) are `malformed`. A shared SDK call with a missing name never becomes a private call.
 
 ```js
@@ -3923,6 +3977,19 @@ A Version's files are sent before the Version, each once for an Application's na
 - The body is at most 25 MiB (exactly 25 MiB is taken; more is `413` `too-large`, at once from the stated length, and from the bytes when none is stated). It has 30 seconds to go without a byte, not 30 seconds in all (`408` `timed-out`): this route is an exception to "A body is read whole, to a bound and within a time". An empty body is the empty file.
 - A stored file is not a Version's yet. **A file no Version of that name lists is removed one hour after it was sent** (and one that a Version lists is kept for as long as any Version lists it). Where files are kept is not promised; no black-box test waits an hour, so this is read in the code at review.
 - Versions of one name that list the same file hold it once. A file is held for a name, never for another name's use: a Version names a file only if it was sent for its own name.
+- A complete upload to a free name neither creates nor reserves it. The
+  file counts for that name by digest, even when another User creates the
+  Application. Uploading grants no access. From creation onward only
+  current Contributors can check for or send files. An upload still in
+  progress when the name is taken cannot publish into that Application.
+- A deleted name is reserved: both file operations give `404 not-found`
+  until restore. Restore preserves completed files. After expiry and
+  release, neither completed files nor unfinished transfers from the
+  previous Application can supply files to the next one. Recheck the
+  destination and Contributor standing before accepting a completed upload,
+  including a duplicate. A fresh upload to a released name works.
+- Expiry removes the retired Application's completed unused files and all
+  staged pieces; they are not kept hidden for the ordinary one-hour sweep.
 
 **The Version.** `POST /v1/applications/<name>/versions` takes one more member, optional (absent or `null` is no static files):
 
@@ -3943,7 +4010,9 @@ A Version's files are sent before the Version, each once for an Application's na
 `vibe deploy` reads the folder (step 6, with the checks: a problem of `static` ends the deploy as any other problem of `vibe check` does, exit code `1`, `check-failed`, nothing created or sent), hashes each file, and after creating the Application when there is none and before sending the Version it asks which of the files the installation lacks (`.../static/missing`), sends each of those (`PUT`), then sends the Version with the list. So a second deploy of an unchanged folder sends no file, and one that changed one file sends that one.
 
 - With `--json` the answer of "Deploying: What it prints" has one more member, `"static": { "files": <how many the Version has>, "sent": <how many files were sent by this deploy>, "bytes_sent": <their sizes added> }`, **only when the Manifest has `static`**. In words: a line saying how many static files the Version has and how many were sent.
-- A file the installation answers `sha256-mismatch` for (the file changed on disk while the tool read it), `413`, or a Version it answers `static-refused` or `static-file-missing` (a Version written by another hand, or a file removed in between), ends the deploy with the API's reason and message, exit code `1` (`413` `too-large`: `1`; `not-a-contributor`: `3`), as the Version's other refusals do. An Application this deploy created stays, as "Deploying: What the installation may answer" says.
+- Both when a static file is first hashed during preparation and again before its PUT, the deploy opens it from the project root one component at a time and follows no symbolic link at any component beneath the project; the path to the project root itself keeps its normal operating-system meaning. Each local read is bounded in time to 30 seconds and in bytes: the folder walk records each file's size and checks the total against 100 MiB; preparation hashes each file with a bound of its recorded size plus one byte and requires the read to end at exactly that recorded size, and sending reads at most the recorded size plus one byte. If preparation finds a link, an unreadable or changed file, a different size, or a file past the recorded bound after the folder check, it ends with exit code `1`, reason `project-file`, naming the file and sending nothing.
+- Before each static file is sent, the deploy requires the bounded read to end at exactly the recorded size and the SHA-256 of those bytes to equal the recorded digest. If the file is gone, became a symbolic link at any component beneath the project, is unreadable, is shorter or longer, or has another digest, that PUT is not sent: the deploy ends with exit code `1`, reason `project-file`, a message naming the file and saying it changed after it was checked, and no Version is sent. Already-sent files may remain on the installation (unlisted files are removed by their normal expiry). An Application this deploy created stays, as "Deploying: What the installation may answer" says. Only the verified bytes are sent.
+- A file the installation nevertheless answers `sha256-mismatch` for, `413`, or a Version it answers `static-refused` or `static-file-missing` (a Version written by another hand, or a file removed in between), ends the deploy with the API's reason and message, exit code `1` (`413` `too-large`: `1`; `not-a-contributor`: `3`), as the Version's other refusals do. An Application this deploy created stays, as "Deploying: What the installation may answer" says.
 - Files are sent one at a time, each with the time of "Deploying" to send a Version (120 seconds a file; past it `unreachable`, the message saying to look with `vibe applications`).
 - `vibe deploy` of a Manifest that has no `static` after one that had it sends a Version with none: the Version serves no file.
 
@@ -3951,6 +4020,7 @@ A Version's files are sent before the Version, each once for an Application's na
 
 A `GET` or `HEAD` to an Application whose serving Version has static files is looked at **after everything Ingress decides for any request to that Application, in the order of "Serving", "Responses the program itself gives", "Opening an Application" and "What Platform administrators see and stop"**: the address and its `Host`, the sign-in (the `401` or the sign-in page), sharing (`403`), a disabled Application (`503`), a Version that is not there (`404`), the `413` of a stated length over the bound. Each of these is answered exactly as for a request to the handler: **a person who is not signed in, or not shared with, never gets a file and never learns whether a file is there** (the answer to a path with a file and the answer to one with none are the same, byte for byte but for `x-vm-request-id`).
 
+- **One Application for the file's whole answer.** Every piece read for a response belongs to the Application id chosen when that request was admitted; matching another live Application with the same name is never enough, including after expiry and name reuse. A deleted or replaced Application's response is still ended by its stop signal, while Range, conditional requests, HEAD, multiple pieces and the local run keep their existing answers. Equal digests are equal bytes, so this is identity and availability, not a cross-user byte disclosure.
 Then, for a file of the serving Version:
 
 - **Matching.** The request's path (without the query), percent-decoded once, is compared to the files' paths exactly (case-sensitive), after the leading `/`. A path that ends in `/`, the root `/` included, is that path followed by `index.html` (`/docs/` is `docs/index.html`). There is no other rewriting: no `.html` is added, there is no redirect to or from a trailing slash (`/docs` is not `docs/index.html`), and a query is ignored. A path that, decoded once, has an empty segment (`//a`, `/a//b`), a `.` or `..` segment (written or as `%2e`, `%2E`, `%2e%2e`, `..%2f`), a byte that is not UTF-8 (`%ff`), or a NUL (`%00`) names no file. A `%2f` decodes to a `/` and so names the file whose path has it (`/docs%2Findex.html` is `docs/index.html`); a `%25` decodes to a `%` that is not decoded again (`/%252e%252e/x` names no file).
@@ -5334,6 +5404,7 @@ A bundle that does not load is refused with `422`, nothing changed: no Version i
 ### `vibe deploy`
 
 - The refusals above end `vibe deploy` with **exit code `1`** (a project that does not run is a failure of the project, like `build-failed` and `migration-failed`, not a refusal of a right), with the API's `reason` and members, and where the error is **in the project**: `file`, `line` and `column` of the source the bundle was built from (`src/index.ts` and what it imports), beside the bundle's `line` and `column` kept as `bundle_line` and `bundle_column`; the stack in `error` is shown with the project's files and lines where a frame is in the project's code. A frame in a package's code names the package's file. When a position cannot be mapped, `file` is null and the bundle's position is said.
+- Mapping a position runs the SDK tooling's `positions` subprocess at most 10 seconds, reading its bounded output. Past that time, or if it fails, the mapping process and every process it started are stopped and the position is unmapped: the refusal still has the API's reason, message and `bundle_line`/`bundle_column`, with `file`, `line` and `column` null. That fallback covers the mapping subprocess timing out, failing, or ending by a signal; it never replaces the load refusal with `unreachable` or a generic sending-stopped ending. A signal sent to `vibe deploy` itself (`SIGINT`, `SIGTERM` or `SIGHUP`) still ends the whole command with its existing `interrupted` ending and recovery facts.
 - In words: the reason's sentence, the error's message, `file:line:column`, and the lines the load printed.
 - **The deploy finds it before it sends anything**: the checks of `vibe check` now include `load` (below), so a project that does not load ends `check-failed` at step 6, on the Builder's machine, with nothing created on the installation. The installation loads the bundle all the same when the Version is sent (a request written by hand, or a bundle that loads on one machine and not on the other): its refusal ends the deploy as said above, and an Application the deploy created stays, `"created": true`, as for any Version not taken. (A bundle whose top level goes by chance, `Math.random()`, is the one honest way to see it from outside: it loads at the check and not at the installation one time in four.)
 
@@ -5888,7 +5959,7 @@ Confirmation of write access for everyone applies to one command, the exact Reso
 
 If a request to change Contributors or sharing, go back or record a Version has waited for the Application write lock, the program checks the User's standing again after the wait. A completed removal from the Contributors or from the only Group of the platform granting that standing leaves the User unable to make the change. The response is the existing 403 `not-a-contributor`. Remaining a Contributor in another way still suffices. An earlier check for the route keeps the same refusal order, including before reading the body.
 
-Recording also checks the latest Version's migrations after the wait. A later send cannot truncate a list that was extended while it waited. The existing `migrations-diverged` refusal applies. An own database migration committed before a refusal stays committed and the next send must still match it. An accepted change may finish after a later change of standing.
+Recording also checks the latest Version's migrations after the wait. A later send cannot truncate a list that was extended while it waited. The existing `migrations-diverged` refusal applies. An own database migration committed before a refusal stays committed and the next send must still match it. For a Version submission, acceptance occurs only after all pre-recording validation (including any bounded Git source validation) has finished and current standing has been checked again under the recording lock, before recording; while that final Git validation still awaits its outcome the submission is not yet accepted, and a standing change completed before this final check refuses it. Once accepted, a later change of standing does not cancel the accepted change's completion, as before.
 
 ### Shared Application commands
 
@@ -5972,6 +6043,7 @@ Choices made by the agent for this ticket:
   Application's Versions, including Group Contributors. Sharing alone gives
   no access. Both commands accept `--json` (the API answer) and otherwise
   describe the same findings in words, including breaking changes and gaps.
+- A named Application report binds its first authorization, findings, details and final permission recheck to one live Application id. A same-name replacement never contributes findings, even when the asker may read the replacement; the original request then gets `404 not-found`. Current permission loss on the same id refuses the response, and restoring permission lets a fresh request read it. Platform administrators keep the global and named reports, and paging and refusal order are unchanged.
 - A successful shared database pull by any User records the visible structure
   durably, including a deploy's pull. Compare the last successful observation
   with the fingerprint recorded for each declared Postgres Resource of the
@@ -6023,6 +6095,903 @@ Choices made by the agent for this ticket:
   can give the caller `503` despite a durable `allowed` and its snapshot.
   A disconnect after the read or a later failure writing local project
   files cannot undo a commit. Never label a committed observation `failed`.
+
+## Git hosting: an Application's source lives on the platform
+
+Built-in Git is the only source destination the platform manages (product
+decision on #201). The installation has no external Git binding, destination,
+credential or configuration: `VIBE_GIT_BINDINGS` and equivalent settings are
+not read, no external publication route or outbound destination exists, and
+`vibe pushes` has no destination member. Employees may keep their own Git
+remotes independently; the tool and platform never configure, authenticate
+to, push to, synchronize with or back up those remotes.
+
+### Hosted source, chosen by the agent
+
+#### Source v2 (chosen by the agent, ADR 0007)
+
+- Signed-in `GET /v1/resources` advertises exactly one `Vibe-Source: 2`
+  and one `Vibe-Source-Installation` (64 lowercase hexadecimal digits).
+  `source-target`, `deploy` and `push` require both. An absent,
+  ambiguous or different value refuses with exit 1 `source-unavailable`,
+  without creating an Application or uploading anything.
+- `GET /v1/applications/<name>` for a Contributor, creation's `201` and
+  `GET /v1/applications/<name>/pushes` include `application_id`, the
+  immutable positive integer. Carry the first id through preflight,
+  publication and Version submission. Never substitute a later lookup.
+  `vibe pushes <name> --json` includes `application_id` and `git_url`,
+  the absolute HTTPS URL on the installation's API host.
+- `vibe source-target [--project <directory>] [--application <name>]
+  [--json]` previews the target without building, refreshing Resources,
+  creating an Application or publishing source.
+  With `--application` accept a plain Git repository at its working-tree
+  root (see "A dedicated repository rooted at the project" below).
+  Otherwise use the project's Application. JSON includes `application`,
+  `git_commit` and `confirmation`. Show the same approval scope as the
+  command it previews. The preview never grants permission to send source.
+- **A dedicated repository rooted at the project.** `vibe deploy`,
+  `vibe push` and `vibe source-target` (including plain Git through
+  `--application`, and their MCP tool calls) accept a project only when
+  the project directory is the working-tree root of its Git repository as
+  Git itself reports it through read-only discovery: the reported
+  top-level working-tree directory is the project directory itself. The
+  mere presence of a `.git` directory or file is not evidence: a stale or
+  empty `.git` marker inside a project that Git discovers in an enclosing
+  repository, and a repository whose `core.worktree` makes Git report
+  another working-tree root, are refused. A project in a strict
+  subdirectory of a repository or reporting another working-tree root is
+  refused with exit code `1`, reason `nested-project`, before packing,
+  building, creating an Application, publishing source, recording a push
+  or Version, or asking for source confirmation. If Git cannot resolve a
+  working tree and a committed HEAD from the project (missing or invalid
+  repository metadata, or an invalid working-tree root), the project
+  fails closed as `not-a-repository` with exit code `1`. The message for
+  `nested-project` says that the project is inside a larger repository or
+  outside its reported working-tree root, to separate it into its own
+  repository at the project root, and that nothing was built or sent. No
+  flag overrides these refusals, and the tool never selects a
+  subdirectory, filters objects, rewrites history or makes a new commit. A
+  project whose own working-tree root Git reports as the project directory
+  (including a linked worktree) is accepted even if another repository
+  encloses it. A dedicated repository at the root can still contain
+  sensitive history; this refusal grants no permission to upload source,
+  and each publication still needs the Builder's explicit approval.
+- For every target require both `--allow-source-upload` and
+  `--confirm-source <confirmation>` in the CLI and MCP. Return exit 3
+  `source-upload-confirmation-required` and `error.confirmation` for
+  missing or stale approval. Explain who can read the history, the
+  installation, User, Application, commit and the built-in Git destination.
+  Bind these facts into the confirmation, including the id for an existing
+  Application. For an absent Application
+  `deploy` offers a distinct `create-` confirmation explicitly for creation
+  only. Only a valid matching successful create response (the requested
+  name, `contributor: true` and a positive `application_id`) supplies the
+  id. If another caller wins creation, stop; never adopt their Application.
+  If the create request may have been sent and its result is unknown, do
+  not set `created: true`, do not claim the Application exists or has no
+  Version, and never adopt a same-name lookup's id: say it may have been
+  created, tell the person to check `vibe applications`, and require fresh
+  confirmation. A definite create refusal (`409 name-taken`, or another
+  refusal establishing that this deploy did not create an Application) is
+  not an unknown outcome and gets no may-have-been-created warning. A
+  failure proved before sending keeps its pre-send error.
+  Neither type of confirmation authorizes the other. Keep data loss
+  independent.
+- POST `source` requires `application_id`, `expected` (null for empty),
+  `git_commit`, `pack` and a tool-generated `request_id` (32 lowercase hex
+  digits) for retry. A `confirmation` member or any other unknown member is
+  refused as `400 malformed`. Reject caller-supplied `receipt`. On success
+  return `application`, `application_id`, `git_commit` and the server's
+  fresh opaque `receipt`. A retry of the same publication by the same
+  Contributor returns the original receipt without another audit row or
+  ref update, even after restart or a lost response. Recheck standing and
+  identity before returning a prior result. Reject conflicting reuse. The
+  identity check precedes repository creation and is repeated under the
+  lock for publication.
+- A CLI publication sends one request and does not persist its request
+  id. If the installation's success response is lost, check the ref,
+  `vibe pushes` and `vibe versions` before asking for approval again.
+  Each new `vibe push` invocation, including a deliberate push of the
+  same commit, uses a fresh request id and receives its own receipt
+  and audit entry on success. It creates no Version. Only an identical API
+  retry with the original request id recovers the original receipt.
+- If `push` or `deploy` loses the publication or Version response, include
+  `vibe pushes <name>` and `vibe versions <name>` in the diagnostic and
+  explain that another invocation may add a push audit entry. A local
+  failure before sending needs no publication warning. A `4xx` refusal
+  that establishes that no source write was made clears publication
+  recovery guidance. A `5xx` answer to source publication or Version
+  submission does not prove that the write was not recorded: keep the
+  recovery guidance, and if only a Version was attempted after a recorded
+  source push, say the push was recorded and the Version may or may not
+  have gone live. A missing answer or an unparseable success answer keeps
+  the same guidance. There is no external write warning,
+  `external_push_may_remain` member or external ref to check.
+- **Every new Version requires verified source (product decision #202).**
+  A Version submission includes both `application_id` and
+  `hosted_receipt` with `bundle`, `declared_access` and `git_commit`;
+  both are required. Require the id, receipt, User and commit to agree
+  before load, before migrations and under the recording lock, and verify
+  that the receipt names a recorded built-in Git push for that Application,
+  commit and signed-in User. Include `application_id` in every verified
+  Version `source` and check it in the CLI. A body omitting either or both
+  (including a bundle-and-SHA-only legacy submission), giving either as
+  null or the wrong type, carrying a non-positive `application_id`, or
+  carrying a malformed receipt is refused as `400 malformed` before any
+  load, migration, Version, own-database or serving effect. An
+  `application_id` naming another Application is refused as `404 not-found`;
+  a well-formed receipt that does not name a recorded push for this
+  Application, commit and signed-in User is refused as `404 no-source`,
+  checked before load, before migrations and again under the recording
+  lock. After a stored receipt matches, the Application's built-in Git
+  source must actually be retrievable: platform verification reuses the
+  existing bounded hosted repository checks under the same lock order
+  (Application row lock, then repository file lock, then the existing
+  bounded Git worker). Missing or invalid store/root/namespace/repository
+  identity, missing required `HEAD`, unregistered or malformed refs,
+  missing pack or index files, or inability of the bounded Git check to
+  read and pack the selected commit is refused as `503` `unavailable` at
+  that point. The effects depend on the checkpoint:
+  - **Before loading the bundle:** no bundle load, migration, Version,
+    own-database or serving effect.
+  - **After loading and before migrations:** the load check may already
+    have run (including starting an engine process), but no migration,
+    Version, own-database or serving change is made.
+  - **Under the recording lock after migrations have committed:** no
+    Version is recorded and serving and its generation do not change;
+    own-database migrations already committed by this submission stay
+    committed, as the committed-migration rule of "Contributor changes
+    during an Application write" says. The refusal leaves no retry state
+    of its own: once the source is restored, retrying the same Version
+    body is safe, applies no already-committed migration again, and
+    records one Version with those migrations. Operator guidance tells
+    the operator to check `vibe versions <name>`, `vibe applications` and
+    the own database's migrations, restore the matching Git store and
+    Postgres from the same backup point, and retry; a `503` found at
+    recording does not mean the own database was unchanged.
+- **Acceptance point.** While the final bounded Git source validation
+  still awaits its outcome, the Version is not yet accepted. After that
+  wait and before recording, the program checks current standing again
+  under the recording lock, including mutable platform Group membership
+  changes that can complete during the Git wait. A standing change
+  completed before that check refuses the submission as `403
+  not-a-contributor` without recording a Version or changing serving
+  (migrations already committed at the recording checkpoint stay
+  committed). Once this final standing check has accepted the
+  submission, a later change of standing does not cancel completion of
+  that accepted recording, per the existing accepted-change rule.
+  A receipt mismatch stays `404 no-source` and is decided before reading
+  the repository. Existing source-publication retry semantics stay exact:
+  a request whose `request_id` already has a committed receipt still
+  returns that receipt without reading or changing the repository. Older
+  clients must upgrade before deploying; there is no legacy omission and
+  the Version form no longer offers one. Verification establishes
+  availability of the commit and source in built-in Git at these checks,
+  not how the bundle was built, and does not promise continuous
+  monitoring. It assumes the host filesystem and disks do not silently
+  corrupt or forge the installed files: it detects unavailable or invalid
+  files the existing bounded checks and Git actually read, not every
+  possible external disk corruption, silent bit rot, tampering with media
+  that still reads successfully, or corruption introduced after
+  recording. Restoring matching Postgres and Git backups from the same
+  point remains required. The checks use only the existing bounded Git
+  worker pool and temporary-work cleanup; no new unbounded queue or
+  cleanup path is added. Local runs make local Versions, not installation
+  Version submissions, and need no hosted source.
+- Existing Versions recorded before this requirement remain available with
+  their original `source.status`: those without a verified receipt stay
+  `unverified`, and verified ones stay `hosted`. No new Version may be
+  recorded as `unverified`; an existing Version cannot be changed to gain a
+  receipt.
+
+- Source operations negotiated for one Application cannot write to a
+  replacement with the same name. This holds even for the same Contributor
+  and identical starting tips (including two empty repositories). Refuse
+  an old tool upload, a previously negotiated Smart HTTP receive-pack and
+  an old Version receipt, including after an attempted replay of the upload.
+  Leave the replacement's refs, push history and Versions unchanged. An
+  approval for an existing Application must never create a missing one.
+  Restoring the original Application preserves its identity: with current
+  standing and an unchanged starting tip, the operation can proceed.
+- `vibe deploy` and `vibe push` each require `--allow-source-upload` and
+  `--confirm-source <confirmation>` for this invocation. Otherwise exit 3,
+  `source-upload-confirmation-required`,
+  before creating an Application or publishing anything. Ask the Builder
+  to approve sending the whole repository history reachable from the
+  selected commit, including deleted files and every file of the directory
+  whose working-tree root is the project. One approval covers passing both
+  flags for that upload; `--confirm-source` is the confirmation value
+  returned by the preview, not an additional approval request. Identify
+  the destination installation, Application and audience (Contributors for
+  hosted source). Send no other refs or objects. Neither
+  `--allow-data-loss` nor `--allow-source-upload` answers the other
+  question. A nested project is always refused as `nested-project`, and no
+  approval overrides that refusal.
+- `vibe deploy` keeps the existing local checks, including the data-loss
+  question, before publishing any source. After those checks and creation
+  of a missing Application, push the exact checked commit before submitting
+  the Version. A failed push stops deployment. A push that succeeded stays
+  recorded even if a later step fails. A Version's `git_commit` remains
+  retrievable after subsequent pushes and a restart.
+- `vibe clone <name> <directory> [--json]` checks out the latest hosted
+  source in a new directory. Never overwrite an existing directory.
+  `vibe push <name> [--project <directory>] --allow-source-upload --confirm-source <confirmation> [--json]` publishes the
+  committed HEAD without deploying. Both use the tool's existing sign-in
+  and installation connection settings. On success exit 0; JSON includes
+  `application` and `git_commit`. A Contributor on another machine can
+  clone, install dependencies, edit, commit and deploy the same Application.
+- `vibe pushes <name> [--json]` returns the latest 50 successful pushes,
+  newest first: `{ "application": "...", "application_id": 42,
+  "git_url": "https://api.example.org/v1/applications/example/git/42", "pushes": [
+  { "git_commit": "...", "pushed_by": "<user id>", "pushed_at": "<RFC 3339>" }
+  ] }`. Attribute the push to the signed-in User even when both author and
+  committer say otherwise. Refused writes add no success and change no refs.
+- Recheck Contributor standing for every hosted read and write, including
+  discovery and history. Sharing alone gives no source access. For a
+  signed-in User with only shared access the commands refuse with exit 3
+  and `not-a-contributor`. A removed Contributor loses access immediately.
+  Apply the tool's existing sign-in refusals. Never expose a credential in
+  output, logs, process arguments, Git configuration or a remote URL.
+- Git uses bounded input, output, time and concurrent work. End and reap
+  owned processes on cancellation or timeout. Ignore hooks, ambient
+  credentials and URL rewrites. Never push to a project's configured remote.
+  Preserve the deployment confirmation and sign-in rules through MCP.
+- Key hosted source by the Application's persistent identity. Deletion
+  prevents access during retention; restoration returns the same repository.
+  A new Application reusing the name cannot inherit it. Lifecycle cleanup
+  removes only the platform's hosted data inside its Git store; employees'
+  independent Git remotes are outside the platform and never contacted.
+- Every new Version records `source` as `hosted` with its verified
+  receipt. Versions already recorded without a receipt stay `unverified`
+  and remain available; no new Version may be recorded as `unverified`.
+  Only platform verification of the exact pushed commit for that
+  Application can attach a verified source location to a new deployment.
+  A request's assertion is insufficient. This says nothing about how the
+  bundle was built.
+
+#### Source v2 static files and Version lookup (chosen by the agent)
+
+- After a successful Source publication, `vibe deploy` uses the same
+  positive immutable Application id for every static request and the
+  Version. For an existing Application this is the first id checked by
+  the tool. For creation it comes from the tool's own successful `201`.
+  The publication must confirm that id. Never refresh the id by name to
+  finish an operation. MCP deployment uses the same flow.
+- Use these routes for every batch and every file, keeping the original
+  request and response bodies, limits, authentication, Contributor checks
+  and digest checks:
+  `POST /v1/applications/{name}/static/{application_id}/missing` and
+  `PUT /v1/applications/{name}/static/{application_id}/files/{sha256}`.
+  `missing` answers 200 and reports only missing digests. A new upload
+  answers 201. An upload of a held file still checks the bytes and answers
+  200. A matching digest alone grants no authority. Neither route creates
+  an Application or reserves a name.
+- An authenticated request for a missing, deleted or replaced identity
+  answers 404 without redirecting, disclosing file presence, refreshing
+  `sent_at`, claiming a file or accepting a new one. Treat the id as a
+  canonical positive decimal bigint; invalid values cannot select a
+  name-only route. For a matching active identity a non-Contributor
+  receives the usual 403. Restoring that same identity permits an
+  otherwise authorized operation to continue.
+- Check identity and current authority before querying held files or
+  consuming the upload. The `missing` lookup and its timestamp update
+  must refer to that checked identity in one transaction. Carry that
+  identity through streaming. Recheck at finalization, including duplicate
+  and already-held results. Coordinate the final check and publication
+  with deletion using the existing retention locks. Do not hold a database
+  lock over client streaming. Discard this upload's uncommitted pieces on
+  refusal; never let a replacement claim them.
+- If the identity route refuses, is unavailable or returns an unexpected
+  answer, stop. Never fall back to the name route, switch id, recreate,
+  republish Source or submit a Version. A successful Source push can remain
+  in the original history. The final Version check still applies if the
+  identity changes after the last successful PUT.
+- Keep `POST .../{name}/static/missing` and
+  `PUT .../{name}/static/files/{sha256}` available to legacy clients. In
+  particular a signed-in User may upload for a genuinely free name without
+  creating it, and the original claiming rules still apply. Only those
+  routes can select the free-name behavior. A stale identity request at a
+  free name must leave nothing for a subsequent creation to claim.
+- Carry the Application id of the authenticated Editor at Version
+  admission through `registry/versions.rs::static_refusal` to the initial
+  `static_held` lookup. Preserve the existing no-files and oversized-list
+  short circuits.
+- Qualify the inventory read by the active Application's name and expected
+  id in one statement or the same database snapshot, or lock the matching
+  Application only in the statement that reads its inventory. Distinguish
+  a missing identity from an active identity holding zero requested files;
+  an empty inventory result is not an identity refusal. If the identity is
+  gone, refuse with no Application before loading the bundle or running
+  migrations. Neither the answer nor a decision to proceed may depend on
+  the replacement's digests or sizes. Do not refresh `sent_at` or claim
+  files during Version admission. Keep this lookup read-only;
+  `static_missing` refreshes timestamps and cannot substitute for
+  `static_held`. Do not acquire a row lock in a separate statement before
+  the inventory query: waiting for that query must not block deletion or
+  restoration of the same identity. Release any initial lock before bundle
+  loading or migration work.
+- Keep the independent final `held_digests` check under the checked
+  Application lock in the Version recording transaction, including
+  `FOR KEY SHARE` on the file rows. Preserve the final Contributor,
+  migration continuity and Source receipt checks.
+- A deploy whose creation `201` was confirmed still reports `"created": true`
+  in its error when a later request fails because the same name now belongs
+  to another identity, because that creation happened. The tool must not
+  create another Application or submit files or a Version to the
+  replacement. Its message must not claim that the current same-name
+  Application has no Version, still exists, or that the next deploy will
+  submit its first Version.
+
+### Native Git Smart HTTP (paths and ref policy chosen by the agent)
+
+- Each Application has a bare Git repository at
+  `https://api.<domain>/v1/applications/<name>/git/<application_id>`. A standard Git
+  client can push `HEAD:refs/heads/main`, clone and fetch. Serve
+  `GET /info/refs?service=git-upload-pack` or `git-receive-pack` and
+  `POST /git-upload-pack` or `/git-receive-pack` beneath that URL.
+  Check the API sign-in and current Contributor standing on each request.
+  Match the canonical positive decimal id under the Application lock on
+  discovery and both RPCs. A stale id or old name-only Git path returns
+  404 without redirects, repository reads or writes. A standard Git
+  client needs no extra identity header.
+  No dumb HTTP, filesystem paths, redirects or credential forwarding.
+  The tool supplies its existing sign-in without persisting a credential
+  in Git or passing it in arguments. Development HTTP is loopback only.
+- HEAD points to `refs/heads/main`. Reject deletion and writes outside
+  that ref. Retain earlier pushed tips for fetching by full SHA-1,
+  including after a forced update. `vibe clone <name> <directory>
+  --commit <full SHA-1>` selects a previous pushed tip. Reuse Git objects
+  across pushes. The repository belongs to the immutable Application id.
+- Serialize publication per Application. A stale expected tip cannot
+  overwrite a concurrent update. Publish a ref and its signed-in push
+  record together: after disconnect, lost reply or restart, observers
+  must see either the previous state or the new tip and its audit entry.
+  A failed update cannot appear as a successful push. An ordinary Git
+  retry already up to date adds no second push. Explicit tool publication
+  for deployment may record the same tip with a new receipt.
+  `GET /v1/applications/<name>/pushes` returns the command's history.
+- Every new Version submission includes `application_id` and a
+  `hosted_receipt` matching the Application, commit and signed-in User
+  before migrations; submission without either is refused. The Version
+  response and history include `source` with `status: "hosted"` and the
+  matching `receipt`. Historical Versions recorded before this requirement
+  may still answer `status: "unverified"`.
+
+### Hosted repository recovery (chosen by the agent)
+
+The installation owns `$XDG_DATA_HOME/vibe/git/<namespace>/<id>.git`
+(default data home `$HOME/.local/share`). Never reuse an Application's
+repository for another id. Under the repository lock, recover the latest
+committed journal before discarding abandoned work. Keep at most one
+unpublished incremental pack and index per repository between attempts.
+Repeated pre-commit failures must leave the old tip and audit intact and
+cannot accumulate files. A failed first initialization, even with HEAD
+already present, must be retryable. A missing committed object or index
+that cannot be recovered must stop discovery, transfer and publication
+for that repository. Never silently recreate or truncate its history.
+Recovery is repeatable after interruption between installing the two
+files or between ref updates. A lost commit reply never authorizes
+removing the only durable copy. All earlier pushed tips remain fetchable
+after multiple updates and restarts.
+
+Before initializing, reconciling or deleting abandoned `pending` work for
+a registered repository, check under its Application row lock and
+repository file lock that every publishable ref on disk belongs to
+committed hosted pushes. With no hosted push for that Application, there
+must be no publishable ref: `refs/heads/main` is absent, `refs/vibe/tips/`
+holds no tip ref (an empty directory is allowed), and no other head or
+nonempty `packed-refs` exists. With pushes, `refs/heads/main`, when
+present, and each `refs/vibe/tips/<commit>` must name a commit recorded in
+`hosted_git_pushes` for that Application; a hidden tip's file content must
+equal `<commit>`, and any other publishable ref or nonempty `packed-refs`
+is refused. This check is read-only and leaves the entire Git store
+unchanged on refusal. It permits all normal interrupted recovery: the
+latest committed pack may still be only in `pending`, the hidden latest
+tip may be absent, `main` may be absent or older than the latest committed
+tip, and a leftover `update-ref` `.lock` file beside a legitimate ref is
+ignored and never causes refusal. An existing `HEAD` must be a symbolic
+reference to `refs/heads/main`: a detached `HEAD` or one pointing at another
+branch is refused because Git advertises it separately from the checked
+refs. With committed pushes, `HEAD` must exist and have that symbolic
+value. Before the first push, an absent `HEAD` is allowed so first
+initialization can be retried after an interrupted attempt; a present
+`HEAD` must still name `refs/heads/main`. A mismatch refuses hosted Git
+discovery, transfer, publication and checkout with the usual unavailable
+response instead of serving unregistered history. The check uses bounded memory and
+batched database checks (one statement per bounded group of refs) rather
+than one query per ref. It checks ref registration, not object media, and
+does not claim to detect every database/volume mismatch. A repeated
+publication whose `request_id` already has a committed receipt keeps
+returning that prior receipt without reading the repository. Restoring the
+matching Postgres and Git backups from the same point remains required.
+
+Once an Application's hosted repository has been registered and has a
+committed hosted push, an ordinary hosted Git operation -- smart
+discovery, upload or receive transfer, source checkout, or a new hosted
+publication -- fails closed with `503` `unavailable` for every request,
+including after a restart, when that repository is missing, its `HEAD`
+is missing, the installation's bound store is an empty volume, or its
+root or namespace marker is missing, invalid or belongs to another
+installation. A valid identity
+marker is the expected zero-byte regular file. A repeat of a hosted
+publication whose `request_id` already has a committed result is an
+idempotent lookup of that result, not a new publication: it still returns
+the committed result without reading or changing the store. The failure
+of a new operation creates no repository, `HEAD`, identity marker, ref,
+pack, push record or Version, and leaves the existing repository, its
+history and its push audit unchanged. Restoring the original root,
+namespace and repository makes discovery, transfer, source checkout and
+publication continue from the prior tips with its history unchanged.
+Binding the installation does not mean every Application has a repository:
+a new Application's first repository creation, and an initialization
+interrupted before its first committed push, remain retryable.
+
+### Hosted Git upgrades and retention
+
+- A fresh installation applies steps 1 through 32. From step 28 apply
+  retention (29), hosted Git (30), the retention period setting (31)
+  and the private Storage binding (32). Apply only missing steps in order.
+  Restart applies none again. Preserve Versions with their original source
+  status (legacy commits recorded before verification stay `unverified`),
+  Contributor access, drift evidence and stored deletion deadlines.
+  A retained Application remains inaccessible until restoration.
+- Deletion blocks Git discovery, both RPCs, tool source access and push
+  history. Restore within retention reopens the same repository and audit.
+  At expiry reclaim the hosted directory and push records by immutable
+  Application id, retry after interruption, and never follow links outside
+  the installation's Git store. A replacement Application with the same
+  name starts with an empty repository and audit.
+- Persist an installation-specific identity on the hosted storage root
+  and in Postgres. A missing, substituted or unrecognized root (including
+  after changing `XDG_DATA_HOME`) cannot be treated as completed cleanup.
+  Preserve the reserved name and push records. Resume only when the
+  original store is available again. A missing repository on an otherwise
+  valid store must be distinguishable from a completed removal whose SQL
+  acknowledgement was lost. Never infer success from absence alone.
+  Recovery must work across restarts between bounded batches of Versions,
+  hosted files, push records, static file records and static pieces, even
+  for one Application exceeding every batch size. An interrupted cleanup
+  keeps the name reserved; once every batch is done the hosted directory,
+  push records, Versions and static records are gone and the name is free.
+  Back up and restore the root identity with the store.
+
+### No external Git destination (product decision #201)
+
+- The installation does not read `VIBE_GIT_BINDINGS` or any other external
+  Git configuration. It stores no external Git bindings or credentials,
+  contacts no external Git host, and has no external publication path.
+  Setting such an environment variable has no effect on startup, source
+  publication, Versions or cleanup.
+- `POST source` accepts no external `confirmation` and `GET pushes` includes
+  no `destination`. No response carries an external ref header and no error
+  carries `external_push_may_remain`. The database step for hosted Git has no
+  external binding table or external destination columns.
+- Employees' independent Git remotes are outside the platform. The tool
+  ignores project remotes and publishes only a self-contained history to the
+  Application's built-in repository; deletion, restoration, expiry and
+  backup instructions never cover or modify an employee's own remote.
+
+### Installing hosted Git (chosen by the agent)
+
+- Keep the numeric non-root user, read-only root filesystem, dropped
+  capabilities and `no-new-privileges`. The runtime image includes Git,
+  its required local helpers and libraries, and `/usr/bin/prlimit`.
+  No shell, remote helper or package manager is required at runtime.
+  Keep the Debian copyright file for each added package under
+  `/usr/share/doc/<package>/copyright`: `git`, `util-linux`,
+  `libpcre2-8-0`, `zlib1g` and `libsmartcols1`. Keep each package's path
+  even when two packages currently ship identical notices.
+- Superseding the previous mount counts and no-tmpfs rule, Compose adds
+  the persistent named volume `git-data` at `/var/lib/vibe/git-data`,
+  writable by 65532:65532 and set as `XDG_DATA_HOME`. Keep this volume
+  with either Postgres choice and either HTTPS configuration. Keep the
+  Storage Resource mount separate. Mount `/tmp` as a 256 MiB tmpfs for
+  `TMPDIR`, with `noexec,nosuid,nodev` and private writable access for
+  the image user. Never put durable objects or the journal on tmpfs.
+- Back up the whole Git volume with all writers stopped and Postgres
+  backed up at the same point. Preserve hidden identity files, ownership,
+  permissions, refs including historical tips, packs, indexes, hard links
+  and `pending`. Restore both stores together before starting the program.
+  Exercise recovery of a committed pending pack and retrieval of earlier
+  tips after restoring a disposable backup.
+
+### Git compatibility and deployment limits (chosen by the agent)
+
+- Advertise `Vibe-Source: 2` on signed-in `GET /v1/resources`. Before
+  creating an Application or sending source, `vibe deploy` requires that
+  capability. Without it, exit 1 `source-unavailable`, tell the Builder
+  to upgrade the installation and leave no empty Application. Never infer
+  the capability from the release version. Historical Versions recorded
+  before source verification (or migrated from an earlier installation) have
+  `source.status` `unverified` in the Version API; new submissions without
+  verified source are refused.
+- Git must support `--no-lazy-fetch` (upstream Git 2.45 or later).
+  Check the actual option. Distinguish `git-missing`, `git-too-old` and
+  on Linux `prlimit-missing` (exit 1). The tool needs `/usr/bin/prlimit`
+  on Linux; do not run Git without resource limits if it is missing.
+  Local development without deployment keeps its existing dependencies.
+- The self-contained pack limit is inclusive at 5 MiB; reject an oversized
+  history before creating an Application or publishing any source. The
+  ordinary committed starter must deploy after explicit source approval.
+  Explain the scope, target and audience, and distinguish source approval
+  from data-loss approval in the starter and command documentation.
+
+## Delete an Application, and restore it within the retention period (#51)
+
+The interface below was chosen by the agent. As in #51, removing the
+address from service immediately (ADR 0016) leaves the name reserved.
+
+- `vibe delete [--json] <application> [--confirm <application>]` is a
+  Builder command. Its long help, shared with the MCP delete tool, and its
+  refusal tell the Coding agent to ask the Builder first and supply the
+  exact matching name with --confirm only after explicit agreement for that
+  invocation; the existing first sentence "Delete an Application. Ask the
+  Builder first." stays, followed by the every-invocation requirement.
+  Missing or different confirmation leaves everything intact (exit 3,
+  `confirmation-required`, naming the Application, immediate stop and
+  permanent loss after the retention period; the message says 30 days by
+  default and that a Platform administrator can set another period for
+  future deletions). Never infer consent. The shared help
+  also says only a Platform administrator can restore the Application with
+  `vibe admin restore <application>` before the 30-day default retention
+  period ends (30 days by default; a Platform administrator can set another
+  period for future deletions), that restoration is unavailable through
+  MCP, and that after the retention period cleanup permanently removes the
+  own database, Application private Storage, Secrets, Jobs and their
+  history, Application Logs, Change history, Versions, static files and
+  staged pieces, permissions, and the local hosted Git repository and its
+  push records. Employees' own Git remotes are outside the platform and
+  untouched. Backups may still contain
+  copies made before removal.
+- `POST /v1/applications/<name>/delete` takes `{"confirm":"<name>"}`.
+  Check Contributor standing, including current Group membership, before
+  revealing confirmation errors and again under the write lock. Administrator
+  standing alone does not suffice (`403 not-a-contributor`). Missing or
+  mismatched confirmation in an object gives `409 confirmation-required`.
+  Success: `200 {"application":"<name>","expires_at":"<RFC 3339>"}`.
+- `vibe admin restore [--json] <application>` calls
+  `POST /v1/admin/applications/<name>/restore` with `{}`. Only a Platform
+  administrator may restore (`403 not-an-administrator`). Success:
+  `200 {"application":"<name>"}`. Both commands follow “Every command”
+  and print the API result with `--json`. Unknown names, repeated deletion,
+  and restore of a live or expired Application give `404 not-found`.
+- On commit stop serving, including work already in flight within the
+  disable bound. Hide the Application like a missing name on the API,
+  Dashboard, lists (including administration and drift), and its address.
+  No deployment, enable, access change, Secret use or Job execution can
+  revive it. Creation still gives `409 name-taken`. Restore before the
+  stored deadline preserves the previous disabled state, serving and older
+  Versions including Git commits and static files, own database and Change
+  history, Contributors, sharing and Application private files. Current
+  permissions still apply. Hosted repositories belong to Git hosting (#52).
+- The default retention period is 30 days; a Platform administrator can set
+  another period for future deletions (below). Each deletion stores its own
+  deadline, and changing the period never moves an existing deadline.
+  Preserve Secrets during retention. Cancel unfinished Jobs without replay
+  on restore. Application private Storage stays on disk, isolated from
+  replacement Applications and from files written before this upgrade;
+  existing User-scoped files from before #198 also stay on disk, unreachable
+  and not erased by deletion, expiry or reuse (ADR 0046).
+- The deadline survives a restart. Once reached, restore is forbidden
+  even if cleanup is delayed. Retry interrupted cleanup in bounded work,
+  releasing the name only after the own database, Versions, Application
+  private Storage and the Application's other associated data are gone
+  (below, #198).
+  Before releasing the name of an expired Application, cleanup removes
+  its `static_file_pieces` and `static_files` rows in bounded batches.
+  This happens only after every Version of that retiring Application, and
+  the `version_static_files` rows referencing its files, are gone. It
+  includes completed files no Version lists and unfinished uploads still
+  staged; neither is left behind under the original name or moved to the
+  quarantined name. A failed or interrupted batch keeps the name reserved
+  and is retried. Cleanup removes only rows belonging to that retiring
+  Application and never touches another Application or rows already under
+  a quarantined `:<id>:<name>` name.
+  A replacement starts empty, with no inherited access, data, Application
+  private files, Secrets, Jobs or sessions. Keep Operation log
+  entries readable by administrators across deletion, expiry and reuse.
+  Reusing the same Application name and Version number in a running
+  installation must execute only the replacement's bundle, including
+  when an engine still has the earlier Version loaded. The replacement's
+  deployment load, HTTP requests and Jobs use its own engine process.
+  A late reply or exit from the previous process cannot affect it.
+  Once a deployment resolves an Application id, its preparation, own
+  database provisioning, migrations and Version publication belong to
+  that id. If the name is reused while the deployment is in flight, it
+  cannot change the replacement's database, migration record, Versions
+  or serving code. A late commit reply for an earlier Application must
+  not replace the new serving Version, even when the old Version number
+  or generation was higher. A fresh deployment to the replacement works.
+  Creation, Contributor and sharing lists, disable and enable follow the
+  same identity rule. A delayed or lost answer for an earlier Application
+  cannot grant or revoke access, stop requests, enable a disabled Application,
+  reclaim a released name or prevent reading the replacement's current state
+  back from the database. Compare generations only within one Application
+  id. On that same id, the latest committed changes still take effect and
+  recovery after a lost answer still reads the current state.
+  Restore keeps the Application id. Once restore succeeds, a delayed
+  or lost reply to the preceding deletion cannot interrupt requests begun
+  after restore or make the restored state unavailable. A previously
+  disabled Application stays disabled. Requests from before deletion
+  remain stopped, and a subsequent deletion stops the new requests too.
+  This holds across repeated delete and restore cycles even when the
+  first deletion's reply arrives last. Preserve the current Contributors
+  and sharing lists throughout recovery.
+  A previous Job's lease settlement or retry deadline cannot schedule
+  work on the replacement. The original owner cannot manage that Job
+  through the reused name. New Jobs with the same declaration can run.
+  Reusing a Secret name and target host requires a new binding before
+  an authenticated call can reach that host. A private Storage list cursor
+  cannot continue a listing on the replacement, even for the same User and
+  prefix.
+  Shared Resources and external repositories are outside the cleanup.
+- The MCP tool `vibe_delete` requires the same explicit confirmation on
+  each call. Missing or different names are refused. A successful call
+  cannot confirm a later one, and repeating it while deleted cannot
+  extend retention. `vibe_admin_restore` is unavailable through MCP.
+- Startup upgrades a retained Application's own database to the current
+  form before restoration. Preserve its deadline, data and Change history.
+  After restoration, new writes continue to produce Change history.
+  The form 4 retention fixture deletes through the API, then recreates
+  the earlier trigger set and form marker while the program is stopped.
+  No released form 4 program supported Application deletion.
+- When claiming an expired Application for cleanup, disable login and clear the passwords of
+  the expired own database's runtime, platform and migration roles if
+  present. A busy database must not keep accepting fresh logins while
+  cleanup retries. Repeat this check before name release, even after an
+  interrupted cleanup dropped the database. Leave unrelated roles and
+  active Applications alone.
+- On restart, close all three old logins again before continuing a
+  retirement, even when the database has already gone and a later cleanup
+  batch is blocked. Never reopen an old login to ship Change history.
+- Before readiness, also claim Applications whose deadlines passed while
+  the installation was stopped. Use one database time and an upper bound
+  on Application ids for the startup scan. A busy first database cannot
+  defer closing the other expired logins. Serialize the claim with restore
+  under the Application lock. Leave unexpired Applications restorable.
+  Final shipment must work with the installation's ordinary PostgreSQL
+  `LOGIN CREATEDB CREATEROLE NOSUPERUSER` role.
+- Deletion cancels an in-flight `history` read while it waits for
+  shipment, waits for an operation place or reads Change history. Finish
+  its original Operation log entry without returning changes. Expiry
+  deletes the old history, removes the old database, and leaves the
+  replacement able to read only its own changes.
+- Before dropping a provisioned own database, finish shipping committed
+  `vm.outbox` changes, including writes still in flight at expiry. Use
+  bounded batches and the immutable Application id. A failed shipment
+  leaves its unsent changes in the own database, the name reserved and
+  restoration forbidden. Retrying a committed batch after interruption
+  must leave one copy of each change before cleanup deletes it. After the
+  own database is gone, cleanup deletes all Change history rows of the
+  retiring Application in bounded batches; no quarantined copy and no row
+  for the replacement remains. Resume cleanup when the database was
+  dropped but the reply was lost.
+
+### Associated data at expiry (#198)
+
+The product owner confirmed on 2026-12-25 (#198; ADR 0052) that once the
+retention period ends, the Application's associated data is permanently
+deleted, not kept hidden under a quarantined name. The Operation log keeps
+its independent audit retention policy, shared Resources are untouched,
+external Git repositories are untouched, and existing User-scoped files
+from before #198 remain on disk untouched and unreachable (ADR 0046).
+
+- On expiry, after cleanup claims the Application, it permanently deletes:
+  its own database, its Application private Storage files (current
+  id-based namespace and legacy name-based namespace), its Application
+  Secrets, all its Jobs and their history, its Application Logs, its Change
+  history, its Versions, its static files and staged pieces, its
+  platform-hosted Git repository and push records, its Contributors and sharing entries, its
+  Application usage, and its Application session and one-time-code rows.
+  The `applications` row itself is removed only after the rest is gone.
+- **No quarantined row for this Application remains.** Cleanup does not
+  rename these rows to `:<id>:<name>`. Already-quarantined rows that belong
+  to some earlier isolated record are not a retiring Application and are
+  left untouched; production retention cleanup no longer creates new ones.
+- Rows are deleted in bounded batches and committed separately. A failed or
+  interrupted batch keeps the Application claimed, its name reserved, and
+  is retried. Each step is safe to repeat after a restart or a lost reply.
+  The name is released only after all associated rows and files are gone.
+- Application private Storage is deleted without following links out of the
+  private namespace, only through a usable configured storage root. A
+  missing root (for example renamed away temporarily or disconnected) is
+  not an absent namespace: cleanup cannot tell that no private files
+  remain, so it keeps the Application claimed and its name reserved and
+  retries. Once a storage root has been bound to the installation, a
+  portable marker inside its reserved private subtree records the
+  installation's durable identity together with the durable per-binding
+  identifier kept in the one-row `private_storage_root` binding (never an
+  absolute path, device or inode). First-binding attempts take one narrow
+  nonblocking transaction reservation for the private Storage binding
+  before observing or publishing a candidate (never a table-wide lock or
+  a process-wide await lock); a bound row needs none. An attempt that
+  cannot take it does no marker or file work: private operations fail
+  `unavailable`, and cleanup changes nothing and keeps the Application
+  claimed to retry. The holder re-reads the row; with no row and no marker
+  it publishes a marker carrying a fresh random identifier before
+  conditionally inserting that identifier as the one row, and with no row
+  but an existing valid marker for this installation it adopts that
+  marker's explicit identifier without rewriting the marker and tries to
+  insert it. Retrying on the unchanged original root after a failed first
+  insert is usable once no competing binding won. A cleanup that starts
+  with pre-marker files on the usable original root reserves before
+  publishing, so a later competing operation cannot bind a different root
+  and leave the original files unreachable; a competing binding that
+  already won or a different recorded identifier leaves cleanup removing
+  nothing and keeping the Application claimed. If two first operations
+  race, if the root is substituted while one insert waits, or if a first
+  insert fails or its outcome is unknown followed by substitution, only
+  the root whose marker matches the recorded identifier is accepted; the
+  losing operation fails `unavailable`, writes no private file, and its
+  valid marker for a different identifier is refused thereafter. Once the
+  row exists, no new marker is published for it, and cleanup whose
+  attempted identifier does not match the recorded one removes nothing
+  and keeps the Application claimed. A later start with no `--storage-root`, with a missing root, or
+  with a different root (another directory, disk, or an empty directory
+  substituted at the same path) is not adopted and never releases the name
+  on the guess that old files are gone. A recovered copy of the Storage
+  tree, including hidden entries, under new paths, inodes or host carries
+  the same binding identifier and is accepted as the same binding. Cleanup
+  proceeds only when the bound root is usable again, and then an absent
+  current and legacy Application namespace beneath the usable root means
+  no Application files remain. A failed or interrupted Storage removal, or
+  an incomplete bounded turn, keeps the name reserved and is retried; no
+  other Application, shared Resource, or old User-scoped files are
+  touched. A replacement Application gets a fresh namespace and no old
+  files. An installation that never used private Storage has no bound
+  marker and can expire Applications without a storage root. Before this
+  marker existed, an installation's pre-marker private files cannot be
+  tied to a root that is missing or replaced on the first upgrade use; the
+  original root, including hidden files, must be present when private
+  Storage is first used or cleanup first runs, failing which the operator
+  must restore that root or remove those old files. A marker that is not a
+  regular file holding a valid marker for the recorded binding (a FIFO, a
+  device, a link, a directory, different text or an identifier that does
+  not match) is refused without a blocking open and is never overwritten:
+  private operations fail `unavailable`, cleanup keeps the Application
+  claimed, other Storage continues, and shutdown stays bounded. Publishing
+  a missing marker is atomic and never replaces an existing entry, so a
+  crash leaves it absent or whole, never a partial marker that blocks
+  binding forever. The root and marker are checked and the private
+  directories are used through the same opened root and reserved base, so
+  replacing the path between the check and the use cannot redirect private
+  files into an unverified root.
+- The final transaction that removes the `applications` row checks a fresh
+  post-delete snapshot that no row of the retiring Application remains in
+  Versions, static files or pieces, Version static files, hosted Git push
+  records, Jobs (including a row concurrently moved by lease settlement or
+  retry update), Change history, usage, sessions, one-time codes,
+  permissions, Secrets, Logs or own-database records, and that its private
+  namespaces are gone. Any remaining row keeps the Application claimed and
+  the name reserved for a bounded retry; a batch count alone never releases
+  the name.
+- Secrets, Jobs, Logs, Change history, permissions, usage and sessions are
+  gone for a replacement after cleanup, including when the name is reused
+  in the same running installation; no old Secret binding, Job lease or
+  retry deadline, log entry, change, permission, usage count or session
+  applies to the replacement. The Operation log entries of the deleted
+  Application remain readable by Platform administrators across deletion,
+  expiry and reuse.
+- The shared delete help and `confirmation-required` refusal, the command
+  page (`site/content/commands.md`), the release notes
+  (`docs/releases/next.md`) and `deploy/README.md` say that cleanup after
+  the retention period permanently removes these associated data, including
+  Application private Storage, Secrets, Jobs and history, Logs, Change
+  history and permissions, not only the own database and Versions. The
+  Builder reference (`crates/vibe/src/tool/storage.md`), template AGENTS.md
+  and deployment guide say Application private Storage uses
+  `ctx.app().ownStorage()` only; there is no `ctx.user().ownStorage()` and
+  files shared across Applications use a Storage Resource.
+
+### The retention period setting (#199)
+
+The period for future deletions is one whole number of days: default 30,
+least 1, most 365 (the bounds and shape chosen by the agent). It is kept
+in the platform database and held in memory as the limits are; an
+installation with no stored value uses the default. Setting the period or
+putting it back changes no existing `expires_at`, whether the Application
+is live, retained, restored or awaiting cleanup. A deletion stores the
+deadline `expires_at` as that deletion's time in the platform database plus
+that whole number of days of 24 hours.
+
+- `GET /v1/retention`, by anyone signed in: `200` with exactly:
+
+```json
+{ "days": 30, "default": 30, "least": 1, "most": 365,
+  "set_by": null, "set_at": null }
+```
+
+  `days` is what will hold for later deletions. With no stored row (or
+  after it is put back), `days` is the default 30 and `set_by` and `set_at`
+  are both null. A stored row whose `days` is a whole number from 1 to 365
+  sets `days` and `set_at` (the RFC 3339 time it recorded), independent of
+  its attribution: `set_by` is the setter's user id when it is a valid user
+  id, else null with `set_at` still the stored time (unknown setter). An
+  invalid setter never changes a valid stored `days` to the default and
+  never shortens the period for a later deletion. A stored row whose `days`
+  is not a whole number from 1 to 365 sets nothing: the default holds with
+  both null. `GET` answers from memory and still answers while the platform
+  database is out of reach.
+- `PUT /v1/retention`, by a Platform administrator, takes the body
+  `{ "days": <whole number> }` and nothing else. `200` with that object and
+  `"changed": true` when the stored row or its setter changed; when the
+  stored row already holds that number with a valid setter, `200` with
+  `"changed": false` and `set_by` and `set_at` as they were. Setting 30
+  when no row is stored stores a row: `changed` true, and `set_by` is the
+  administrator, not null. A stored row whose setter is no valid user id
+  is written anew with the current administrator and time, even when its
+  `days` already equals the value: `changed` true, not treated as already
+  set.
+- `DELETE /v1/retention`, by a Platform administrator, puts the period back
+  to its default: `200` with the object above (`days` 30, `set_by` and
+  `set_at` null) and `"changed": true`, or `"changed": false` when no row
+  was stored.
+- Refused: not signed in `401`; not a Platform administrator on `PUT` or
+  `DELETE` `403` `not-an-administrator`, before the body is parsed or its
+  members and range looked at (the common body bound comes first, as
+  everywhere in the API); any other method on `/v1/retention` (`POST`,
+  `PATCH`, `HEAD`, `OPTIONS`, ...) `405` `method-not-allowed`, for any
+  signed-in User (not signed in `401` first); a body that is not exactly
+  that object (another member, no `days`, or `days` not a whole number: a
+  fraction, text, exponent, sign or null) or `days` outside 1 to 365: `400`
+  `malformed`, the message naming `days` and its range 1 to 365, nothing
+  changed.
+- The program's log has `{"event":"retention-set","days":<n>,"by":"<user id>"}`
+  for a change made by `PUT` and `{"event":"retention-put-back","by":"<user id>"}`
+  for a change made by `DELETE`; none when nothing changed.
+- **A change holds for every deletion that reads the period after the
+  change's `200`**, and survives a restart and platform database upgrade.
+  A deletion already under way keeps the period it read. Each of the three
+  requests is bounded as the administrators' requests are (10 seconds in
+  the platform database, then `503` `unavailable`), and "A write whose
+  answer is lost" holds for the two writes: one answered `503` may or may
+  not have been made. Until the program has read the period back from the
+  platform database (by itself, again and again until it has an answer;
+  within 5 seconds of the database answering again, with nothing sent again
+  and no restart), the period is what it was before that write, never a
+  third value; from then on it is what the table holds. A write sent again
+  after it was made answers `changed` false.
+- The tool (keeping “Every command”; all need a sign-in, exit code `4`,
+  until a command line error is found first):
+
+```text
+vibe retention [--json]
+vibe admin retention set <days> [--json]
+vibe admin retention reset [--json]
+```
+
+  `vibe retention` prints the API's object (`--json`) or in words the number
+  of days and: when `set_by` and `set_at` are present, the user id of who
+  set it and the date of `set_at` (`YYYY-MM-DD`); when `set_by` is null and
+  `set_at` is present, that the setter is `unknown` and the date; otherwise
+  that it is the default. `set` and `reset` print
+  the API's answer (`--json`) or in words what the period now is, in days,
+  and whether it changed; when nothing changed, the words say it already
+  was that period (or already was the default). `set` with a `<days>` that
+  is not a whole number (fraction, text, exponent or sign) is exit code `2`
+  before anything is asked; a value outside 1 to 365 is the API's refusal
+  (`3`, `malformed`). A `not-an-administrator` refusal ends with exit code
+  `3`. `vibe --help` names `retention` and `vibe admin --help` names
+  `retention`.
+- The shared delete help and its `confirmation-required` refusal, and
+  `vibe admin restore`'s help, say the retention period is 30 days by
+  default and that "A Platform administrator can set another period for
+  future deletions", never promising a fixed 30-day deadline; the delete
+  help keeps its required `30-day` and `retention period` wording. The
+  command page (`site/content/commands.md`, captured by
+  `site/scripts/capture-commands.sh`), the release notes
+  (`docs/releases/next.md`) and `deploy/README.md` say the same, with the
+  same words about 30 days by default and another period for future
+  deletions.
+- The installation's page (`GET /admin/installation`) shows the period: one
+  element `data-vm-retention` with `data-vm-days="<the number>"` and
+  `data-vm-default="30"`. Its text says the number of days. When
+  `set_at` is present, its text says who set it and when: the user id of
+  `set_by` when present, else the word `unknown`, and the date `YYYY-MM-DD`
+  of `set_at`, and it does not say it is the default even when `days` is
+  30. Only when `set_at` is null does it say it is the default. Words name
+  `vibe admin retention set`. It is read-only: no form, input or button in
+  it, and no form of the page changes the period.
 
 ## The tool as a local npm package
 
@@ -6216,9 +7185,48 @@ settings, SDK and pulled structure from the real commands. The Manifest
 declares only `devops`, a Postgres Resource with read access. Notes live
 in the own database. Both databases are used as the signed-in User.
 
-- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`.
-  Each open incident has its `id`, `title` and `notes` (an array of
+- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`
+  when JSON is asked for (no `Accept` naming `text/html`). Each open
+  incident has its `id`, `title` and `notes` (an array of
   `{ "id": number, "body": string }`). Closed incidents are absent.
+- A browser navigation to `GET /` (`Accept` naming `text/html`) returns
+  `200`, `text/html; charset=utf-8`, a complete page with one `<h1>` and
+  the same open incidents only. Each incident names its `title` and its
+  notes in a `<section data-vm-incident="<id>">`, and each note is an
+  `<article data-vm-note="<id>">` showing its `body`, who last changed it
+  as the User id in `[data-vm-note-author]`, the changes (their kind, User
+  and old/new body) in a `<details data-vm-history>` with a `<summary>`,
+  and an edit form. Each incident has an add-note form. The forms use
+  ordinary HTML controls with visible labels and submit buttons (no
+  script is needed for the page or its forms):
+  - `form[data-vm-form="add-note"]` posts `incidentId` and `body` to
+    `POST /board/notes`, adding a note as the JSON route does;
+  - `form[data-vm-form="edit-note"]` posts `body` to
+    `POST /board/notes/<id>`, updating that note as the JSON route does.
+  The form routes and the JSON routes share the same authorization,
+  validation and note-writing helpers; a form field given twice
+  (`incidentId` or `body`) is malformed and writes nothing. The page is a
+  bounded demo view: it requests at most 101 note rows — 100 displayed
+  plus one sentinel to detect omission — in incident then note order
+  before any history call, displays at most the first 100, and when the
+  sentinel arrives discloses that further notes are omitted and dispatches
+  no history read for omitted notes. For each shown note it makes one
+  bounded history read for at most 11 newest changes (10 displayed plus
+  one sentinel), displays at most the 10 newest in newest-first order, and
+  when the sentinel arrives discloses that older changes are omitted.
+  `[data-vm-note-author]` names the
+  `userId` of the note's newest change only when that change is a row
+  change whose `new` row matches the note's current id and body; otherwise
+  it says `Unknown`, never attributing a mismatching current body to an
+  older change.
+  A valid form submission returns `303` to `/` and its write appears on
+  the page and in `/incidents` and the note history. Malformed or
+  unavailable notes or incidents leave data unchanged and answer `400` or
+  `404` with a page saying what happened. A browser request from a User
+  the Application is not shared with is refused by the platform before
+  this page or Application code runs, disclosing no incident or note.
+  The page is served at `/` beside the JSON routes, which keep their JSON
+  forms for API requests and for `/incidents` (which is always JSON).
 - `POST /notes` accepts JSON `{ "incidentId": number, "body": string }`
   for an open incident. It returns `201` and the note with its generated
   `id` and `body`. `POST /notes/<id>` with `{ "body": string }` returns
@@ -6264,7 +7272,15 @@ records directly.
 4. Run that project against local stand-ins. The granted test User sees
    local open incidents and can add a note. The outsider gets `no-grant`.
    Preserve a distinct local note as evidence for the deployment check.
-5. Commit and deploy that same project as the Builder. Verify the first
+5. Commit that same project as the Builder. First attempt deployment
+   without approval. Verify exit 3, `source-upload-confirmation-required`,
+   a creation confirmation and that no Application was created. Check
+   the target against the project and commit. As the Builder explicitly
+   approve creation and sending the reachable history to the hosted
+   repository for this deployment. Each deploy attempt refreshes `devops`
+   during checks. The target preview does not. Verify exactly three
+   allowed structure pulls in the Operation log, including step 3, each
+   with a distinct request id and the Builder's Group Grant. Verify the first
    serving Version, its Git commit, the applied migration and the
    Application address. The deployed database starts with no local notes.
 6. As a signed-in User with Application access and a read Grant, see the
@@ -6273,7 +7289,8 @@ records directly.
    originating request ids against the actual responses.
 7. A different colleague with a read Grant finds the Application through
    Group sharing on the Dashboard. Open the Dashboard's actual link with
-   the same browser session. Observe the edited note without a second
+   the same browser session. The browser lands on the Application's page
+   showing Grace's edited note and who changed it, without a second
    provider authorization. The colleague's tool lists the same shared
    Application and address.
 8. A User with Application access but no Grant gets `no-grant`. On the

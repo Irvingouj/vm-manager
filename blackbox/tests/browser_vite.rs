@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use blackbox::deploy::{
-    Deployed, commit_all, deploy_with_env, git_ok, head, init_repository, status,
+    Deployed, commit_all, deploy_approved_with_env, git_ok, head, init_repository, status,
 };
 use blackbox::dev::Dev;
 use blackbox::firefox::{self, Firefox, no_wider_than};
@@ -407,7 +407,12 @@ fn deploy_builds_the_clean_vite_checkout_and_serves_its_lazy_module_and_worker()
     let (ca, file) = site.ca_env();
     let env = [(ca, file.as_str())];
     site.at.sign_in_tool_with(&machine, ADA, &args, &env);
-    let deployed = Deployed::of(&deploy_with_env(&machine, &dir, &["--build-static"], &env));
+    let deployed = Deployed::of(&deploy_approved_with_env(
+        &machine,
+        &dir,
+        &["--build-static"],
+        &env,
+    ));
     assert_eq!(deployed.git_commit, commit);
     assert_eq!(head(&dir), commit);
     assert_eq!(status(&dir), "");
@@ -485,7 +490,7 @@ fn the_built_checkout_greets_the_selected_reader_locally_and_the_signed_in_user_
         CHECK_TIMEOUT,
     ));
     assert!(built.differences(&Tree::of(&public)).is_empty());
-    let deployed = Deployed::of(&deploy_with_env(&machine, &dir, &[], &env));
+    let deployed = Deployed::of(&deploy_approved_with_env(&machine, &dir, &[], &env));
     assert_eq!(deployed.body["git_commit"], commit);
     let mut browser = site.browser(&[NAME]);
     browser.narrow(320);

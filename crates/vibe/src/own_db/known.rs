@@ -194,6 +194,7 @@ pub(super) const REPLACEMENT_EVERY: Duration = Duration::from_secs(10);
 
 /// The names of `n`'s database and roles.
 pub(super) struct Names {
+    pub(super) number: i64,
     pub(super) database: String,
     pub(super) platform: String,
     pub(super) owner: String,
@@ -249,7 +250,7 @@ SELECT a.name, o.form,
   LEFT JOIN pg_catalog.pg_roles pr ON pr.rolname = $1 || '_app_' || o.application_id::text || '_platform'
   LEFT JOIN pg_catalog.pg_roles ow ON ow.rolname = $1 || '_app_' || o.application_id::text || '_owner'
   LEFT JOIN pg_catalog.pg_database d ON d.datname = $1 || '_app_' || o.application_id::text
- WHERE o.ready AND ($2::bigint IS NULL OR o.application_id = $2)";
+ WHERE NOT a.retiring AND o.ready AND ($2::bigint IS NULL OR o.application_id = $2)";
 
 log::record_type! {
     /// An own database cannot be used.

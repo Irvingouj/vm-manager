@@ -226,7 +226,7 @@ fn vm_applications_lists_those_the_user_contributes_to() {
         )
         .expect_status(201);
     as_alice
-        .send_bundle(
+        .send_bundle_verified(
             "zeta-board",
             "globalThis.default = { fetch() { return new Response(\"ok\"); } };",
         )

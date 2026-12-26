@@ -28,7 +28,7 @@ fn a_contributor_sends_a_version_and_gets_201_with_its_record() {
     api.create_application("board").expect_status(201);
     let bundle = marked_bundle("first");
     let declared_access = json!({ "resources": {} });
-    let response = api.send_version(
+    let response = api.send_version_verified(
         "board",
         &json!({
             "bundle": bundle,
@@ -82,21 +82,19 @@ fn declared_access_is_kept_as_sent_for_each_kind_of_access() {
             "ledger": { "kind": "postgres", "access": "write" },
         }
     });
-    let response = api.send_version(
+    let commit = blackbox::source::commit_of(2);
+    let response = api.send_version_verified(
         "board",
         &json!({
             "bundle": marked_bundle("access"),
             "declared_access": declared_access,
-            "git_commit": "fedcba9876543210fedcba9876543210fedcba98",
+            "git_commit": commit,
         }),
     );
     response.expect_status(201);
     let version = response.json();
     assert_eq!(version["declared_access"], declared_access, "in {version}");
-    assert_eq!(
-        version["git_commit"],
-        "fedcba9876543210fedcba9876543210fedcba98"
-    );
+    assert_eq!(version["git_commit"], commit);
     assert_eq!(
         api.get_version("board", 1).json()["declared_access"],
         declared_access
@@ -131,7 +129,7 @@ fn versions_are_numbered_1_2_3_in_the_order_they_were_sent() {
     api.create_application("board").expect_status(201);
     let mut sent = Vec::new();
     for n in 1..=3_u64 {
-        let response = api.send_bundle("board", &marked_bundle(&format!("v{n}")));
+        let response = api.send_bundle_verified("board", &marked_bundle(&format!("v{n}")));
         response.expect_status(201);
         let version = response.json();
         assert_eq!(
@@ -153,16 +151,25 @@ fn versions_sent_at_once_get_distinct_numbers_listed_in_order() {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     const SENDERS: usize = 8;
+    let bodies: Vec<Value> = (0..SENDERS)
+        .map(|i| {
+            api.verified_version_body(
+                "board",
+                &version_body(&marked_bundle(&format!("sender-{i}"))),
+            )
+        })
+        .collect();
     let start = Barrier::new(SENDERS);
     let numbers: Vec<u64> = thread::scope(|scope| {
-        let handles: Vec<_> = (0..SENDERS)
-            .map(|i| {
+        let handles: Vec<_> = bodies
+            .iter()
+            .map(|body| {
                 let (api, start) = (&api, &start);
                 scope.spawn(move || {
                     let request = api
                         .request("/v1/applications/board/versions")
                         .method("POST")
-                        .json(&version_body(&marked_bundle(&format!("sender-{i}"))));
+                        .json(body);
                     start.wait();
                     let response = request.send();
                     response.expect_status(201);
@@ -209,7 +216,7 @@ fn a_user_who_is_not_a_contributor_gets_403_not_a_contributor_and_nothing_change
     ] {
         let response = vm
             .api_as(&intruder)
-            .send_bundle("board", &marked_bundle("intruder"));
+            .send_version_raw("board", &version_body(&marked_bundle("intruder")));
         assert!(
             response.status == 403,
             "expected `403 not-a-contributor` for {:?} sending a Version to alice's Application, got\n{}",
@@ -247,7 +254,7 @@ fn a_user_who_created_another_application_is_not_a_contributor_of_this_one() {
     let owner = vm.api_as(&alice().in_groups(&["staff"]));
     let before = state_of(&owner, "theirs");
     assert_api_error(
-        &mallory.send_bundle("theirs", &marked_bundle("hijack")),
+        &mallory.send_version_raw("theirs", &version_body(&marked_bundle("hijack"))),
         403,
         "not-a-contributor",
     );
@@ -261,7 +268,7 @@ fn a_user_who_created_another_application_is_not_a_contributor_of_this_one() {
     );
     assert_api_error(
         &vm.api_as(&bob().in_groups(&["staff"]))
-            .send_bundle("theirs", &marked_bundle("bob")),
+            .send_version_raw("theirs", &version_body(&marked_bundle("bob"))),
         403,
         "not-a-contributor",
     );
@@ -273,7 +280,7 @@ fn sending_a_version_to_an_application_that_does_not_exist_is_404_not_found() {
     let vm = vm();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     assert_api_error(
-        &api.send_bundle("nowhere", &marked_bundle("x")),
+        &api.send_version_raw("nowhere", &version_body(&marked_bundle("x"))),
         404,
         "not-found",
     );
@@ -282,9 +289,15 @@ fn sending_a_version_to_an_application_that_does_not_exist_is_404_not_found() {
     assert_api_error(&api.get_version("nowhere", 1), 404, "not-found");
 }
 
-/// Version bodies that are not the JSON asked for.
-fn malformed_version_bodies() -> Vec<(&'static str, Vec<u8>)> {
-    let good = || version_body("globalThis.default = { fetch() { return new Response('x'); } };");
+/// Version bodies that are not the JSON asked for: an ordinary fixture body
+/// with verified source, so each case breaks the field it names and no other.
+fn malformed_version_bodies(api: &Api<'_>) -> Vec<(&'static str, Vec<u8>)> {
+    let good = || {
+        api.verified_version_body(
+            "board",
+            &version_body("globalThis.default = { fetch() { return new Response('x'); } };"),
+        )
+    };
     let with = |pointer: &str, value: Value| {
         let mut body = good();
         *body.pointer_mut(pointer).unwrap() = value;
@@ -386,7 +399,7 @@ fn a_malformed_version_body_is_400_malformed_and_sends_nothing() {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let before = state_of(&api, "board");
-    for (case, body) in malformed_version_bodies() {
+    for (case, body) in malformed_version_bodies(&api) {
         let response = api.post_raw("/v1/applications/board/versions", &body);
         assert!(
             response.status == 400,
@@ -404,19 +417,20 @@ fn a_malformed_version_body_is_400_malformed_and_sends_nothing() {
         .expect_status(404);
 }
 
-/// A Version body of exactly `size` bytes: a valid one whose bundle loads
-/// (it registers a handler: a bundle that does not load is refused,
-/// CONTRACT.md, "A Version is made only of a bundle that loads") and is
-/// padded with a JavaScript comment.
-fn version_body_of_size(size: usize) -> Vec<u8> {
+/// A Version body of exactly `size` bytes: a valid verified-source body
+/// whose bundle loads (it registers a handler: a bundle that does not load
+/// is refused, CONTRACT.md, "A Version is made only of a bundle that loads")
+/// and is padded with a JavaScript comment.
+fn version_body_of_size(api: &Api<'_>, size: usize) -> Vec<u8> {
     const LOADS: &str = "globalThis.default = { fetch() { return new Response(\"padded\"); } };\n";
-    let empty = version_body(LOADS).to_string();
+    let base = api.verified_version_body("board", &version_body(LOADS));
+    let empty = base.to_string();
     let padding = size.checked_sub(empty.len()).expect("size too small");
-    let body = version_body(&format!("{LOADS}{}", "/".repeat(padding)))
-        .to_string()
-        .into_bytes();
-    assert_eq!(body.len(), size);
-    body
+    let mut body = base;
+    body["bundle"] = json!(format!("{LOADS}{}", "/".repeat(padding)));
+    let bytes = body.to_string().into_bytes();
+    assert_eq!(bytes.len(), size);
+    bytes
 }
 
 fn big(api: &Api<'_>, target: &str, body: Vec<u8>, chunked: bool) -> blackbox::Response {
@@ -444,7 +458,7 @@ fn a_body_larger_than_16_mib_is_413_too_large_and_changes_nothing() {
         let response = big(
             &api,
             "/v1/applications/board/versions",
-            version_body_of_size(LIMIT + 1),
+            version_body_of_size(&api, LIMIT + 1),
             chunked,
         );
         assert!(
@@ -475,7 +489,7 @@ fn a_body_of_exactly_16_mib_is_not_too_large() {
     let vm = vm();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
-    let body = version_body_of_size(LIMIT);
+    let body = version_body_of_size(&api, LIMIT);
     let digest = sha256_hex(
         serde_json::from_slice::<Value>(&body).unwrap()["bundle"]
             .as_str()

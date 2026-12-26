@@ -43,10 +43,10 @@ fn install_fixture(
         "expected `201` creating fixture Application {name}\n{}",
         created.describe()
     );
-    let sent = sessions::post_as_tool(
+    let sent = sessions::send_tool_version_verified(
         &world.at,
         credential,
-        &format!("/v1/applications/{name}/versions"),
+        name,
         &version_body_declaring(&fixture_bundle(fixture), declared),
     );
     world
@@ -428,7 +428,11 @@ pub fn step_8_refusals_hostile_fixtures_and_operation_log(
                 request_id: &hedy.open_request,
                 user: HEDY,
                 application: reference::APPLICATION,
-                entries: ExpectedEntries::Allowed(&[LogKind::SharedQuery, LogKind::OwnQuery]),
+                entries: ExpectedEntries::Allowed(&[
+                    LogKind::SharedQuery,
+                    LogKind::OwnQuery,
+                    LogKind::History,
+                ]),
             },
             ExpectedRequest {
                 label: "Mallory's no-grant refusal on incident-board",

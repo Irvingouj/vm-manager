@@ -15,7 +15,8 @@ use super::contributor::{Decision, Denied};
 use super::rows::{number_of, recorded_of};
 use super::static_files::Columns;
 use super::types::{
-    LostWrite, NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, WentBack,
+    NewVersion, Sent, Serving, StaticSummary, StoredDeclaration, VersionRecord, VersionSource,
+    WentBack,
 };
 use crate::own_db::Recorded;
 use crate::static_site::{Listed, NotFound, Site};
@@ -76,7 +77,7 @@ struct Switched {
     to_list: Vec<Recorded>,
     latest: Vec<Recorded>,
     bundle: Arc<str>,
-    declared: Arc<super::types::Declared>,
+    declared: super::types::Declared,
     not_found: Option<NotFound>,
 }
 
@@ -89,17 +90,132 @@ impl FromRow for Switched {
             to_list: recorded_of(column(row, "migrations")?),
             latest: recorded_of(column(row, "latest_migrations")?),
             bundle: Arc::from(column::<&str>(row, "bundle")?),
-            declared: Arc::new(
-                column::<Json<StoredDeclaration>>(row, "declared_access")?
-                    .0
-                    .levels(),
-            ),
+            declared: column::<Json<StoredDeclaration>>(row, "declared_access")?
+                .0
+                .levels(),
             not_found: column(row, "not_found")?,
         })
     }
 }
 
+/// What verifying a Version submission's source came to.
+enum SourceOutcome {
+    Verified,
+    Missing,
+    Unavailable,
+    Denied(Denied),
+}
+
 impl Registry {
+    /// Whether a hosted receipt names a recorded built-in Git push of this
+    /// Application, commit and signed-in User.
+    async fn receipt_matches(
+        &self,
+        db: &impl crate::platform_db::Prepared,
+        id: i64,
+        tip: &str,
+        actor: &str,
+        receipt: &str,
+    ) -> Result<bool, DbError> {
+        Ok(db
+            .query_opt(
+                "SELECT seq FROM hosted_git_pushes WHERE application_id = $1 AND git_commit = $2
+                 AND pushed_by = $3 AND receipt = $4",
+                &[&id, &tip, &actor, &receipt],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Verify a submission's source before loading a bundle, before
+    /// migrations or under the recording lock. A local Version has no
+    /// installation submission and no hosted source to verify.
+    async fn check_source(
+        &self,
+        name: &ApplicationName,
+        id: i64,
+        sender: &User,
+        version: &NewVersion,
+    ) -> Result<Option<Sent>, DbError> {
+        let VersionSource::Hosted {
+            application_id,
+            receipt,
+        } = &version.source
+        else {
+            return Ok(None);
+        };
+        match self
+            .verify_hosted_source(
+                name,
+                id,
+                sender,
+                *application_id,
+                &version.git_commit,
+                receipt,
+            )
+            .await?
+        {
+            SourceOutcome::Verified => Ok(None),
+            SourceOutcome::Missing => Ok(Some(Sent::SourceMissing)),
+            SourceOutcome::Unavailable => Ok(Some(Sent::SourceUnavailable)),
+            SourceOutcome::Denied(why) => Ok(Some(Sent::Denied(why))),
+        }
+    }
+
+    /// Check the hosted receipt and then that the selected commit is
+    /// retrievable from the Application's built-in Git source, under the
+    /// Application row lock and the bounded Git worker's repository lock.
+    async fn verify_hosted_source(
+        &self,
+        name: &ApplicationName,
+        expected: i64,
+        sender: &User,
+        application_id: i64,
+        commit: &str,
+        receipt: &str,
+    ) -> Result<SourceOutcome, DbError> {
+        self.database
+            .pool()
+            .run(async |client: &mut Client| {
+                let transaction = client.transaction().await?;
+                let contributor = match self
+                    .contributor(transaction, name, sender, expected)
+                    .await?
+                {
+                    Decision::Allowed(contributor) => contributor,
+                    Decision::Refused(why) => return Ok(SourceOutcome::Denied(why)),
+                };
+                if application_id != contributor.id()
+                    || !self
+                        .receipt_matches(
+                            contributor.transaction(),
+                            contributor.id(),
+                            commit,
+                            contributor.actor(),
+                            receipt,
+                        )
+                        .await?
+                {
+                    contributor.into_transaction().rollback().await?;
+                    return Ok(SourceOutcome::Missing);
+                }
+                if super::commands::verify_repository(self, &contributor, commit)
+                    .await?
+                    .is_err()
+                {
+                    contributor.into_transaction().rollback().await?;
+                    return Ok(SourceOutcome::Unavailable);
+                }
+                let standing = self.recheck_standing(&contributor, sender).await?;
+                contributor.into_transaction().rollback().await?;
+                match standing {
+                    Decision::Allowed(()) => Ok(SourceOutcome::Verified),
+                    Decision::Refused(why) => Ok(SourceOutcome::Denied(why)),
+                }
+            })
+            .await
+    }
+
     /// Sends a Version of `name` as `sender`, who must be a Contributor. Its
     /// migrations must continue the previous Version's; the own database is
     /// made ready and the pending ones applied; then it gets the next number
@@ -113,6 +229,7 @@ impl Registry {
     pub(super) async fn send_version(
         self: &Arc<Self>,
         name: &ApplicationName,
+        expected: i64,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
@@ -121,7 +238,11 @@ impl Registry {
         let name = name.clone();
         let sender = sender.clone();
         self.own
-            .to_the_end(async move { registry.send_version_here(&name, version, &sender).await })
+            .to_the_end(async move {
+                registry
+                    .send_version_here(&name, expected, version, &sender)
+                    .await
+            })
             .await
             .unwrap_or_else(|why| match why {
                 NotToTheEnd::Busy => Ok(Sent::Busy),
@@ -133,6 +254,7 @@ impl Registry {
     async fn send_version_here(
         &self,
         name: &ApplicationName,
+        expected: i64,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
@@ -150,13 +272,14 @@ impl Registry {
                                 WHERE v.application_id = a.id
                                 ORDER BY v.number DESC LIMIT 1) AS migrations,
                                a.serving_version
-                             FROM applications a WHERE a.name = $1"
+                             FROM applications a WHERE a.expires_at IS NULL AND a.name = $1 AND a.id = $5"
                         ),
                         &[
                             &name.as_str(),
                             &sender.id.as_str(),
                             &sender.groups,
                             &platform,
+                            &expected,
                         ],
                     )
                     .await
@@ -175,6 +298,11 @@ impl Registry {
         if let Some(why) = contributor.edit_refusal() {
             return Ok(Sent::Denied(why));
         }
+        // Reject an unverified receipt or unavailable source before
+        // executing any submitted code.
+        if let Some(refused) = self.check_source(name, id, sender, &version).await? {
+            return Ok(refused);
+        }
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
         }
@@ -182,7 +310,7 @@ impl Registry {
         // for this name; before the bundle is loaded and before anything
         // touches the own database (blackbox/CONTRACT.md, "Static files").
         if let Some(refused) = self
-            .static_refusal(name, version.static_files.as_ref())
+            .static_refusal(name, id, version.static_files.as_ref())
             .await?
         {
             return Ok(refused);
@@ -193,10 +321,16 @@ impl Registry {
         let Some(loader) = self.loader.get() else {
             return Ok(Sent::LoadUnavailable);
         };
-        match loader.load(name, sender, &version.bundle).await {
+        match loader.load(name, id, sender, &version.bundle).await {
             Loading::Loaded => {}
             Loading::Refused(refusal) => return Ok(Sent::NotLoaded(refusal)),
             Loading::Unavailable => return Ok(Sent::LoadUnavailable),
+        }
+        // A new binding may have committed during static checks or load.
+        // Recording checks again under the Application lock, before
+        // anything touches the own database.
+        if let Some(refused) = self.check_source(name, id, sender, &version).await? {
+            return Ok(refused);
         }
         match self
             .own
@@ -206,7 +340,7 @@ impl Registry {
             // What the migrations changed is shipped to the Change history:
             // asked for now, not waited for (blackbox/CONTRACT.md,
             // "Shipping: When").
-            Ok(()) => self.own.ship(name),
+            Ok(()) => self.own.ship_version(name, id),
             Err(Problem::Diverged) => return Ok(Sent::Diverged),
             Err(Problem::MigrationTimedOut) => return Ok(Sent::MigrationTimedOut { serving }),
             Err(Problem::Failed {
@@ -251,10 +385,18 @@ impl Registry {
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
-        let digest = crate::hex::sha256(version.bundle.as_bytes());
-        let declared = Arc::new(version.declared_access.levels());
-        let declared_access = Json(&version.declared_access);
-        let list = version.migrations;
+        let NewVersion {
+            bundle: bundle_text,
+            declared_access,
+            git_commit,
+            source,
+            migrations: list,
+            structures: structure_map,
+            static_files,
+        } = version;
+        let digest = crate::hex::sha256(bundle_text.as_bytes());
+        let declared = declared_access.levels();
+        let declared_access = Json(&declared_access);
         let migrations = Json(
             list.iter()
                 .map(|m| RecordedRef {
@@ -265,19 +407,20 @@ impl Registry {
         );
         // The one copy of the bundle: into the shared form every request
         // running this Version will use.
-        let bundle: Arc<str> = Arc::from(version.bundle);
-        let git_commit = version.git_commit;
-        let structures = Json(&version.structures);
-        let not_found = version.static_files.as_ref().map(|files| files.not_found);
-        let columns = version.static_files.as_ref().map(Columns::of);
-        let summary = version.static_files.as_ref().map(summary_of);
+        let bundle: Arc<str> = Arc::from(bundle_text);
+        let structures = Json(&structure_map);
+        let not_found = static_files.as_ref().map(|files| files.not_found);
+        let columns = static_files.as_ref().map(Columns::of);
+        let summary = static_files.as_ref().map(summary_of);
         // The files the Version serves, kept for memory once it is recorded.
-        let site = version
-            .static_files
+        let site = static_files
             .as_ref()
             .map(|files| Arc::new(Site::new(files.not_found, files.files.iter().cloned())));
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let hosted_receipt = match &source {
+            VersionSource::Hosted { receipt, .. } => Some(receipt.as_str()),
+            VersionSource::Local => None,
+        };
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, prepared_for));
         let sent = self
             .database
             .pool()
@@ -293,18 +436,52 @@ impl Registry {
                 let id = writer.id();
                 let actor = writer.actor();
                 let name = writer.name();
+                if let VersionSource::Hosted {
+                    application_id,
+                    receipt,
+                } = &source
+                {
+                    if *application_id != id
+                        || !self
+                            .receipt_matches(
+                                writer.transaction(),
+                                id,
+                                &git_commit,
+                                actor,
+                                receipt,
+                            )
+                            .await?
+                    {
+                        return Ok(Recording::SourceMissing);
+                    }
+                    if super::commands::verify_repository(self, &writer, &git_commit)
+                        .await?
+                        .is_err()
+                    {
+                        return Ok(Recording::SourceUnavailable);
+                    }
+                    // The Version is accepted only after the final bounded Git
+                    // validation returns and standing still holds under the
+                    // recording lock, including platform Group changes made
+                    // while that validation waited.
+                    if let Decision::Refused(why) =
+                        self.recheck_standing(&writer, sender).await?
+                    {
+                        return Ok(Recording::Refused(why));
+                    }
+                }
                 let transaction = writer.transaction();
                 let row = transaction
                     .query_one(
                         "WITH sent AS (
                                 INSERT INTO versions (application_id, number, bundle, bundle_sha256,
                                                       declared_access, git_commit, created_by,
-                                                      migrations, structures, not_found)
+                                                      migrations, structures, not_found, hosted_receipt)
                                 VALUES ($1,
                                         (SELECT coalesce(max(number), 0) + 1 FROM versions
                                          WHERE application_id = $1),
-                                        $2, $3, $4, $5, $6, $7, $8, $9)
-                                RETURNING number, declared_access, git_commit, bundle_sha256,
+                                        $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                RETURNING number, declared_access, git_commit, hosted_receipt, bundle_sha256,
                                           created_by, created_at, migrations, structures,
                                           not_found
                             ), serving AS (
@@ -314,8 +491,8 @@ impl Registry {
                                 RETURNING serving_generation
                             )
                             SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
-                                     AS application,
-                                   number, declared_access, git_commit, bundle_sha256, migrations,
+                                     AS application, $1 AS application_id,
+                                   number, declared_access, git_commit, hosted_receipt, bundle_sha256, migrations,
                                    created_by, created_at, structures, not_found,
                                    0::bigint AS static_files, 0::bigint AS static_bytes,
                              (SELECT serving_generation FROM serving) AS serving_generation FROM sent",
@@ -329,6 +506,7 @@ impl Registry {
                             &migrations,
                             &structures,
                             &not_found,
+                            &hosted_receipt,
                         ],
                     )
                     .await?;
@@ -375,9 +553,10 @@ impl Registry {
                     application: name.clone(),
                     version: record.number,
                     bundle,
-                    declared,
+                    declared: declared.bound(id, writer.private_files()),
                     site,
                 };
+                self.before_commit(name, id);
                 pending.commit(writer.into_transaction(), |name| {
                     self.install_serving(name, serving, generation);
                 }).await?;
@@ -385,6 +564,8 @@ impl Registry {
             })
             .await;
         match pending.answer(sent)? {
+            Recording::SourceMissing => Ok(Sent::SourceMissing),
+            Recording::SourceUnavailable => Ok(Sent::SourceUnavailable),
             Recording::Recorded(record) => Ok(Sent::Sent(*record)),
             Recording::Refused(reason) => Ok(Sent::Denied(reason)),
             Recording::Diverged => Ok(Sent::Diverged),
@@ -403,17 +584,17 @@ impl Registry {
         &self,
         name: &ApplicationName,
         user: &User,
+        expected: i64,
         back: GoBack,
     ) -> Result<WentBack, DbError> {
         let from = back.from();
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, expected));
         let switched = self
             .database
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                let writer = match self.contributor(transaction, name, user).await? {
+                let writer = match self.contributor(transaction, name, user, expected).await? {
                     Decision::Allowed(writer) => writer,
                     Decision::Refused(reason) => return Ok(WentBack::Denied(reason)),
                 };
@@ -474,9 +655,10 @@ impl Registry {
                     application: writer.name().clone(),
                     version: to.get(),
                     bundle,
-                    declared,
+                    declared: declared.bound(id, writer.private_files()),
                     site: not_found.map(|not_found| Arc::new(Site::new(not_found, files))),
                 };
+                self.before_commit(name, id);
                 pending
                     .commit(writer.into_transaction(), |name| {
                         self.install_serving(name, serving, generation);
@@ -495,6 +677,7 @@ impl Registry {
     /// there is no such Application.
     pub async fn versions(
         &self,
+        id: i64,
         name: &ApplicationName,
         limit: u16,
     ) -> Result<Option<Vec<VersionRecord>>, DbError> {
@@ -505,7 +688,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                        "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -519,9 +702,9 @@ impl Registry {
                               LEFT JOIN LATERAL (
                                   SELECT * FROM versions n WHERE n.application_id = a.id
                                   ORDER BY n.number DESC LIMIT $2) v ON true
-                              WHERE a.name = $1
+                              WHERE a.expires_at IS NULL AND a.name = $1 AND a.id = $3
                               ORDER BY v.number",
-                        &[&name.as_str(), &limit],
+                        &[&name.as_str(), &limit, &id],
                     )
                     .await
                     .map_err(DbError::from)
@@ -539,11 +722,30 @@ impl Registry {
         Ok(Some(versions))
     }
 
-    /// The Version `number` of `name`, if there is one.
+    /// The Version `number` of `name`, if there is one (local run).
     pub async fn version(
         &self,
         name: &ApplicationName,
         number: VersionNumber,
+    ) -> Result<Option<VersionRecord>, DbError> {
+        self.reading_version(name, number, None).await
+    }
+
+    /// The Version `number` read for the live Application `id` named `name`.
+    pub async fn version_for(
+        &self,
+        id: i64,
+        name: &ApplicationName,
+        number: VersionNumber,
+    ) -> Result<Option<VersionRecord>, DbError> {
+        self.reading_version(name, number, Some(id)).await
+    }
+
+    async fn reading_version(
+        &self,
+        name: &ApplicationName,
+        number: VersionNumber,
+        expected: Option<i64>,
     ) -> Result<Option<VersionRecord>, DbError> {
         let Ok(number) = i32::try_from(number.get()) else {
             return Ok(None);
@@ -554,7 +756,7 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                        "SELECT a.name AS application, v.application_id, v.number, v.declared_access, v.git_commit, v.hosted_receipt,
                                     v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures,
                                     v.not_found,
                                     (SELECT count(*) FROM version_static_files f
@@ -566,8 +768,9 @@ impl Registry {
                                         AND f.number = v.number) AS static_bytes
                               FROM applications a
                               JOIN versions v ON v.application_id = a.id
-                              WHERE a.name = $1 AND v.number = $2",
-                        &[&name.as_str(), &number],
+                              WHERE a.expires_at IS NULL AND a.name = $1 AND v.number = $2
+                                AND ($3::bigint IS NULL OR a.id = $3)",
+                        &[&name.as_str(), &number, &expected],
                     )
                     .await
                     .map_err(DbError::from)
@@ -586,6 +789,8 @@ struct RecordedRef<'a> {
 
 /// What recording a Version came to.
 enum Recording {
+    SourceMissing,
+    SourceUnavailable,
     Refused(Denied),
     Recorded(Box<VersionRecord>),
     /// A Version recorded meanwhile has migrations this one does not continue.
@@ -610,12 +815,14 @@ fn summary_of(files: &super::types::NewStatic) -> StaticSummary {
 
 impl Registry {
     /// The refusal of the files `files` lists, when there is one: a rule of
-    /// the list is broken (`static-refused`), or a file is not held for
-    /// `name` (`static-file-missing`, the first in the list's order). Both
-    /// make nothing.
+    /// the list is broken (`static-refused`), the Application `expected` is
+    /// gone (`404`), or a file is not held for `name`
+    /// (`static-file-missing`, the first in the list's order). Each makes
+    /// nothing.
     async fn static_refusal(
         &self,
         name: &ApplicationName,
+        expected: i64,
         files: Option<&super::types::NewStatic>,
     ) -> Result<Option<Sent>, DbError> {
         let Some(files) = files else {
@@ -626,7 +833,10 @@ impl Registry {
         let held = if files.files.len() > crate::static_site::MAX_FILES {
             std::collections::HashMap::new()
         } else {
-            self.static_held(name, &digests).await?
+            match self.static_held(name, expected, &digests).await? {
+                Some(held) => held,
+                None => return Ok(Some(Sent::Denied(Denied::Missing))),
+            }
         };
         if let Some(refused) = crate::static_site::refusal(&files.files, &held) {
             return Ok(Some(Sent::StaticRefused(refused)));

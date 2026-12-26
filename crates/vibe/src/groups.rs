@@ -319,7 +319,7 @@ impl FromRow for GrantRow {
 /// An entry of an Application's list that names a Group.
 struct ListRow {
     application_id: i64,
-    application: ApplicationName,
+    application: Option<ApplicationName>,
     list: List,
 }
 
@@ -367,9 +367,9 @@ async fn naming<C: Prepared>(client: &C, name: &str) -> Result<Naming, DbError> 
     let grants = all::<GrantRow>(&rows)?;
     let rows = client
         .query(
-            "SELECT e.application_id, a.name AS application_name, e.list
+            "SELECT e.application_id, CASE WHEN a.expires_at IS NULL THEN a.name END AS application_name, e.list
                FROM application_entries e JOIN applications a ON a.id = e.application_id
-              WHERE e.kind = $1 AND e.name = $2
+              WHERE NOT a.retiring AND e.kind = $1 AND e.name = $2
               ORDER BY a.name COLLATE \"C\"",
             &[&kind, &name],
         )
@@ -388,12 +388,17 @@ async fn naming<C: Prepared>(client: &C, name: &str) -> Result<Naming, DbError> 
     let mut contributing = Vec::new();
     for entry in lists {
         application_ids.push(entry.application_id);
+        // A retained Application is hidden, but removing a Group still
+        // revokes its entry so recreating the Group cannot grant access.
+        let Some(application) = entry.application else {
+            continue;
+        };
         match entry.list {
             List::Contributors => {
                 contributing.push(entry.application_id);
-                named_by.contributors.push(entry.application);
+                named_by.contributors.push(application);
             }
-            List::SharedWith => named_by.shared_with.push(entry.application),
+            List::SharedWith => named_by.shared_with.push(application),
         }
     }
     resource_ids.sort_unstable();
@@ -1108,8 +1113,8 @@ impl Groups {
                 } else {
                     transaction
                         .execute(
-                            "DELETE FROM application_entries WHERE kind = $1 AND name = $2",
-                            &[&kind, &group_name],
+                            "DELETE FROM application_entries WHERE kind = $1 AND name = $2 AND application_id = ANY($3)",
+                            &[&kind, &group_name, &naming.application_ids],
                         )
                         .await?;
                     transaction
@@ -1119,7 +1124,7 @@ impl Groups {
                             &[&naming.application_ids],
                         )
                         .await?;
-                    Registry::lists_bound(&transaction, &naming.application_ids).await?
+                    self.registry.lists_bound(&transaction, &naming.application_ids).await?
                 };
                 transaction
                     .execute("DELETE FROM platform_groups WHERE id = $1", &[&row.id])

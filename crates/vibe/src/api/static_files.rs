@@ -13,14 +13,14 @@ use hyper::{HeaderMap, StatusCode};
 
 use super::error::{ApiError, Bound, Contributing};
 use super::extract::{ApiJson, Sends, Signed, StreamedBody};
-use super::inputs::{AppName, DigestPath, Named, VersionPath};
+use super::inputs::{AppName, DigestPath, GitId, Named, VersionPath};
 use super::wire::{
     StaticAskedIn, StaticFileView, StaticListedView, StaticMissingView, VersionStaticView,
 };
 use super::{Api, ApiHost};
 use crate::answer::Answer;
 use crate::body::{Chunks, ReadFailure};
-use crate::registry::{ApplicationName, ReceiveError, Received, STALLED_AFTER};
+use crate::registry::{ApplicationName, Decision, ReceiveError, Received, STALLED_AFTER};
 use crate::static_site::{Digest, Listed, MAX_FILE_BYTES};
 use crate::user::User;
 use crate::version_number::VersionNumber;
@@ -39,7 +39,22 @@ pub(super) async fn missing<H: ApiHost>(
     Named(AppName(name)): Named<AppName>,
     body: ApiJson<StaticAskedIn>,
 ) -> Result<Answer, ApiError> {
-    host.api().static_missing(&signed.user, &name, body).await
+    host.api()
+        .static_missing(&signed.user, &name, None, body)
+        .await
+}
+
+/// `POST /v1/applications/<name>/static/<application_id>/missing`.
+pub(super) async fn missing_by_id<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    Named(GitId(id)): Named<GitId>,
+    body: ApiJson<StaticAskedIn>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .static_missing(&signed.user, &name, Some(id), body)
+        .await
 }
 
 /// `PUT /v1/applications/<name>/static/files/<sha256>`.
@@ -55,6 +70,29 @@ pub(super) async fn send_file<H: ApiHost>(
         .static_send(
             &signed.user,
             &name,
+            None,
+            digest.map(|digest| digest.0.0),
+            &headers,
+            body,
+        )
+        .await
+}
+
+/// `PUT /v1/applications/<name>/static/<application_id>/files/<sha256>`.
+pub(super) async fn send_file_by_id<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    Named(GitId(id)): Named<GitId>,
+    digest: Result<Named<DigestPath>, ApiError>,
+    headers: HeaderMap,
+    body: StreamedBody,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .static_send(
+            &signed.user,
+            &name,
+            Some(id),
             digest.map(|digest| digest.0.0),
             &headers,
             body,
@@ -75,38 +113,36 @@ pub(super) async fn version_static<H: ApiHost>(
 }
 
 impl Api {
-    /// Whether `user` may send files for `name`: a Contributor of the
-    /// Application, or anyone when there is none of that name.
-    async fn may_send_static(&self, name: &ApplicationName, user: &User) -> Result<(), ApiError> {
-        match self.standing(name, user).await? {
-            Some(standing) if !standing.is_contributor()? => {
-                Err(ApiError::NotAContributor(Contributing::SendVersion))
-            }
-            Some(_) | None => Ok(()),
+    /// For a valid request the registry checks authority in the same
+    /// transaction as admission. Keep the same refusal order for bad input.
+    async fn static_input<T>(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+        expected: Option<i64>,
+        input: Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        if input.is_err() {
+            permitted(self.registry.static_access(name, user, expected).await?)?;
         }
+        input
     }
 
     async fn static_missing(
         &self,
         user: &User,
         name: &ApplicationName,
+        expected: Option<i64>,
         body: ApiJson<StaticAskedIn>,
     ) -> Result<Answer, ApiError> {
-        self.may_send_static(name, user).await?;
-        let asked = body.read()?;
-        let mut digests = Vec::with_capacity(asked.sha256.0.len());
-        for text in &asked.sha256.0 {
-            let Ok(digest) = Digest::new(text) else {
-                return Err(ApiError::Invalid {
-                    problem: super::forms::FormProblem::Fixed(
-                        "an entry of sha256 is not 64 lower-case hex digits",
-                    ),
-                    form: MISSING_FORM,
-                });
-            };
-            digests.push(digest);
-        }
-        let lacking = self.registry.static_missing(name, &digests).await?;
+        let digests = self
+            .static_input(name, user, expected, asked_digests(body))
+            .await?;
+        let lacking = permitted(
+            self.registry
+                .static_missing(name, user, expected, &digests)
+                .await?,
+        )?;
         Ok(Answer::json(
             StatusCode::OK,
             &StaticMissingView {
@@ -124,28 +160,34 @@ impl Api {
         &self,
         user: &User,
         name: &ApplicationName,
+        expected: Option<i64>,
         digest: Result<Digest, ApiError>,
         headers: &HeaderMap,
         body: StreamedBody,
     ) -> Result<Answer, ApiError> {
-        self.may_send_static(name, user).await?;
-        let digest = digest?;
         // Past the bound at once when the length is stated.
         let stated = headers
             .get(hyper::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.trim().parse::<u64>().ok());
-        if stated.is_some_and(|stated| stated > MAX_FILE_BYTES) {
-            return Err(ApiError::TooLarge(Bound::File));
-        }
+        let digest = digest.and_then(|digest| {
+            if stated.is_some_and(|stated| stated > MAX_FILE_BYTES) {
+                Err(ApiError::TooLarge(Bound::File))
+            } else {
+                Ok(digest)
+            }
+        });
+        let digest = self.static_input(name, user, expected, digest).await?;
         let mut chunks = Chunks::new(body.0, MAX_FILE_BYTES, STALLED_AFTER);
         match self
             .registry
-            .receive_static(name, &digest, user.id.as_str(), &mut chunks)
+            .receive_static(name, expected, &digest, user, &mut chunks)
             .await
         {
-            Ok(Received::Stored(size)) => Ok(file_answer(StatusCode::CREATED, &digest, size)),
-            Ok(Received::Held(size)) => Ok(file_answer(StatusCode::OK, &digest, size)),
+            Ok(result) => match permitted(result)? {
+                Received::Stored(size) => Ok(file_answer(StatusCode::CREATED, &digest, size)),
+                Received::Held(size) => Ok(file_answer(StatusCode::OK, &digest, size)),
+            },
             Err(ReceiveError::Mismatch) => Err(ApiError::Sha256Mismatch),
             Err(ReceiveError::Body(ReadFailure::TooLarge)) => Err(ApiError::TooLarge(Bound::File)),
             Err(ReceiveError::Body(ReadFailure::TimedOut)) => Err(ApiError::TimedOut),
@@ -164,7 +206,7 @@ impl Api {
         let number = i32::try_from(version.number).map_err(|_| ApiError::NoVersion)?;
         let listed = self
             .registry
-            .version_static(name, number)
+            .version_static(version.application_id, name, number)
             .await?
             .ok_or(ApiError::NoStaticFiles)?;
         Ok(Answer::json(
@@ -194,4 +236,27 @@ fn file_answer(status: StatusCode, digest: &Digest, size: u64) -> Answer {
             size,
         },
     )
+}
+
+fn permitted<T>(decision: Decision<T>) -> Result<T, ApiError> {
+    match decision {
+        Decision::Allowed(value) => Ok(value),
+        Decision::Refused(why) => Err(ApiError::denied_edit(why, Contributing::SendVersion)),
+    }
+}
+
+fn asked_digests(body: ApiJson<StaticAskedIn>) -> Result<Vec<Digest>, ApiError> {
+    body.read()?
+        .sha256
+        .0
+        .iter()
+        .map(|text| {
+            Digest::new(text).map_err(|_| ApiError::Invalid {
+                problem: super::forms::FormProblem::Fixed(
+                    "an entry of sha256 is not 64 lower-case hex digits",
+                ),
+                form: MISSING_FORM,
+            })
+        })
+        .collect()
 }

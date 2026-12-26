@@ -213,6 +213,7 @@ fn is_about_an_object(said: &str) -> bool {
 /// Contributor for: which words the `403` has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Contributing {
+    Source,
     /// Changing the Contributors or whom it is shared with.
     Lists,
     /// Reading the Versions.
@@ -221,6 +222,7 @@ pub(crate) enum Contributing {
     SendVersion,
     /// Changing which Version serves.
     GoBack,
+    Delete,
     /// Reading the logs.
     ReadLogs,
     ReadSecrets,
@@ -271,6 +273,7 @@ pub(crate) enum Stopped {
 /// Why something is answered `503` `unavailable`, in words.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unavailable {
+    Git,
     /// A first connection lost its reply and the settings are being read back.
     ConnectionUnknown,
     /// The readings for Platform administrators that may run at once run.
@@ -376,6 +379,8 @@ pub(crate) enum ApiError {
     /// `404`: no such Version.
     #[error("no such Version")]
     NoVersion,
+    #[error("no matching hosted Git source")]
+    NoSource,
     /// `404`: no limit of this name.
     #[error("no such limit")]
     NoLimit,
@@ -425,6 +430,8 @@ pub(crate) enum ApiError {
     /// `409`: the name is taken.
     #[error("the name is taken")]
     NameTaken(Taken),
+    #[error("deletion requires confirmation")]
+    ConfirmationRequired(ApplicationName),
     /// `409`: the Version's migrations do not continue the previous one's.
     #[error("the migrations diverge")]
     Diverged,
@@ -603,6 +610,8 @@ impl ApiError {
     pub(crate) fn of_unsent(refused: Sent) -> Self {
         match refused {
             Sent::Sent(_) => Self::Internal,
+            Sent::SourceMissing => Self::NoSource,
+            Sent::SourceUnavailable => Self::Unavailable(Unavailable::Git),
             Sent::Denied(why) => Self::denied_edit(why, Contributing::SendVersion),
             Sent::Diverged => Self::Diverged,
             Sent::MigrationTimedOut { serving } => Self::MigrationTimedOut { serving },
@@ -661,11 +670,13 @@ impl ApiError {
             | Self::NoResource
             | Self::NoGroup
             | Self::NoVersion
+            | Self::NoSource
             | Self::NoStaticFiles
             | Self::NoLimit => StatusCode::NOT_FOUND,
             Self::StandInSignIn
             | Self::NoSecretKey(_)
             | Self::SignInNotConfirmed
+            | Self::ConfirmationRequired(_)
             | Self::NameTaken(_)
             | Self::Diverged
             | Self::AmbiguousEmail(_)
@@ -738,6 +749,7 @@ impl ApiError {
             | Self::NoVersion
             | Self::NoStaticFiles
             | Self::NoLimit => RefusalReason::NotFound,
+            Self::NoSource => RefusalReason::NoSource,
             Self::StandInSignIn => RefusalReason::StandInSignIn,
             Self::NoSecretKey(_) => RefusalReason::NoSecretKey,
             Self::SignInNotConfirmed => RefusalReason::SignInNotConfirmed,
@@ -749,6 +761,7 @@ impl ApiError {
             | Self::BadSegment(_) => RefusalReason::Malformed,
             Self::InvalidName | Self::InvalidResourceName => RefusalReason::InvalidName,
             Self::ReservedName => RefusalReason::ReservedName,
+            Self::ConfirmationRequired(_) => RefusalReason::ConfirmationRequired,
             Self::NameTaken(_) => RefusalReason::NameTaken,
             Self::Diverged => RefusalReason::MigrationsDiverged,
             Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
@@ -812,8 +825,9 @@ impl ApiError {
             ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
-            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/drift, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/drift, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits and /v1/limits/<name>".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/secrets, /v1/applications/<name>/secrets/<binding>, /v1/applications/<name>/jobs, /v1/applications/<name>/jobs/<id>, /v1/applications/<name>/drift, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/versions/<number>/static, /v1/applications/<name>/source, /v1/applications/<name>/pushes, /v1/applications/<name>/git/<application_id>/info/refs, /v1/applications/<name>/git/<application_id>/git-upload-pack, /v1/applications/<name>/git/<application_id>/git-receive-pack, /v1/applications/<name>/static/missing, /v1/applications/<name>/static/files/<sha256>, /v1/applications/<name>/static/<application_id>/missing, /v1/applications/<name>/static/<application_id>/files/<sha256>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/delete, /v1/admin/applications/<name>/restore, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/drift, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/resources/<name>/location, /v1/outbound-hosts, /v1/outbound-hosts/<entry>, /v1/operation-log, /v1/administrators, /v1/groups, /v1/groups/<name>, /v1/groups/<name>/members, /v1/directory-groups, /v1/limits, /v1/limits/<name> and /v1/retention".to_owned(),
             Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
+            Self::NoSource => "No hosted source matches this request. Check the Application and commit with vibe pushes.".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
             Self::NoSecretKey(Sealing::ApplicationSecret) => "start the program with VIBE_SECRET_KEY before setting an Application Secret".to_owned(),
             Self::NoSecretKey(Sealing::Oidc) => "this installation was started without an installation's key (VIBE_SECRET_KEY), so it can keep no client secret: start it with one, then connect OIDC".to_owned(),
@@ -842,6 +856,7 @@ impl ApiError {
                 "this name is one of the platform's own ({}): choose another",
                 crate::origin::reserved_names_text()
             ),
+            Self::ConfirmationRequired(name) => format!("Ask the Builder first. Deleting {name} stops it immediately. When the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and the local hosted Git repository and its push records. Employees' own Git remotes are outside the platform and untouched. Backups may still contain copies made before removal. The retention period is 30 days by default, and a Platform administrator can set another period for future deletions. Only with the Builder's explicit agreement, confirm with --confirm {name}."),
             Self::NameTaken(Taken::Application) => {
                 "an Application with this name exists: choose another name".to_owned()
             }
@@ -971,6 +986,7 @@ impl ApiError {
             Self::Unavailable(Unavailable::ReadingsBusy) => "readings for Platform administrators are running: try again shortly".to_owned(),
             Self::Unavailable(Unavailable::ReadingTookTooLong) => "the reading took too long (more than 10 seconds in the platform database) and was ended: narrow it, with since and until or another filter, and read again".to_owned(),
             Self::Unavailable(Unavailable::VersionsBusy) => "too many Versions are being applied at once on the platform: nothing of this one was applied; send it again shortly".to_owned(),
+            Self::Unavailable(Unavailable::Git) => "Git verification is unavailable. Try again shortly.".to_owned(),
             Self::Unavailable(Unavailable::NoEngineForLoad) => "the platform could not load the bundle now (no engine process could be had for the Application): no Version was made; send it again shortly".to_owned(),
             Self::NotLoaded(refusal) => refusal.message(),
             Self::StaticRefused(refused) => static_refused_message(refused),
@@ -1112,12 +1128,16 @@ impl Contributing {
             Self::Lists => {
                 "you are not a Contributor of this Application, and only its Contributors may change its Contributors and whom it is shared with: ask one of them"
             }
+            Self::Source => {
+                "Only Contributors can read or publish this Application's hosted source."
+            }
             Self::ReadVersions => {
                 "you are not a Contributor of this Application, and only its Contributors (and Platform administrators) read its Versions: ask one of them"
             }
             Self::SendVersion => {
                 "you are not a Contributor of this Application: ask one of its Contributors to send the Version, or to add you"
             }
+            Self::Delete => "only a Contributor of this Application may delete it",
             Self::GoBack => {
                 "you are not a Contributor of this Application, and only its Contributors may change which Version serves: ask one of them"
             }

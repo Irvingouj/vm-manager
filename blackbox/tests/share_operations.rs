@@ -117,7 +117,7 @@ fn add_storage(t: &Txs, application: &str, resources: &[String], place: &Place) 
     body["declared_access"]["resources"][MARKETING] = json!({"kind":"storage", "access":"read"});
     t.vm()
         .api_as(&installer())
-        .send_version(application, &body)
+        .send_version_verified(application, &body)
         .expect_status(201);
 }
 

@@ -85,11 +85,13 @@ fn graces_board(site: &Site, resource: &str, access: &str) -> String {
             .send()
     };
     post("/v1/applications", &json!({ "name": APP })).expect_status(201);
-    post(
-        &format!("/v1/applications/{APP}/versions"),
+    let body = blackbox::source::verified_version_body_bearer(
+        &site.at.vm,
+        &credential,
+        APP,
         &version_body_declaring(&fixture_bundle(FIXTURE), &[(resource, access)]),
-    )
-    .expect_status(201);
+    );
+    post(&format!("/v1/applications/{APP}/versions"), &body).expect_status(201);
     post(
         &format!("/v1/applications/{APP}/sharing"),
         &json!({ "add": [ { "everyone": true } ] }),
@@ -1151,11 +1153,13 @@ fn a_platform_administrator_makes_a_group_of_the_platform_and_its_members_come_a
     )
     .expect_status(201);
     post("/v1/applications", &json!({ "name": GROUP_APP })).expect_status(201);
-    post(
-        &format!("/v1/applications/{GROUP_APP}/versions"),
+    let body = blackbox::source::verified_version_body_bearer(
+        &site.at.vm,
+        admin,
+        GROUP_APP,
         &version_body_declaring(&fixture_bundle(FIXTURE), &[(WALK_RESOURCE, "read")]),
-    )
-    .expect_status(201);
+    );
+    post(&format!("/v1/applications/{GROUP_APP}/versions"), &body).expect_status(201);
 
     let mut browser = site.browser(&[]);
     sign_in_to_dashboard(&mut browser, &site, ADA);

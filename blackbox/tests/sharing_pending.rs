@@ -115,10 +115,10 @@ fn a_pending_contributor_sends_a_version_once_they_sign_in() {
     let pending = keys(&body["contributors"]);
     assert!(pending.contains(&format!("email:{HEDY_EMAIL}")), "{body}");
     let hedy = at.tool_credential_for(HEDY);
-    let sent = post_as_tool(
+    let sent = blackbox::sessions::send_tool_version_verified(
         &at,
         &hedy,
-        &format!("/v1/applications/{APP}/versions"),
+        APP,
         &version_body(&fixture_bundle(TRACED)),
     );
     assert_eq!(

@@ -132,9 +132,12 @@ words! {
         Dev => "vibe_dev",
         Generate => "vibe_generate",
         Deploy => "vibe_deploy",
+        Push => "vibe_push",
         SignIn => "vibe_sign_in",
     }
 }
+
+const SOURCE_APPROVAL: &str = "Use vibe_source_target to show the installation, User, Application, commit and hosted Git repository. Ask the Builder before each upload of the whole reachable history, including deleted files and other projects. Contributors can read hosted source; built-in Git is the only destination, and employees' own Git remotes are outside the platform. Only after approval pass both --allow-source-upload and --confirm-source with the returned confirmation. A create- confirmation is for creation only.";
 
 fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>) {
     if command.is_hide_set() || command.get_name() == "help" {
@@ -147,13 +150,24 @@ fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>)
         }
     } else {
         let name = format!("vibe_{}", path.join("_").replace('-', "_"));
-        let guidance = match Guidance::of(&name) {
+        let operation = Guidance::of(&name);
+        let upload = match operation {
+            Some(Guidance::Deploy | Guidance::Push) => SOURCE_APPROVAL,
+            _ => "",
+        };
+        let guidance = match operation {
             Some(Guidance::Logs) => "Snapshot only. Omit --follow.",
             Some(Guidance::Request) => "Use inline --data. Files are unavailable.",
             Some(Guidance::Dev) => {
                 "Start one local run until disconnect. Returns the listening event."
             }
-            Some(Guidance::Generate | Guidance::Deploy) => {
+            Some(Guidance::Deploy) => {
+                "Show the Builder exactly what would be lost and get separate explicit consent for this operation before passing --allow-data-loss."
+            }
+            Some(Guidance::Push) => {
+                "Use --application with vibe_source_target to preview a plain Git repository."
+            }
+            Some(Guidance::Generate) => {
                 "Show the Builder exactly what would be lost and get explicit consent for this operation before passing --allow-data-loss."
             }
             Some(Guidance::SignIn) => {
@@ -165,7 +179,7 @@ fn collect(command: &mut Command, path: &mut Vec<String>, tools: &mut Vec<Tool>)
         tools.push(Tool {
             path: path.clone(),
             name,
-            description: format!("{help}\nPass only the arguments after `vibe {}` in args, one string per argument. Omit --json. {guidance}", path.join(" ")),
+            description: format!("{help}\nPass only the arguments after `vibe {}` in args, one string per argument. Omit --json. {guidance} {upload}", path.join(" ")),
             input_schema: Schema {
                 shape: Shape::Object,
                 additional_properties: false,

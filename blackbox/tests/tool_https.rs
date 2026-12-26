@@ -20,7 +20,8 @@ use blackbox::admin;
 use blackbox::api::marked_bundle;
 use blackbox::connection::{Connection, hide, setup_credential};
 use blackbox::deploy::{
-    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy_with_env, init_repository, tool_path,
+    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy_approved_with_env, init_repository,
+    tool_path,
 };
 use blackbox::oidc::Person;
 use blackbox::people::{administrator, alice, bob, dana, installer};
@@ -195,7 +196,8 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
     commit_all(&project.dir, "A new project");
     let before = behind.front.settled().len();
     let (ca_name, ca_value) = behind.ca_env();
-    let run = deploy_with_env(&machine, &project.dir, &[], &[(ca_name, ca_value.as_str())]);
+    let run =
+        deploy_approved_with_env(&machine, &project.dir, &[], &[(ca_name, ca_value.as_str())]);
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.body["application"], name);
     assert_eq!(deployed.body["address"], format!("{name}.{DOMAIN}"));
@@ -244,7 +246,14 @@ fn deploy_links_use_the_saved_https_port_even_when_disabled() {
     let deploy = || {
         machine
             .run_into_files(
-                &["deploy", "--project", project.dir.to_str().unwrap()],
+                &[
+                    "deploy",
+                    "--allow-source-upload",
+                    "--confirm-source",
+                    &blackbox::deploy::source_target(&machine, &project.dir, None, &[(ca, &file)]),
+                    "--project",
+                    project.dir.to_str().unwrap(),
+                ],
                 &[("PATH", &path), (ca, &file)],
                 DEPLOY_TIMEOUT,
             )
@@ -266,7 +275,7 @@ fn application_commands_link_to_the_application_and_keep_json_hostnames() {
     let host = format!("board.{DOMAIN}");
     let api = vm.api_as(&alice());
     assert_eq!(api.application("board")["address"], host);
-    api.send_bundle("board", &marked_bundle("two"))
+    api.send_bundle_verified("board", &marked_bundle("two"))
         .expect_status(201);
     for command in ["show", "versions"] {
         let json = through_the_front(&machine, &behind, &[command, "board", "--json"]);

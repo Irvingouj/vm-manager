@@ -589,8 +589,6 @@ export interface ActingAsUser<R extends Declarations, S extends string = never, 
     }>(name: N): StorageHandle<R, N & keyof R & string>;
     /** The Application's own database, as this User. */
     ownDb(): OwnDatabase;
-    /** Private to this User in this Application. No declaration or Grant needed. */
-    ownStorage(): Storage;
 }
 /** Acting as the Application itself: its own database and private files. */
 export interface ActingAsApplication {

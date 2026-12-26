@@ -24,7 +24,7 @@ fn concurrent_submissions_share_a_single_users_queue_bound() {
     owner.create_application("dispatch").expect_status(201);
     owner.share_with_everyone("dispatch");
     owner
-        .send_version("dispatch", &job_version())
+        .send_version_verified("dispatch", &job_version())
         .expect_status(201);
     let body = json!({"name":"digest", "every_seconds":3600});
     let submit = || {
@@ -87,13 +87,8 @@ fn oidc_tool_submissions_and_ordinary_browser_requests_by_the_same_owner() {
     let at = Installation::start(&[]);
     let tool = at.tool_credential_for(ADA);
     post_as_tool(&at, &tool, "/v1/applications", &json!({"name":"dispatch"})).expect_status(201);
-    post_as_tool(
-        &at,
-        &tool,
-        "/v1/applications/dispatch/versions",
-        &job_version(),
-    )
-    .expect_status(201);
+    blackbox::sessions::send_tool_version_verified(&at, &tool, "dispatch", &job_version())
+        .expect_status(201);
     let mut browser = at.browser_as(ADA);
     at.sign_in(&mut browser, "dispatch", "/");
     let body = json!({"name":"digest", "every_seconds":3600});

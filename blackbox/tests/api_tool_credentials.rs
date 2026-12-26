@@ -203,11 +203,15 @@ fn a_tool_credential_signs_in_to_every_request_of_the_api() {
         .send();
     created.expect_status(201);
     assert_eq!(created.json()["created_by"], "alice");
+    let body = blackbox::source::verified_version_body_bearer(
+        &s.vm,
+        &credential,
+        "board",
+        &version_body("globalThis.default = { fetch() { return new Response(\"ok\"); } };"),
+    );
     bearer(&s.vm, "/v1/applications/board/versions", &credential)
         .method("POST")
-        .json(&version_body(
-            "globalThis.default = { fetch() { return new Response(\"ok\"); } };",
-        ))
+        .json(&body)
         .send()
         .expect_status(201);
     bearer(&s.vm, "/v1/applications/board", &credential)

@@ -43,7 +43,7 @@ fn a_version_sent_while_the_application_waits_after_its_falls_is_503_and_not_mad
         wait_for_ended(&vm, APP, fall + 1, Duration::from_secs(10));
     }
     let api = vm.api_as(&installer());
-    let sent = api.send_bundle(APP, &marked_bundle("second"));
+    let sent = api.send_bundle_verified(APP, &marked_bundle("second"));
     assert_api_error(&sent, 503, "unavailable");
     assert!(
         sent.header("retry-after")

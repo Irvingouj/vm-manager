@@ -28,7 +28,7 @@ fn with_versions(vm: &Vm, name: &str, n: u64) {
     // Shared with everyone: these tests are not about who can open it.
     api.share_with_everyone(name);
     for i in 1..=n {
-        api.send_version(
+        api.send_version_verified(
             name,
             &version_body_with_commit(&marked_bundle(&format!("v{i}")), &commit_of(i)),
         )

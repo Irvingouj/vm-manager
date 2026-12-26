@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use blackbox::Vm;
 use blackbox::deploy::{
-    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy, deploy_args, deploy_project,
-    deploy_with_env, project_tree, signed_in, tool_path,
+    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy, deploy_approved,
+    deploy_approved_with_env, deploy_args, deploy_project, deploy_with_env, project_tree,
+    signed_in, tool_path,
 };
 use blackbox::generate::{listed, own_tmpdir, wait_for_pids};
 use blackbox::people::dana;
@@ -185,7 +186,7 @@ fn it_writes_in_a_folder_of_its_own_in_tmpdir_and_removes_it_in_every_ending() {
     };
     // Deployed.
     let project = deploy_project("deploy-own-folder-ok", "folder-ok-board");
-    let run = deploy_with_env(&machine, &project.dir, &[], &env);
+    let run = deploy_approved_with_env(&machine, &project.dir, &[], &env);
     Deployed::of(&run);
     ending("deployed", &run);
     // A check that fails.
@@ -230,7 +231,11 @@ fn a_timeout_outside_1_to_3600_is_a_wrong_command_line() {
         Vec::<String>::new()
     );
     assert_not_created(&vm, "timeout-board", "a wrong --timeout");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &["--timeout", "3600"]));
+    let deployed = Deployed::of(&deploy_approved(
+        &machine,
+        &project.dir,
+        &["--timeout", "3600"],
+    ));
     assert_eq!(deployed.version, 1);
 }
 
@@ -289,7 +294,13 @@ fn without_project_the_current_directory_is_deployed() {
     let path = tool_path(&machine);
     let run = machine.run_into_files_in(
         &project.dir,
-        &["deploy", "--json"],
+        &[
+            "deploy",
+            "--allow-source-upload",
+            "--confirm-source",
+            &blackbox::deploy::source_target(&machine, &project.dir, None, &[]),
+            "--json",
+        ],
         &[("PATH", &path)],
         DEPLOY_TIMEOUT,
     );

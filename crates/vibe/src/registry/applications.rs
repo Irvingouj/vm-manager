@@ -6,7 +6,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
 use crate::calendar::Finite;
-use crate::platform_db::{DbError, FromRow, PendingWrite, all, column};
+use crate::platform_db::{DbError, FromRow, PendingWrite, Transaction, all, column};
 use crate::user::User;
 
 use super::Registry;
@@ -15,10 +15,25 @@ use super::rows::{Key, added_to, number_of, record_of, removed_from};
 use super::types::ApplicationName;
 use super::types::{
     ApplicationRecord, Change, Changed, Created, EntryKind, GroupsUnknown, List, ListedApplication,
-    Listing, Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
-    StoredDeclaration,
+    Listing, Lists, Named, ShownApplication, ShownPerson, Standing, StoredDeclaration,
 };
 use crate::who::{Asked, Resolved, resolved_to_add, unknown_group};
+
+pub(crate) struct Admission {
+    pub(crate) id: i64,
+    pub(crate) standing: Standing,
+}
+
+impl FromRow for Admission {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            standing: Standing::from_row(row)?,
+        })
+    }
+}
 
 impl FromRow for ListedApplication {
     type Error = DbError;
@@ -92,6 +107,21 @@ impl FromRow for Standing {
     }
 }
 
+/// An absent Application has no row to lock. Serialize creation with static
+/// file operations on that name. A hash collision only makes another name wait.
+pub(super) async fn lock_name(
+    transaction: &Transaction<'_>,
+    name: &ApplicationName,
+) -> Result<(), DbError> {
+    transaction
+        .execute(
+            "SELECT pg_advisory_xact_lock(20261224, hashtext($1))",
+            &[&name.as_str()],
+        )
+        .await?;
+    Ok(())
+}
+
 impl Registry {
     /// Creates the Application `name`, with `creator` as its first
     /// Contributor (added by them, when it was created), shared with
@@ -102,11 +132,18 @@ impl Registry {
         description: Option<&str>,
         creator: &str,
     ) -> Result<Created, DbError> {
+        let mut pending = PendingWrite::new(None, |id| {
+            if let Some(id) = id {
+                self.finish_creation(name, *id, None);
+            }
+        });
         let created = self
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let made = client
+                let transaction = client.transaction().await?;
+                lock_name(&transaction, name).await?;
+                let made = transaction
                     .query_opt(
                         "WITH created AS (
                             INSERT INTO applications (name, description, created_by)
@@ -121,25 +158,24 @@ impl Registry {
                         &[&name.as_str(), &description, &creator],
                     )
                     .await?;
-                let Some(made) = made else { return Ok(None) };
-                record_of(client, Key::Id(column(&made, "application_id")?)).await
+                let Some(made) = made else {
+                    return Ok(Created::NameTaken);
+                };
+                let id = column(&made, "application_id")?;
+                let application = record_of(&transaction, Key::Id(id))
+                    .await?
+                    .ok_or_else(|| DbError::unexpected("an Application gone during creation"))?;
+                pending.affected = Some(id);
+                self.creating(name, id);
+                pending
+                    .commit(transaction, |_| {
+                        self.finish_creation(name, id, Some(Lists::of(&application)));
+                    })
+                    .await?;
+                Ok(Created::Created(Box::new(application)))
             })
             .await;
-        let created = match created {
-            Ok(created) => created,
-            Err(error) => {
-                // It may have been made without the answer arriving.
-                self.after_lost(name, LostWrite::OfCreation);
-                return Err(error);
-            }
-        };
-        Ok(match created {
-            Some(application) => {
-                self.install_lists(name, Lists::of(&application), ListsWrittenBy::Creation);
-                Created::Created(Box::new(application))
-            }
-            None => Created::NameTaken,
-        })
+        pending.answer(created)
     }
 
     /// Forgets the Versions of `name` older than its newest `keep`, in one
@@ -169,10 +205,10 @@ impl Registry {
                     .execute(
                         "DELETE FROM versions v
                           USING applications a
-                          WHERE a.name = $1 AND v.application_id = a.id
+                          WHERE a.expires_at IS NULL AND a.name = $1 AND v.application_id = a.id
                             AND v.number IS DISTINCT FROM a.serving_version
                             AND v.number <= (SELECT max(number) FROM versions
-                                              WHERE application_id = a.id) - $2",
+                                              WHERE application_id = a.id) - $2::integer",
                         &[&name.as_str(), &keep],
                     )
                     .await
@@ -222,7 +258,7 @@ impl Registry {
                                SELECT a.name, a.description, a.serving_version, a.disabled_at AS disabled_since, ",
                             is_contributor!("a.id", "$1", "$2", "$6"),
                             " AS contributor FROM applications a
-                              WHERE a.id IN (SELECT e.application_id FROM application_entries e
+                              WHERE a.expires_at IS NULL AND a.id IN (SELECT e.application_id FROM application_entries e
                                              WHERE ",
                             names_person!("$1", "$2", "$6"),
                             ")) l ORDER BY $5 AND contributor DESC, name COLLATE \"C\" LIMIT $3 OFFSET $4"
@@ -278,7 +314,7 @@ impl Registry {
                                   ORDER BY e.id LIMIT $2) f
                             LEFT JOIN users u ON f.kind = 'user' AND u.id = f.name
                          ) c
-                         WHERE a.name = ANY ($1)",
+                         WHERE a.expires_at IS NULL AND a.name = ANY ($1)",
                         &[&names, &first],
                     )
                     .await
@@ -301,6 +337,17 @@ impl Registry {
         name: &ApplicationName,
         user: &User,
     ) -> Result<Option<Standing>, DbError> {
+        Ok(self
+            .admission(name, user)
+            .await?
+            .map(|found| found.standing))
+    }
+
+    pub(crate) async fn admission(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+    ) -> Result<Option<Admission>, DbError> {
         let platform = self.membership().groups_of(user.id.as_str());
         let row = self
             .database
@@ -309,9 +356,9 @@ impl Registry {
                 client
                     .query_opt(
                         concat!(
-                            "SELECT ",
+                            "SELECT a.id, ",
                             is_contributor!("a.id", "$2", "$3", "$4"),
-                            " AS is_contributor FROM applications a WHERE a.name = $1"
+                            " AS is_contributor FROM applications a WHERE a.expires_at IS NULL AND a.name = $1"
                         ),
                         &[&name.as_str(), &user.id.as_str(), &user.groups, &platform],
                     )
@@ -319,7 +366,7 @@ impl Registry {
                     .map_err(DbError::from)
             })
             .await?;
-        row.as_ref().map(Standing::from_row).transpose()
+        row.as_ref().map(Admission::from_row).transpose()
     }
 
     /// Lock any named platform Groups before the Application, then check
@@ -330,13 +377,13 @@ impl Registry {
         &self,
         name: &ApplicationName,
         by: &User,
+        expected: i64,
         change: Change,
     ) -> Result<Changed, DbError> {
         let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
-        let mut pending =
-            PendingWrite::new(name, |name| self.after_lost(name, LostWrite::OfExisting));
+        let mut pending = PendingWrite::new(name, |name| self.after_lost(name, expected));
         let changed = self
             .database
             .pool()
@@ -356,7 +403,7 @@ impl Registry {
                         }),
                 )
                 .await?;
-                let writer = match self.contributor(transaction, name, by).await? {
+                let writer = match self.contributor(transaction, name, by, expected).await? {
                     Decision::Allowed(writer) => writer,
                     Decision::Refused(reason) => return Ok(Changed::Denied(reason)),
                 };
@@ -430,9 +477,10 @@ impl Registry {
                 let application = record_of(transaction, Key::Id(id)).await?.ok_or_else(|| {
                     DbError::unexpected("an Application gone while it was locked")
                 })?;
+                self.before_commit(name, id);
                 pending
                     .commit(writer.into_transaction(), |name| {
-                        self.install_lists(name, Lists::of(&application), ListsWrittenBy::Change);
+                        self.install_lists(name, id, Lists::of(&application));
                     })
                     .await?;
                 Ok(Changed::Changed {
@@ -456,6 +504,7 @@ pub struct BoundLists(Vec<ListsOf>);
 /// One Application's lists, by its name.
 #[derive(Debug)]
 struct ListsOf {
+    id: i64,
     name: ApplicationName,
     lists: Lists,
 }
@@ -465,6 +514,7 @@ impl Registry {
     /// (the binding's transaction, to see what it changed): two queries
     /// each, for each Application a binding changed.
     pub async fn lists_bound<C: crate::platform_db::Prepared>(
+        &self,
         client: &C,
         ids: &[i64],
     ) -> Result<BoundLists, DbError> {
@@ -476,7 +526,9 @@ impl Registry {
             let Ok(name) = ApplicationName::shaped(&record.name) else {
                 continue;
             };
+            self.before_commit(&name, *id);
             read.push(ListsOf {
+                id: *id,
                 lists: Lists::of(&record),
                 name,
             });
@@ -487,8 +539,8 @@ impl Registry {
     /// Puts into memory what a committed binding left the lists, over a
     /// lower generation, as a change of them does.
     pub fn bound(&self, lists: BoundLists) {
-        for ListsOf { name, lists } in lists.0 {
-            self.install_lists(&name, lists, ListsWrittenBy::Change);
+        for ListsOf { id, name, lists } in lists.0 {
+            self.install_lists(&name, id, lists);
         }
     }
 
@@ -496,8 +548,8 @@ impl Registry {
     /// changed is forgotten at once and read back at its next request, as
     /// after any change whose answer is lost.
     pub fn binding_lost(&self, lists: &BoundLists) {
-        for ListsOf { name, .. } in &lists.0 {
-            self.after_lost(name, LostWrite::OfExisting);
+        for ListsOf { id, name, .. } in &lists.0 {
+            self.after_lost(name, *id);
         }
     }
 }

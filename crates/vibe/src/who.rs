@@ -1728,7 +1728,7 @@ async fn bind_entries<C: Prepared>(
     client
         .query(
             "SELECT a.id FROM applications a
-              WHERE a.id IN (SELECT e.application_id FROM application_entries e
+              WHERE NOT a.retiring AND a.id IN (SELECT e.application_id FROM application_entries e
                               WHERE e.kind = 'email' AND lower(e.name) = lower($1))
               ORDER BY a.id FOR UPDATE OF a",
             &[&email],
@@ -1740,7 +1740,7 @@ async fn bind_entries<C: Prepared>(
                     CASE e.list WHEN 'contributors' THEN 'contributors' ELSE 'sharing' END
                         AS pending_list
                FROM application_entries e JOIN applications a ON a.id = e.application_id
-              WHERE e.kind = 'email' AND lower(e.name) = lower($1)
+              WHERE NOT a.retiring AND e.kind = 'email' AND lower(e.name) = lower($1)
               ORDER BY e.application_id, e.id",
             &[&email],
         )

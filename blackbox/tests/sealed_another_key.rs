@@ -223,7 +223,7 @@ fn with_another_key_a_version_sent_is_a_use_the_passwords_are_replaced_and_the_d
         &[],
         &[first_tables()],
     );
-    let sent = s.vm.api_as(&installer()).send_version(SHOP, &body);
+    let sent = s.vm.api_as(&installer()).send_version_verified(SHOP, &body);
     assert_eq!(sent.status, 201, "{}", sent.describe());
     let replaced = s.logged_where("own-database-passwords-replaced", "application", SHOP);
     assert_eq!(replaced.len(), 1, "expected one record, got {replaced:?}");

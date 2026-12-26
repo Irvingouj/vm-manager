@@ -28,7 +28,10 @@ use super::versions::signed_in_for;
 use super::wire::{ChangedOutput, VisibleTo};
 use super::{Done, Ending, Exit, Output, call, not_success, shaped};
 use crate::api::MAX_ENTRY_BYTES;
-use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody, EntryView, ShareKind};
+use crate::api::wire::{
+    ApplicationView, ChangeBody, ChangedView, EntryBody, EntryView, IdentifiedApplication,
+    ShareKind,
+};
 use crate::api_path::ApiPath;
 use crate::open::Open;
 use crate::resources::fits_text;
@@ -344,7 +347,10 @@ fn refused(kept: &Kept, reply: &Reply) -> Ending {
 
 /// `GET /v1/applications/<name>`: the Application, or the reply that was
 /// not it.
-async fn read(kept: &Kept, name: &str) -> Result<Result<ApplicationView<'static>, Reply>, Ending> {
+async fn read(
+    kept: &Kept,
+    name: &str,
+) -> Result<Result<IdentifiedApplication<'static>, Reply>, Ending> {
     let answered = call(
         kept,
         Method::GET,
@@ -367,7 +373,7 @@ pub(super) async fn show(args: &ShowArgs) -> Result<Done, Ending> {
         Ok(application) => application,
         Err(reply) => return Err(refused(&kept, &reply)),
     };
-    let text = shown(&kept, &application);
+    let text = shown(&kept, &application.application);
     Ok(Done::of(&application, text)?)
 }
 
@@ -451,6 +457,7 @@ async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
     let after: ChangedView<'static> = shaped(kept.at(), after)?;
     let ChangedView {
         application,
+        application_id: _,
         added,
         removed,
     } = &after;

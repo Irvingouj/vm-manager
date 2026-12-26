@@ -163,6 +163,12 @@ impl<'a> DatabaseConnected<'a> {
         let loaded = workers
             .load(self.inputs, crate::administrators::Administrators::follow)
             .await?;
+        loaded.own.close_pending_logins().await.map_err(|error| {
+            crate::platform_db::OpenError::of(
+                &error,
+                format!("cannot close the logins of retiring own databases: {error}"),
+            )
+        })?;
         Ok(LoadedSite {
             site: self.site,
             workers,
@@ -381,6 +387,7 @@ impl Ready<'_> {
             loaded.outbound,
             execution.secrets,
             loaded.limits,
+            loaded.retention,
             loaded.storage,
             execution.log,
             Arc::clone(&execution.applications.logs),

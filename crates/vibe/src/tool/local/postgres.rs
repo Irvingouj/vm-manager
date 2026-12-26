@@ -20,7 +20,7 @@
 //! `SIGKILL` to its whole process group. A server dropped without being
 //! stopped is sent `SIGKILL` (its group too). In a command owned by an MCP
 //! session the server joins a guard leader's process group (see
-//! `tool::child`), and the guard ends the group if the command itself dies;
+//! `child`), and the guard ends the group if the command itself dies;
 //! the command still signals the postmaster directly for the graceful ways.
 //! A server left running by a run killed outright is found by its
 //! `postmaster.pid` and stopped by the next run ([`stop_leftover`]), but

@@ -43,7 +43,7 @@ mod argument;
 mod browser;
 mod capabilities;
 mod check;
-mod child;
+use crate::child;
 mod client;
 mod credential_file;
 mod data_loss;
@@ -63,9 +63,11 @@ mod new;
 mod outbound;
 mod project_tools;
 mod pull;
+mod retention;
 mod sdk;
 mod secrets;
 mod sharing;
+mod source;
 mod static_build;
 mod static_folder;
 mod template;
@@ -91,6 +93,9 @@ pub use logs::LogsArgs;
 pub use new::NewArgs;
 pub use outbound::{OutboundAdminArgs, OutboundAdminCommand, OutboundArgs, OutboundChangeArgs};
 pub use pull::PullArgs;
+pub use retention::{
+    RetentionAdminArgs, RetentionAdminCommand, RetentionArgs, RetentionResetArgs, RetentionSetArgs,
+};
 pub use sdk::{SdkArgs, SdkCommand};
 pub use secrets::SecretsArgs;
 pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, SharedWith, ShowArgs};
@@ -268,6 +273,9 @@ pub enum ToolCommand {
     /// response and statements), each with its unit and default, and who
     /// set it.
     Limits(LimitsArgs),
+    /// The retention period for future deletions: 30 days by default, and
+    /// who set the period now.
+    Retention(RetentionArgs),
     /// The Applications you contribute to and those shared with you: name,
     /// description, address, and which is which.
     Applications(Output),
@@ -302,6 +310,14 @@ pub enum ToolCommand {
     /// check it, and send it as the Application's new Version, which goes
     /// live at its address.
     Deploy(DeployArgs),
+    /// Check out an Application's hosted Git history in a new directory.
+    Clone(source::CloneArgs),
+    /// Preview the hosted Git destination and confirmation. Ask the Builder before each upload.
+    SourceTarget(source::TargetArgs),
+    /// Publish committed HEAD for Contributors without deploying.
+    Push(source::PushArgs),
+    /// List the latest 50 signed-in pushes, newest first.
+    Pushes(source::PushesArgs),
     /// The Application's Versions: each one's commit, when and by whom it
     /// was deployed, and which one serves.
     Versions(VersionsArgs),
@@ -310,6 +326,24 @@ pub enum ToolCommand {
     /// Contributors need a current Grant for details. Removed or retyped
     /// tables and columns are breaking. The report never stops serving.
     Drift(drift::ApplicationArgs),
+    /// Delete an Application. Ask the Builder first.
+    ///
+    /// For every invocation, ask the Builder first and get explicit agreement
+    /// for that deletion before repeating the exact name with --confirm.
+    /// Serving stops immediately and the Application disappears from lists.
+    ///
+    /// Only a Platform administrator can restore it with vibe admin restore
+    /// <application> within the 30-day retention period; the period is 30
+    /// days by default, and a Platform administrator can set another period
+    /// for future deletions. Restoration is unavailable through MCP. When the
+    /// retention period ends, cleanup permanently removes the own database,
+    /// Application private Storage, Secrets, Jobs and their history,
+    /// Application Logs, Change history, Versions, static files and staged
+    /// pieces, permissions, and the local hosted Git repository and its push
+    /// records. Employees' own Git remotes are outside the platform and
+    /// untouched. Backups may still contain
+    /// copies made before removal.
+    Delete(admin::DeleteArgs),
     /// Serve an earlier Version again, at once: the one before the serving
     /// Version, or --to <number>. Migrations are not undone.
     GoBack(GoBackArgs),
@@ -466,7 +500,14 @@ impl Ending {
     /// write) the original ending is returned as it was, with its own reason
     /// and exit code.
     fn amended(self, sentence: &str, field: &str, value: &impl Serialize) -> Self {
-        match self.amended_detail(sentence, field, value) {
+        let Ok(value) = Open::from_typed(value) else {
+            return self;
+        };
+        self.with_sentence(sentence, Some((field, value)))
+    }
+
+    fn with_sentence(self, sentence: &str, extra: Option<(&str, Open)>) -> Self {
+        match self.amended_detail(sentence, extra) {
             Ok(detail) => Self {
                 detail: Some(Box::new(detail)),
                 ..self
@@ -482,8 +523,7 @@ impl Ending {
     fn amended_detail(
         &self,
         sentence: &str,
-        field: &str,
-        value: &impl Serialize,
+        extra: Option<(&str, Open)>,
     ) -> Result<Done, OpenError> {
         let join = |message: &str| {
             let message = message.trim_end();
@@ -498,11 +538,12 @@ impl Ending {
             Some(detail) => (detail.json.clone(), join(&detail.text)),
             None => (self.body()?, join(&self.message.words())),
         };
-        let value = Open::from_typed(value)?;
         let json = match json.to_object::<Amendable>() {
             Ok(mut report) => {
                 report.error.message = report.error.message.map(|message| join(&message));
-                report.error.extras.insert(field.to_owned(), value);
+                if let Some((field, value)) = extra {
+                    report.error.extras.insert(field.to_owned(), value);
+                }
                 Open::from_typed(&report)?
             }
             Err(_) => json,
@@ -630,6 +671,7 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::Secrets(args) => args.output.run(secrets::list(&args)),
         ToolCommand::Jobs(args) => Output { json: args.json }.run(args.run()),
         ToolCommand::Limits(args) => args.output.run(limits::list(&args)),
+        ToolCommand::Retention(args) => args.output.run(retention::list(&args)),
         ToolCommand::Applications(output) => output.run(applications()),
         ToolCommand::Show(args) => args.output.run(sharing::show(&args)),
         ToolCommand::Share(args) => args.share(),
@@ -644,7 +686,14 @@ pub fn run(command: ToolCommand) -> ExitCode {
         ToolCommand::Docs(args) => args.output.run(docs::docs(&args)),
         ToolCommand::Generate(args) => args.output.run(generate::generate(&args)),
         ToolCommand::Deploy(args) => args.output.run(deploy::deploy(&args)),
+        ToolCommand::Clone(args) => args.output.run(source::checkout(&args)),
+        ToolCommand::SourceTarget(args) => args.output.run(source::preview(&args)),
+        ToolCommand::Push(args) => args.output.run(source::push(&args)),
+        ToolCommand::Pushes(args) => args.output.run(source::pushes(&args)),
         ToolCommand::Versions(args) => args.output.run(versions::versions(&args)),
+        ToolCommand::Delete(args) => args
+            .output
+            .run(admin::delete(&args.application, args.confirm)),
         ToolCommand::Drift(args) => args.page.run(Some(&args.application)),
         ToolCommand::GoBack(args) => args.output.run_with_order(
             versions::go_back(&args),
@@ -1135,6 +1184,14 @@ async fn call(
     )
     .await
     .map_err(|f| failed(kept.at(), f))?;
+    accepted_reply(kept, reply, accepted)
+}
+
+fn accepted_reply(
+    kept: &Kept,
+    reply: Reply,
+    accepted: &[StatusCode],
+) -> Result<Result<Open, Reply>, Ending> {
     if accepted.contains(&reply.status) {
         json_of(kept.at(), reply.json).map(Ok)
     } else if reply.status == StatusCode::UNAUTHORIZED {

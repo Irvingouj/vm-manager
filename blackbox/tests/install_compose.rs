@@ -355,7 +355,7 @@ fn as_downloaded_only_the_proxy_is_published_on_loopback_443_and_vibe_serves_beh
         volumes.iter().any(|v| v["type"] == "volume"),
         "expected the bundled Postgres's data in a named volume, got {volumes:?}"
     );
-    // vibe has two mounts: ca/ read-only at /etc/vibe/ca, and the storage
+    // Alongside Git, vibe has two binds: ca/ read-only at /etc/vibe/ca, and the storage
     // folder (./storage without VIBE_STORAGE_DIR) read-write at
     // /var/lib/vibe/storage (CONTRACT.md, "Storage: Installing").
     let mounts = config["services"]["vibe"]["volumes"]
@@ -364,8 +364,8 @@ fn as_downloaded_only_the_proxy_is_published_on_loopback_443_and_vibe_serves_beh
         .unwrap_or_default();
     assert_eq!(
         mounts.len(),
-        2,
-        "expected two mounts of vibe's, /etc/vibe/ca read-only and /var/lib/vibe/storage read-write, got {mounts:?}"
+        3,
+        "expected three mounts including Git, /etc/vibe/ca read-only and /var/lib/vibe/storage read-write, got {mounts:?}"
     );
     let mounted = |target: &str| {
         mounts
@@ -373,6 +373,10 @@ fn as_downloaded_only_the_proxy_is_published_on_loopback_443_and_vibe_serves_beh
             .find(|m| m["target"] == target)
             .unwrap_or_else(|| panic!("expected a volume mounted at {target}"))
     };
+    let git = mounted("/var/lib/vibe/git-data");
+    assert_eq!(git["source"], "git-data");
+    assert_eq!(git["type"], "volume");
+    assert_ne!(git["read_only"], true);
     let ca = mounted("/etc/vibe/ca");
     assert_eq!(ca["type"], "bind");
     assert_eq!(ca["read_only"], true);
@@ -442,16 +446,25 @@ fn behind_the_administrators_proxy_there_is_no_proxy_and_vibe_is_published_on_lo
 
 #[test]
 #[ignore = "needs Docker and a built image: scripts/install-gate.sh"]
-fn with_the_administrators_postgres_there_is_no_postgres_and_no_volume() {
+fn with_the_administrators_postgres_only_the_git_volume_remains() {
     let config = configured(&with_required(&[COMPOSE, OWN_POSTGRES]));
     assert_eq!(services(&config), ["proxy", "vibe"]);
-    assert!(
-        config["volumes"]
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty),
-        "expected no volume, got {}",
-        config["volumes"]
-    );
+    let check_git = |config: &serde_json::Value| {
+        let volumes = config["volumes"].as_object().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert!(volumes.contains_key("git-data"));
+        assert!(
+            config["services"]["vibe"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["type"] == "volume"
+                    && m["source"] == "git-data"
+                    && m["target"] == "/var/lib/vibe/git-data"
+                    && m["read_only"] != true)
+        );
+    };
+    check_git(&config);
     assert_eq!(
         config["services"]["vibe"]["environment"]["VIBE_DATABASE_URL"],
         DATABASE_URL
@@ -459,6 +472,7 @@ fn with_the_administrators_postgres_there_is_no_postgres_and_no_volume() {
     // The two other files together.
     let both = configured(&with_required(&[COMPOSE, OWN_PROXY, OWN_POSTGRES]));
     assert_eq!(services(&both), ["vibe"]);
+    check_git(&both);
 }
 
 #[test]

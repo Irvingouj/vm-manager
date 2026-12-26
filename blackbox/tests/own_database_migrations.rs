@@ -243,7 +243,7 @@ fn a_list_that_does_not_continue_the_earlier_one_is_409_migrations_diverged_and_
     // The field left out means an empty list: diverged too.
     let sent = own
         .api()
-        .send_bundle("board", &blackbox::vm::fixture_bundle("operations.js"));
+        .send_bundle_verified("board", &blackbox::vm::fixture_bundle("operations.js"));
     assert_api_error(&sent, 409, "migrations-diverged");
     assert_eq!(
         db.fingerprint(),
@@ -345,9 +345,10 @@ fn a_malformed_migrations_list_is_400_malformed_and_changes_nothing() {
     // As a first Version: nothing is recorded and no own database made.
     own.create("fresh");
     for (what, migrations) in malformed_lists() {
-        let sent = own
-            .api()
-            .send_version("fresh", &version_body_with_raw_migrations(&migrations));
+        let api = own.api();
+        let body =
+            api.verified_version_body("fresh", &version_body_with_raw_migrations(&migrations));
+        let sent = api.send_version_raw("fresh", &body);
         assert_api_error(&sent, 400, "malformed");
         assert!(
             own.api().versions("fresh").is_empty(),
@@ -364,9 +365,10 @@ fn a_malformed_migrations_list_is_400_malformed_and_changes_nothing() {
     for (what, migrations) in malformed_lists() {
         // Each begins with nothing of the earlier list, but malformed is
         // checked first.
-        let sent = own
-            .api()
-            .send_version("board", &version_body_with_raw_migrations(&migrations));
+        let api = own.api();
+        let body =
+            api.verified_version_body("board", &version_body_with_raw_migrations(&migrations));
+        let sent = api.send_version_raw("board", &body);
         assert_api_error(&sent, 400, "malformed");
         assert_eq!(db.fingerprint(), before, "after migrations with {what}");
         assert_eq!(

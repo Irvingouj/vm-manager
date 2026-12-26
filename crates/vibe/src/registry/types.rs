@@ -107,6 +107,7 @@ impl Lists {
 /// read at. Replaced whole, never changed in place.
 #[derive(Debug)]
 pub struct Kept {
+    pub(super) id: i64,
     pub(super) lists: Arc<Lists>,
     pub(super) serving: Option<Arc<Serving>>,
     /// The Application's `serving_generation` `serving` is of.
@@ -149,6 +150,8 @@ impl Kept {
 /// least: the highest memory held or a write reported since.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seen {
+    /// All three generations belong only to this Application.
+    pub(super) id: i64,
     pub(super) lists: i64,
     pub(super) serving: i64,
     pub(super) disabled: i64,
@@ -206,6 +209,8 @@ impl Stop {
 /// What memory holds of an Application.
 #[derive(Debug)]
 pub enum Held {
+    /// Visible as absent. Only the matching INSERT may publish here.
+    Creating(i64),
     Known(Arc<Kept>),
     /// Forgotten: a write's answer was lost and it could not be read back.
     /// `epoch` tells a read-back begun before this forgetting from one
@@ -224,14 +229,6 @@ pub enum Found {
     NotKnown,
     /// Memory holds no Application of that name.
     NoSuchApplication,
-}
-
-/// What memory held when a read-back began.
-#[derive(Clone, Copy)]
-pub(super) enum Began {
-    Nothing,
-    Known,
-    Unknown(u64),
 }
 
 words! {
@@ -262,6 +259,7 @@ pub use crate::who::{Entry, EntryKind, Named};
 /// An Application as the registry reports it.
 #[derive(Debug)]
 pub struct ApplicationRecord {
+    pub(crate) id: i64,
     /// The generation of its lists (`lists_generation`).
     pub generation: i64,
     pub name: String,
@@ -329,25 +327,6 @@ pub struct ShownPerson {
     pub named: Named,
     pub name: Option<String>,
     pub email: Option<String>,
-}
-
-/// What wrote the lists memory is given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ListsWrittenBy {
-    /// The Application's creation.
-    Creation,
-    /// A change of a list of an Application that existed.
-    Change,
-}
-
-/// What a write whose answer was lost was made on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LostWrite {
-    /// An Application the database has.
-    OfExisting,
-    /// A creation, or an Application the database does not have: adds
-    /// nothing to memory.
-    OfCreation,
 }
 
 /// What a Platform administrator does to an Application, or what memory is
@@ -429,10 +408,12 @@ pub enum Changed {
 /// A Version as the registry reports it; the bundle itself is not in it.
 #[derive(Debug)]
 pub struct VersionRecord {
+    pub(crate) application_id: i64,
     pub application: ApplicationName,
     pub number: u64,
     pub declared_access: Open,
     pub git_commit: String,
+    pub hosted_receipt: Option<String>,
     pub bundle_sha256: String,
     /// `[ { name, sha256 } ]`, in order.
     pub migrations: Open,
@@ -462,12 +443,24 @@ pub struct NewStatic {
     pub files: Vec<crate::static_site::Listed>,
 }
 
+/// Where a Version's source comes from: a verified hosted Git push, or a
+/// local run (which has no installation submission and no hosted source).
+#[derive(Debug)]
+pub enum VersionSource {
+    Hosted {
+        application_id: i64,
+        receipt: String,
+    },
+    Local,
+}
+
 /// What a Version is sent with.
 #[derive(Debug)]
 pub struct NewVersion {
     pub bundle: String,
     pub declared_access: DeclaredAccess,
     pub git_commit: String,
+    pub source: VersionSource,
     /// The Application's whole history of migrations, in order.
     pub migrations: Vec<Migration>,
     /// The fingerprint of each shared structure it was built against, by
@@ -579,6 +572,31 @@ impl From<DeclarationRead> for StoredDeclaration {
     }
 }
 
+impl Declared {
+    pub(super) fn bound(mut self, id: i64, private: PrivateFiles) -> Arc<Self> {
+        self.application_id = Some(id);
+        self.private_by_id = matches!(private, PrivateFiles::ById);
+        Arc::new(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PrivateFiles {
+    Legacy,
+    ById,
+}
+
+impl crate::platform_db::FromRow for PrivateFiles {
+    type Error = crate::platform_db::DbError;
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, Self::Error> {
+        Ok(if crate::platform_db::column(row, "private_by_id")? {
+            Self::ById
+        } else {
+            Self::Legacy
+        })
+    }
+}
+
 impl StoredDeclaration {
     /// The Access level of each Resource it declares.
     pub(crate) fn levels(&self) -> Declared {
@@ -609,6 +627,8 @@ impl DeclaredAccess {
             .collect();
         // Copied once per serving Version, never per request.
         Declared {
+            application_id: None,
+            private_by_id: false,
             resources,
             secrets: self.secrets.clone(),
             jobs: self.jobs.clone(),
@@ -649,6 +669,10 @@ pub enum WentBack {
 /// What sending a Version came to.
 #[derive(Debug)]
 pub enum Sent {
+    SourceMissing,
+    /// The hosted receipt matched, but the Application's built-in Git source
+    /// cannot currently provide the selected commit.
+    SourceUnavailable,
     Sent(VersionRecord),
     Denied(Denied),
     /// Its migrations do not continue the previous Version's.

@@ -218,12 +218,34 @@ pub(super) async fn with_headers(
     body: Option<Bytes>,
     answer_timeout: Duration,
 ) -> Result<WithHeaders, Failure> {
+    observed(
+        installation,
+        method,
+        path,
+        sign,
+        body,
+        answer_timeout,
+        || {},
+    )
+    .await
+}
+
+/// Mark a potentially irreversible send only after connection and handshake.
+pub(super) async fn observed(
+    installation: &Installation<'_>,
+    method: Method,
+    path: &ApiTarget,
+    sign: Sign<'_>,
+    body: Option<Bytes>,
+    answer_timeout: Duration,
+    sending: impl FnOnce(),
+) -> Result<WithHeaders, Failure> {
     let request = request(installation, method, path, sign, body)
         .map_err(|error| Failure::Unexpected(error.to_string()))?;
     match installation.route {
         Route::Plain(connect) => {
             let stream = within_connect(TcpStream::connect(connect)).await?;
-            answered(answer_timeout, exchange(stream, request)).await
+            answered(answer_timeout, exchange(stream, request, sending)).await
         }
         Route::Https { port, resolve } => {
             // The authorities first: a file that cannot be used ends the
@@ -248,7 +270,7 @@ pub(super) async fn with_headers(
                     .map_err(|error| refused(installation, &error))
             })
             .await?;
-            answered(answer_timeout, exchange(stream, request)).await
+            answered(answer_timeout, exchange(stream, request, sending)).await
         }
     }
 }
@@ -366,7 +388,11 @@ fn request(
 
 /// The handshake, the request and its answer, on one connection that ends
 /// with this call.
-async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<WithHeaders, Failure>
+async fn exchange<S>(
+    stream: S,
+    request: Request<Full<Bytes>>,
+    sending: impl FnOnce(),
+) -> Result<WithHeaders, Failure>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -377,6 +403,7 @@ where
         .await
         .map_err(|e| failure(&e))?;
     let answer = async {
+        sending();
         let response = sender
             .send_request(request)
             .await

@@ -843,17 +843,31 @@ impl Own {
     }
 
     /// Sends a Version of `name`: [`FIXTURE`] as its bundle, nothing
-    /// declared, these migrations.
+    /// declared, these migrations. A program at an earlier commit receives the
+    /// legacy raw body (it predates verified source and the source API); the
+    /// program under test receives a verified fixture body.
     pub fn send(&self, name: &str, migrations: &[Migration]) -> Response {
-        self.send_body(
-            name,
-            &version_body_with_migrations(&fixture_bundle(FIXTURE), &[], migrations),
-        )
+        let body = version_body_with_migrations(&fixture_bundle(FIXTURE), &[], migrations);
+        if crate::history_earlier::earlier_program_chosen() {
+            self.send_body_raw(name, &body)
+        } else {
+            self.send_body_verified(name, &body)
+        }
     }
 
-    /// Sends this body as a Version of `name`, waiting long enough for slow
-    /// migrations.
-    pub fn send_body(&self, name: &str, body: &Value) -> Response {
+    /// Sends this ordinary fixture body as a Version of `name`, attaching
+    /// verified hosted Git source and waiting long enough for slow
+    /// migrations. Fails loudly if the body is malformed.
+    pub fn send_body_verified(&self, name: &str, body: &Value) -> Response {
+        let api = self.api();
+        let verified = api.verified_version_body(name, body);
+        self.send_body_raw(name, &verified)
+    }
+
+    /// Sends this body as a Version of `name` exactly as given, waiting long
+    /// enough for slow migrations. For explicit, negative, malformed, legacy
+    /// and earlier-program submissions.
+    pub fn send_body_raw(&self, name: &str, body: &Value) -> Response {
         self.api()
             .request(&format!("/v1/applications/{name}/versions"))
             .method("POST")

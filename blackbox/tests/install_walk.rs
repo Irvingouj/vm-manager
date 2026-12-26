@@ -25,7 +25,7 @@
 
 use blackbox::DOMAIN;
 use blackbox::browser::{Browser, describe_steps};
-use blackbox::deploy::{Deployed, commit_all, deploy_with_env, init_repository};
+use blackbox::deploy::{Deployed, commit_all, deploy_approved_with_env, init_repository};
 use blackbox::install::{
     API_BODY_LIMIT, COMPOSE, DOCKER_WAIT, FrontDoor, Installed, assert_option, command_line, uid_of,
 };
@@ -100,20 +100,14 @@ fn assert_hardened_and_published_on_loopback_only(at: &Installed) {
         "expected a user given as a number that is not 0: {}",
         context()
     );
-    assert!(
-        host["Tmpfs"]
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty),
-        "expected no tmpfs: {}",
-        context()
-    );
-    // No mount but /etc/vibe/ca read-only and /var/lib/vibe/storage
+    blackbox::install::assert_git_mounts(&vibe);
+    // Alongside Git, only /etc/vibe/ca read-only and /var/lib/vibe/storage
     // read-write (CONTRACT.md, "Storage: Installing").
     let mounts = vibe["Mounts"].as_array().cloned().unwrap_or_default();
     assert_eq!(
         mounts.len(),
-        2,
-        "expected two mounts, /etc/vibe/ca read-only and /var/lib/vibe/storage read-write: {}",
+        3,
+        "expected three mounts including Git, /etc/vibe/ca read-only and /var/lib/vibe/storage read-write: {}",
         context()
     );
     let mounted = |destination: &str| {
@@ -407,7 +401,7 @@ fn installed_as_downloaded_a_person_signs_in_deploys_and_is_let_in_again_after_r
     let project = new_project_in_repository(&machine, APPLICATION);
     init_repository(&project.dir);
     commit_all(&project.dir, "A new project");
-    let run = deploy_with_env(
+    let run = deploy_approved_with_env(
         &machine,
         &project.dir,
         &[],

@@ -209,6 +209,7 @@ pub trait Loader: Send + Sync {
     fn load<'a>(
         &'a self,
         application: &'a ApplicationName,
+        id: i64,
         sender: &'a User,
         bundle: &'a str,
     ) -> LoadFuture<'a>;

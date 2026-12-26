@@ -1,5 +1,5 @@
 //! `vibe deploy [--project <directory>] [--allow-data-loss] [--build-static] [--timeout
-//! <seconds>] [--json]` (blackbox/CONTRACT.md, "Deploying").
+//! <seconds>] [--allow-source-upload --confirm-source <confirmation>] [--json]` (blackbox/CONTRACT.md, "Deploying").
 //!
 //! Project preparation shares [`Checks`] with `vibe check`. After sign-in
 //! and Resource discovery, require a clean Git commit before running Node.
@@ -10,17 +10,21 @@
 //! Finish the checks against the updated files. Hash any static files,
 //! check the added migrations for data loss, and compare the migration
 //! prefix with the latest Version, even after going back. Only now can
-//! the deploy create a missing Application and send the Version. It sends
-//! the same bundle that the load check built.
+//! the deploy request source approval, verify the pack and measure the
+//! Version. If creation was approved, only its own 201 can supply the id.
+//! Publish to that id, then send the receipt and the checked bundle.
 //!
 //! **Endings.** Everything up to the bundle is held to `--timeout` (300 s
 //! without it, `deploy-timed-out`) and ended by `SIGINT`, `SIGTERM` and
 //! `SIGHUP` (`interrupted`), as for `vibe check`: the future is dropped,
 //! which stops every tool's process group, and the own folder is removed
-//! after. Sending has its own ends: [`client::ANSWER_TIMEOUT`] to create
-//! the Application, [`SEND_TIMEOUT`] for the Version's answer (migrations
-//! run before it); past it, or interrupted while sending, the message says
-//! the Version may or may not have gone live.
+//! after. Sending has separate limits: connection and answer limits for
+//! create, the pushes check, Source, static queries and files, and the
+//! Version; a bounded local read and size/digest check before each static
+//! PUT; and a bounded positions mapping after a load refusal. An outer
+//! sending fallback sits above those per-step limits, and a signal still
+//! ends sending at once, reporting what is known about creation and the
+//! Version.
 //!
 //! **Bounds.** What is sent is at most [`MAX_VERSION_BYTES`] (the API's
 //! limit): the bundle is kept to that much of the tooling's output, the
@@ -76,6 +80,7 @@ use super::project_tools::{
 };
 use super::pull::{By, FileState, Pull};
 use super::sharing::{entry_words, visible_to_words};
+use super::source::{self, Repository};
 use super::static_build;
 use super::theirs::Theirs;
 use super::wire::{
@@ -86,6 +91,7 @@ use super::{
     Done, Ending, Exit, Output, call, get_signed_in, not_success, refusal, resource_folder, shaped,
     sign_in_expired,
 };
+use crate::api::wire::IdentifiedApplication;
 use crate::migration_text;
 use crate::registry::ApplicationName;
 use crate::resources::{ResourceKind, ResourceName};
@@ -100,6 +106,8 @@ enum StaticSource {
 /// `vibe deploy`.
 #[derive(clap::Args)]
 pub struct DeployArgs {
+    #[command(flatten)]
+    consent: source::Consent,
     /// The project to deploy; without it, the current directory.
     #[arg(long)]
     pub project: Option<PathBuf>,
@@ -113,8 +121,9 @@ pub struct DeployArgs {
     /// in .gitignore and untrack previous output with git rm -r --cached public.
     #[arg(long, action = clap::ArgAction::SetTrue, value_parser = clap::builder::TypedValueParser::map(clap::builder::BoolishValueParser::new(), |build| if build { StaticSource::Build } else { StaticSource::Project }))]
     build_static: StaticSource,
-    /// The longest the deploy may take on this machine, in seconds (1 to
-    /// 3600; 300 without it). Sending the Version has its own end.
+    /// Limit preparation to 1–3600 seconds (default: 300). Creating the
+    /// Application, publishing Source, sending static files and sending the
+    /// Version each have their own limits.
     #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
     pub timeout: Option<std::time::Duration>,
     #[command(flatten)]
@@ -139,6 +148,9 @@ const WHO: Who = Who {
 /// The longest the installation may take to answer a Version, once
 /// connected: its migrations run before it answers.
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The fixed scheduling slack added once to the sending fallback.
+const SENDING_SLACK: Duration = Duration::from_secs(5);
 
 /// The most a Version may take: the API's limit on a body.
 const MAX_VERSION_BYTES: usize = crate::api::MAX_BODY_BYTES;
@@ -189,43 +201,85 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     // The own folder is kept until the sending ends: it holds the bundle's
     // source map, which places an installation's refusal of the load in the
     // project.
-    let ready = prepared?;
-    // Its own ends are the requests'; this one is above them, so that only
-    // a signal ends the sending here.
-    let sending = SEND_TIMEOUT
-        .saturating_add(client::ANSWER_TIMEOUT)
-        .saturating_add(client::CONNECT_TIMEOUT.saturating_mul(2))
-        .saturating_add(Duration::from_secs(5))
-        // Each static file is sent in a time of its own, and which are
-        // lacking is asked once.
-        .saturating_add(client::ANSWER_TIMEOUT)
-        .saturating_add(
-            SEND_TIMEOUT.saturating_mul(ready.statics.as_ref().map_or(0, |statics| {
-                u32::try_from(statics.files.len()).unwrap_or(u32::MAX)
-            })),
-        );
-    // Whether this deploy created the Application and it has no Version
-    // that the tool knows of: set by `send`.
-    let created = Cell::new(Origin::Existing);
-    let sent = match signals.within(sending, send(&ready, &created)).await {
+    let (ready, packed) = prepared?;
+    // Its own ends are the requests' and local steps'; this one is above
+    // them, so that only a signal ends the sending here.
+    let sending = sending_fallback(&ready);
+    // What `send` has established about creation and the Version's outcome:
+    // kept outside the cancellable operation so an interruption still says
+    // what is known and what is not.
+    let progress = Progress::new();
+    let mut recovery = source::Recovery::None;
+    let sent = match signals
+        .within(sending, send(&ready, packed, &progress, &mut recovery))
+        .await
+    {
         Bounded::Ended(sent) => sent,
-        Bounded::TimedOut => Err(maybe_live(
+        Bounded::TimedOut => Err(sending_stopped(
             Unsure::Unreachable,
             &format!("it did not answer within {} s", sending.as_secs()),
+            &progress,
         )),
-        Bounded::Interrupted(signal) => Err(maybe_live(
+        Bounded::Interrupted(signal) => Err(sending_stopped(
             Unsure::Interrupted,
-            &format!("vibe deploy was interrupted ({signal}) while sending the Version"),
+            &format!("vibe deploy was interrupted ({signal}) while sending"),
+            &progress,
         )),
     };
     drop(own);
     sent.map_err(|ending| {
-        if created.get() == Origin::Created {
-            created_stays(ending, &ready.name)
-        } else {
-            ending
-        }
+        let ending = recovery.warning(ending, &ready.name);
+        finish_created(
+            ending,
+            &ready.name,
+            progress.creation.get(),
+            progress.version.get(),
+        )
     })
+}
+
+/// What `send` has established, read after it returns or is cancelled.
+struct Progress {
+    /// The Application's creation.
+    creation: Cell<Creation>,
+    /// How far the Version submission got.
+    version: Cell<VersionPhase>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            creation: Cell::new(Creation::Existing),
+            version: Cell::new(VersionPhase::NotAttempted),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creation {
+    /// There was an Application before this deploy, or a create refusal
+    /// proved this deploy made none.
+    Existing,
+    /// The create request may have reached the installation without an
+    /// answer establishing that it was created.
+    Unknown,
+    /// A valid matching `201` confirmed that this deploy created it.
+    Created,
+    /// It was confirmed created, but a later identity check failed: the
+    /// current same-name Application may not be that creation.
+    CreatedOffName,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VersionPhase {
+    /// No Version request may have reached the installation.
+    NotAttempted,
+    /// Sending the Version began; no answer has been classified yet.
+    Attempted,
+    /// The Version's outcome is unknown: it may or may not have gone live.
+    Unknown,
+    /// A refusal or pre-send failure proves the Version was not taken.
+    DefiniteNotTaken,
 }
 
 words! {
@@ -236,21 +290,44 @@ words! {
     }
 }
 
-/// An ending after this deploy created the Application and before a
-/// Version of it was taken: the Application stays, and the error says so
-/// (`"created": true` beside its reason, and a sentence after its message).
-fn created_stays(ending: Ending, name: &str) -> Ending {
-    let unsure = Unsure::of(&ending.reason).is_some();
-    let sentence = if unsure {
-        format!(
-            "This deploy created the Application {name}, which stays: unless the Version went live, {name} now exists with no Version (nothing is at its address), and the next vibe deploy will send its first Version."
-        )
-    } else {
-        format!(
-            "This deploy created the Application {name}, which stays: it now exists with no Version (nothing is at its address), and the next vibe deploy will send its first Version."
-        )
-    };
+/// An ending after this deploy created the Application and its Version was
+/// definitely not taken: say so, without claiming the same-name Application
+/// is still there if its identity was not verified.
+fn created_not_taken(ending: Ending, name: &str) -> Ending {
+    let sentence = format!(
+        "This deploy created the Application {name}, and its Version was not taken: it has no Version yet (nothing is at its address), and the next vibe deploy will send its first Version."
+    );
     ending.amended(&sentence, "created", &true)
+}
+
+/// An ending after this deploy created the Application but its identity
+/// could not be checked: do not claim the current same-name Application is
+/// that creation or has no Version.
+fn created_identity_unknown(ending: Ending, name: &str) -> Ending {
+    let sentence = format!(
+        "This deploy created the Application {name}; that confirmed creation is recorded. Its current state under that name is not verified: check vibe applications and vibe versions before deploying again."
+    );
+    ending.amended(&sentence, "created", &true)
+}
+
+/// An ending whose create request may have reached the installation but no
+/// answer established whether the Application was created. The words name
+/// only what this command did and must do, never the installation's address
+/// or a guess about the current Application.
+fn unknown_creation(ending: &Ending, name: &str) -> Ending {
+    let message = format!(
+        "The request to create the Application {name} may have reached the installation, but no answer established whether it was created: the Application may have been created. Check vibe applications before retrying. A fresh explicit confirmation is required before trying again: ask the Builder and use the new confirmation."
+    );
+    Ending::new(Exit::Failed, &ending.reason, message)
+}
+
+/// An ending whose answer or failure does not establish whether the
+/// Version went live.
+fn version_uncertain(ending: Ending) -> Ending {
+    ending.with_sentence(
+        "The Version may or may not have gone live: check vibe applications, vibe versions and vibe pushes before deploying again.",
+        None,
+    )
 }
 
 /// An ending while the Version was being sent: it may or may not have gone
@@ -260,13 +337,68 @@ fn maybe_live(reason: Unsure, why: &str) -> Ending {
         Exit::Failed,
         reason.word(),
         format!(
-            "no answer the tool understands came back for the Version ({why}): it may or may not have gone live. Look with vibe applications (the Application's serving Version) before deploying again"
+            "no answer the tool understands came back for the Version ({why}): the Version may or may not have gone live. Check vibe applications, vibe versions and vibe pushes before deploying again"
         ),
     )
 }
 
+/// The deploy was stopped by its own time limit or a signal while sending:
+/// say whether it was creating the Application, sending a Version, or
+/// stopped before either, so the ending only claims what is known.
+fn sending_stopped(reason: Unsure, why: &str, progress: &Progress) -> Ending {
+    if progress.creation.get() == Creation::Unknown {
+        return Ending::new(
+            Exit::Failed,
+            reason.word(),
+            format!("vibe deploy stopped while creating the Application ({why})"),
+        );
+    }
+    if matches!(
+        progress.version.get(),
+        VersionPhase::Attempted | VersionPhase::Unknown
+    ) {
+        return maybe_live(reason, why);
+    }
+    Ending::new(
+        Exit::Failed,
+        reason.word(),
+        format!("vibe deploy stopped while sending to the installation ({why})"),
+    )
+}
+
+/// Finalize a deploy ending with what is known about creation and the
+/// Version, including identity failures that only the response reveals.
+fn finish_created(ending: Ending, name: &str, creation: Creation, version: VersionPhase) -> Ending {
+    match creation {
+        Creation::Existing => ending,
+        Creation::Unknown => unknown_creation(&ending, name),
+        Creation::Created | Creation::CreatedOffName => {
+            let identity_failed = creation == Creation::CreatedOffName
+                || ending.refused_for(RefusalReason::NotFound)
+                || ending.refused_for(RefusalReason::NotAContributor)
+                || ending.refused_for(RefusalReason::NotShared);
+            if identity_failed {
+                return created_identity_unknown(ending, name);
+            }
+            match version {
+                VersionPhase::Attempted | VersionPhase::Unknown => ending.amended(
+                    &format!(
+                        "This deploy created the Application {name}; that confirmed creation is recorded."
+                    ),
+                    "created",
+                    &true,
+                ),
+                VersionPhase::NotAttempted | VersionPhase::DefiniteNotTaken => {
+                    created_not_taken(ending, name)
+                }
+            }
+        }
+    }
+}
+
 /// The Application of the Manifest's name, when the installation has one.
 struct Existing {
+    id: i64,
     application: ApplicationView<'static>,
     /// The latest Version's migrations, when the Application has a
     /// Version: the ones applied to its own database.
@@ -293,10 +425,11 @@ impl ProposedMigration for ProjectMigration {
 struct Ready {
     kept: Kept,
     name: ApplicationName,
-    description: Option<String>,
+    manifest: Manifest,
+    bundle: String,
+    migrations: Vec<ProjectMigration>,
     existing: Option<Existing>,
-    /// The request's body, at most [`MAX_VERSION_BYTES`].
-    body: Bytes,
+    target: source::Target,
     git_commit: String,
     added: Vec<String>,
     structures: BTreeMap<String, Fingerprint>,
@@ -317,16 +450,60 @@ struct Ready {
 /// The static files of a deploy, read from the folder and hashed.
 pub(super) struct Statics {
     not_found: crate::static_site::NotFound,
+    /// The project root the files sit beneath.
+    root: PathBuf,
     files: Vec<Carried>,
+    /// The files with distinct digests, as indices into `files`, in
+    /// first-occurrence order.
+    unique: Vec<usize>,
     source: StaticSource,
 }
 
 /// A static file of a deploy: where it is, and its digest and size.
 struct Carried {
     path: String,
-    on_disk: PathBuf,
+    beneath: PathBuf,
     digest: crate::static_site::Digest,
     size: u64,
+}
+
+impl Statics {
+    /// The files with distinct digests, in first-occurrence order.
+    fn unique_files(&self) -> impl Iterator<Item = &Carried> {
+        self.unique.iter().filter_map(|at| self.files.get(*at))
+    }
+}
+
+/// The outer fallback of the sending stage: every request and local step
+/// `ready` can take, each at its own limit, plus one scheduling slack. All
+/// arithmetic saturates.
+fn sending_fallback(ready: &Ready) -> Duration {
+    let request = client::CONNECT_TIMEOUT.saturating_add(client::ANSWER_TIMEOUT);
+    let mut total = Duration::ZERO;
+    if ready.existing.is_none() {
+        // Create, then the post-create pushes check.
+        total = total.saturating_add(request.saturating_mul(2));
+    }
+    // Source publication.
+    total = total.saturating_add(request);
+    if let Some(statics) = &ready.statics {
+        // Files with the same digest are one unique file, sent once.
+        let unique = statics.unique.len();
+        let files = u32::try_from(unique).unwrap_or(u32::MAX);
+        let groups =
+            u32::try_from(unique.div_ceil(crate::static_site::MAX_FILES)).unwrap_or(u32::MAX);
+        total = total.saturating_add(request.saturating_mul(groups));
+        let each = super::static_folder::READ_TIMEOUT
+            .saturating_add(client::CONNECT_TIMEOUT)
+            .saturating_add(SEND_TIMEOUT);
+        total = total.saturating_add(each.saturating_mul(files));
+    }
+    // The Version.
+    total = total.saturating_add(client::CONNECT_TIMEOUT.saturating_add(SEND_TIMEOUT));
+    if ready.map.is_some() {
+        total = total.saturating_add(super::load::MAPPING_TIMEOUT);
+    }
+    total.saturating_add(SENDING_SLACK)
 }
 
 /// What `vibe deploy --json` says of the static files: `static`, only when
@@ -400,16 +577,22 @@ async fn prepared(
     own: &Path,
     args: &DeployArgs,
     stage: &Cell<Stage>,
-) -> Result<Ready, Ending> {
-    let check::SignedIn { kept, registry } = check::signed_in().await?;
+) -> Result<(Ready, source::Packed), Ending> {
+    let check::SignedIn {
+        kept,
+        registry,
+        source_installation,
+    } = check::signed_in().await?;
+    let installation = source_installation.ok_or_else(source::unavailable)?;
     let cx = Cx::new(project, own, &WHO);
     stage.set(Stage::Git);
-    let git_commit = committed(&cx, args.build_static).await?;
+    let repo = Repository::open(project, own).await?;
+    let git_commit = committed(&cx, &repo).await?;
     let inputs = match args.build_static {
         StaticSource::Project => None,
         StaticSource::Build => {
             stage.set(Stage::StaticBuild);
-            Some(static_build::Inputs::read(&cx, &git_commit).await?)
+            Some(static_build::Inputs::read(&cx, &repo).await?)
         }
     };
 
@@ -424,7 +607,7 @@ async fn prepared(
     let static_root = match inputs.zip(checks.manifest()) {
         Some((inputs, manifest)) => {
             stage.set(Stage::StaticBuild);
-            Cow::Owned(inputs.build(&cx, manifest).await?)
+            Cow::Owned(inputs.build(&cx, &repo, manifest).await?)
         }
         None => Cow::Borrowed(project),
     };
@@ -458,7 +641,7 @@ async fn prepared(
             if args.build_static == StaticSource::Build && files.folder.files.is_empty() {
                 return Err(static_build::missing_output());
             }
-            Some(hashed(files.not_found, files.folder, args.build_static)?)
+            Some(hashed(files.not_found, files.folder, args.build_static).await?)
         }
         None => None,
     };
@@ -475,75 +658,110 @@ async fn prepared(
         check_continuity(latest, &migrations)?;
     }
     let applied = latest.map_or(0, Vec::len);
-    let body = body(
+    let name = manifest_name(&manifest)?;
+
+    stage.set(Stage::Git);
+    let expected = match &existing {
+        Some(found) => source::expected(&kept, &name, Some(found.id)).await?,
+        None => source::Target::default(),
+    };
+    let packed = repo
+        .upload(&kept, &name, &installation, &expected, &args.consent)
+        .await?;
+    // A new id is not known until creation. Reserve the longest positive
+    // bigint and the exact wire size of the server's 32-digit receipt.
+    body(
         &built.bundle,
         &manifest,
-        &git_commit,
+        Source::Hosted {
+            commit: &git_commit,
+            id: expected.id.unwrap_or(i64::MAX),
+            receipt: "00000000000000000000000000000000",
+        },
         &migrations,
         &structures,
         statics.as_ref(),
         &WHO,
     )?;
-    Ok(Ready {
-        kept,
-        // Continuity makes the suffix exactly the additions. Move their
-        // names into the report now that the body owns the SQL.
-        added: migrations
-            .into_iter()
-            .skip(applied)
-            .map(|m| m.name)
-            .collect(),
-        // Refused already by `application`, step 4, when it is no name.
-        name: manifest_name(&manifest)?,
-        description: manifest.description,
-        existing,
-        body,
-        git_commit,
-        structures,
-        pulled,
-        warnings: found.warnings,
-        notes: found.notes,
-        project: project.to_path_buf(),
-        own: own.to_path_buf(),
-        tooling,
-        map: built.map,
-        statics,
-    })
+    Ok((
+        Ready {
+            kept,
+            added: migrations
+                .iter()
+                .skip(applied)
+                .map(|m| m.name.clone())
+                .collect(),
+            name,
+            target: expected,
+            manifest,
+            migrations,
+            bundle: built.bundle,
+            existing,
+            git_commit,
+            structures,
+            pulled,
+            warnings: found.warnings,
+            notes: found.notes,
+            project: project.to_path_buf(),
+            own: own.to_path_buf(),
+            tooling,
+            map: built.map,
+            statics,
+        },
+        packed,
+    ))
 }
 
 /// The files of the folder, each read once to its digest and size as it is
 /// now (the installation checks the bytes it is sent against the digest).
-fn hashed(
+async fn hashed(
     not_found: crate::static_site::NotFound,
     folder: super::static_folder::Folder,
     source: StaticSource,
 ) -> Result<Statics, Ending> {
-    let mut files = Vec::with_capacity(folder.files.len());
-    for entry in folder.files {
-        let hashed = super::static_folder::hash(&entry.on_disk).map_err(|error| {
-            Ending::new(
-                Exit::Failed,
-                "project-file",
-                format!(
-                    "the static file {} cannot be read ({error}): make it readable by you, then run vibe deploy again",
-                    Theirs::from(entry.path.as_str())
-                ),
-            )
-        })?;
+    let super::static_folder::Folder {
+        root,
+        files: entries,
+    } = folder;
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let size = entry.size;
+        let hashed = super::static_folder::hash(&root, &entry.beneath, size)
+            .await
+            .map_err(|error| {
+                Ending::new(
+                    Exit::Failed,
+                    "project-file",
+                    format!(
+                        "the static file {} changed after it was checked or cannot be read ({error}): make it readable by you, or restore it as it was checked, then run vibe deploy again",
+                        Theirs::from(entry.path.as_str())
+                    ),
+                )
+            })?;
         files.push(Carried {
             path: entry.path,
-            on_disk: entry.on_disk,
+            beneath: entry.beneath,
             digest: hashed.digest,
-            size: hashed.size,
+            size,
         });
     }
     if source == StaticSource::Build {
         // A depth-first walk is not path order (e.g. a.js precedes a/b).
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
+    let unique: Vec<usize> = {
+        let mut seen = BTreeSet::new();
+        files
+            .iter()
+            .enumerate()
+            .filter_map(|(at, file)| seen.insert(file.digest.as_str()).then_some(at))
+            .collect()
+    };
     Ok(Statics {
         not_found,
+        root,
         files,
+        unique,
         source,
     })
 }
@@ -799,7 +1017,7 @@ fn definition_fingerprint(project: &Path, name: &str) -> Option<Fingerprint> {
 
 /// The Manifest's name as an Application's: the SDK's tooling checks it,
 /// and a name it gave that the platform does not take ends the deploy.
-fn manifest_name(manifest: &Manifest) -> Result<ApplicationName, Ending> {
+pub(super) fn manifest_name(manifest: &Manifest) -> Result<ApplicationName, Ending> {
     ApplicationName::new(&manifest.name).map_err(|_| {
         tool_failed(
             "the SDK's tooling (manifest)",
@@ -815,7 +1033,38 @@ fn manifest_name(manifest: &Manifest) -> Result<ApplicationName, Ending> {
 /// another Version serves).
 async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing>, Ending> {
     let name = &manifest_name(manifest)?;
-    let application: ApplicationView<'static> = match call(
+    let Some(found) = lookup(kept, name).await? else {
+        return Ok(None);
+    };
+    let id = found.application_id.ok_or_else(source::unavailable)?;
+    let application = found.application;
+    // That one Version, read by itself: never the list of them.
+    let latest = match application.latest_version {
+        Some(number) => {
+            let version: VersionView<'static> = shaped(
+                kept.at(),
+                get_signed_in(kept, &ApiPath::Version(name, number).target()).await?,
+            )?;
+            let migrations: Vec<Recorded> = version.migrations.to().map_err(|_| {
+                super::unexpected(kept.at(), "its answer does not have the fields asked for")
+            })?;
+            Some(migrations)
+        }
+        None => None,
+    };
+
+    Ok(Some(Existing {
+        id,
+        application,
+        latest,
+    }))
+}
+
+pub(super) async fn lookup(
+    kept: &Kept,
+    name: &ApplicationName,
+) -> Result<Option<IdentifiedApplication<'static>>, Ending> {
+    let found: IdentifiedApplication<'static> = match call(
         kept,
         Method::GET,
         &ApiPath::Application(name).target(),
@@ -842,6 +1091,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
         }
         Err(reply) => return Err(not_success(kept.at(), &reply)),
     };
+    let application = &found.application;
     if !application.contributor {
         let names: Vec<String> = application
             .contributors
@@ -858,24 +1108,11 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
             ),
         ));
     }
-    // That one Version, read by itself: never the list of them.
-    let latest = match application.latest_version {
-        Some(number) => {
-            let version: VersionView<'static> = shaped(
-                kept.at(),
-                get_signed_in(kept, &ApiPath::Version(name, number).target()).await?,
-            )?;
-            let migrations: Vec<Recorded> = version.migrations.to().map_err(|_| {
-                super::unexpected(kept.at(), "its answer does not have the fields asked for")
-            })?;
-            Some(migrations)
-        }
-        None => None,
-    };
-    Ok(Some(Existing {
-        application,
-        latest,
-    }))
+    if application.name.as_ref() != name.as_str() || !found.application_id.is_some_and(|id| id > 0)
+    {
+        return Err(source::unavailable());
+    }
+    Ok(Some(found))
 }
 
 /// What `git status --porcelain=v1 -z` names, read as it comes: the first
@@ -923,7 +1160,7 @@ impl Sink for Uncommitted {
 
 /// `git <args>` in the project: how it ended, its standard output, and its
 /// words; `git-missing` when there is no `git` on the `PATH`.
-async fn git(cx: &Cx<'_>, source: StaticSource, args: &[&str]) -> Result<GitRan, Ending> {
+async fn git(cx: &Cx<'_>, source: &Repository, args: &[&str]) -> Result<GitRan, Ending> {
     let ran = run_git(cx, source, args, KeptOutput::up_to(TEXT_BYTES)).await?;
     let out = ran.out.text();
     let words = cx.words(&ran.err.text(), "");
@@ -954,17 +1191,12 @@ struct GitRan {
 
 async fn run_git<O: Sink>(
     cx: &Cx<'_>,
-    source: StaticSource,
+    source: &Repository,
     args: &[&str],
     out: O,
 ) -> Result<super::child::Ran<O, KeptOutput>, Ending> {
-    let args: Vec<_> = (source == StaticSource::Build)
-        .then_some("--no-replace-objects")
-        .into_iter()
-        .chain(args.iter().copied())
-        .map(OsStr::new)
-        .collect();
-    cx.git(&args, out, KeptOutput::up_to(TEXT_BYTES))
+    let args: Vec<_> = args.iter().copied().map(OsStr::new).collect();
+    cx.git(source, &args, out, KeptOutput::up_to(TEXT_BYTES))
         .await
         .map_err(|error| {
             let found = if error.kind() == ErrorKind::NotFound {
@@ -984,7 +1216,7 @@ async fn run_git<O: Sink>(
 
 /// Step 2: the project is in a repository with a commit, and nothing of
 /// its folder is uncommitted; the commit `HEAD` names.
-async fn committed(cx: &Cx<'_>, source: StaticSource) -> Result<String, Ending> {
+async fn committed(cx: &Cx<'_>, source: &Repository) -> Result<String, Ending> {
     let not_a_repository = |why: &str| {
         Ending::theirs(
             Exit::Failed,
@@ -1027,6 +1259,7 @@ async fn committed(cx: &Cx<'_>, source: StaticSource) -> Result<String, Ending> 
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
+        "--ignore-submodules=dirty",
         "--no-renames",
         "--",
         ".",
@@ -1408,43 +1641,73 @@ struct BundleError {
     errors: Vec<Open>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Local(&'a str),
+    Hosted {
+        commit: &'a str,
+        id: i64,
+        receipt: &'a str,
+    },
+}
+
+#[derive(Serialize)]
+struct Submission<'a> {
+    #[serde(flatten)]
+    version: VersionBody<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hosted_receipt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    application_id: Option<i64>,
+}
+
 /// The Version's body, at most [`MAX_VERSION_BYTES`].
 pub(super) fn body(
     bundle: &str,
     manifest: &Manifest,
-    git_commit: &str,
+    source: Source<'_>,
     migrations: &[ProjectMigration],
     structures: &BTreeMap<String, Fingerprint>,
     statics: Option<&Statics>,
     who: &Who,
 ) -> Result<Bytes, Ending> {
-    // The one copy of what is sent: the bundle and the migrations, written
-    // once, as the request's body. The Declared access is copied from the
-    // Manifest, as the tooling made it, once per deploy.
-    let body = serde_json::to_vec(&VersionBody {
-        bundle,
-        declared_access: manifest.declared_access.clone(),
-        git_commit,
-        migrations: migrations
-            .iter()
-            .map(|m| MigrationBody {
-                name: &m.name,
-                sql: &m.sql,
-            })
-            .collect(),
-        structures,
-        static_files: statics.map(|statics| StaticBody {
-            not_found: statics.not_found,
-            files: statics
-                .files
+    // Use the same serializer for the preflight bound and the final body.
+    let (git_commit, application_id, hosted_receipt) = match source {
+        Source::Local(commit) => (commit, None, None),
+        Source::Hosted {
+            commit,
+            id,
+            receipt,
+        } => (commit, Some(id), Some(receipt)),
+    };
+    let body = serde_json::to_vec(&Submission {
+        application_id,
+        hosted_receipt,
+        version: VersionBody {
+            bundle,
+            declared_access: manifest.declared_access.clone(),
+            git_commit,
+            migrations: migrations
                 .iter()
-                .map(|file| StaticFileBody {
-                    path: &file.path,
-                    sha256: file.digest.as_str(),
-                    size: file.size,
+                .map(|m| MigrationBody {
+                    name: &m.name,
+                    sql: &m.sql,
                 })
                 .collect(),
-        }),
+            structures,
+            static_files: statics.map(|statics| StaticBody {
+                not_found: statics.not_found,
+                files: statics
+                    .files
+                    .iter()
+                    .map(|file| StaticFileBody {
+                        path: &file.path,
+                        sha256: file.digest.as_str(),
+                        size: file.size,
+                    })
+                    .collect(),
+            }),
+        },
     })
     .map_err(|_| tool_failed(who.command, "cannot write the Version as JSON", who))?;
     if body.len() > MAX_VERSION_BYTES {
@@ -1454,23 +1717,67 @@ pub(super) fn body(
 }
 
 /// The Application created: `POST /v1/applications`.
-async fn create(ready: &Ready) -> Result<ApplicationView<'static>, Ending> {
+async fn create(
+    ready: &Ready,
+    progress: &Progress,
+) -> Result<IdentifiedApplication<'static>, Ending> {
     let kept = &ready.kept;
     let body = serde_json::to_vec(&CreateApplicationBody {
         name: &ready.name,
-        description: ready.description.as_deref(),
+        description: ready.manifest.description.as_deref(),
     })
     .map_err(|_| tool_failed("vibe deploy", "cannot write the Application as JSON", &WHO))?;
-    let made = call(
-        kept,
+    // The callback runs after connection and handshake and before the
+    // request is sent: an interruption, lost reply or malformed answer from
+    // here on leaves the creation unknown, not confirmed.
+    let response = client::observed(
+        &kept.at(),
         Method::POST,
         &ApiPath::Applications.target(),
+        Sign::Credential(&kept.credential),
         Some(Bytes::from(body)),
-        &[StatusCode::CREATED],
+        client::ANSWER_TIMEOUT,
+        || progress.creation.set(Creation::Unknown),
     )
-    .await?
-    .map_err(|reply| not_success(kept.at(), &reply))?;
-    shaped(kept.at(), made)
+    .await
+    .map_err(|failure| super::failed(kept.at(), failure))?;
+    let reply = response.reply;
+    if reply.status == StatusCode::UNAUTHORIZED {
+        progress.creation.set(Creation::Existing);
+        return Err(sign_in_expired(kept));
+    }
+    if reply.status.is_client_error() {
+        // A definite refusal proves this deploy did not create one.
+        progress.creation.set(Creation::Existing);
+        return Err(not_success(kept.at(), &reply));
+    }
+    if reply.status == StatusCode::CREATED {
+        let Some(json) = reply.json else {
+            return Err(super::unexpected(kept.at(), "its answer is not JSON"));
+        };
+        let made: IdentifiedApplication<'static> = shaped(kept.at(), json)?;
+        if made.application.name.as_ref() != ready.name.as_str()
+            || !made.application.contributor
+            || !made.application_id.is_some_and(|id| id > 0)
+        {
+            return Err(super::unexpected(
+                kept.at(),
+                "its answer to the creation is not the Application asked for",
+            ));
+        }
+        progress.creation.set(Creation::Created);
+        return Ok(made);
+    }
+    if reply.status.is_server_error() {
+        return Err(not_success(kept.at(), &reply));
+    }
+    Err(super::unexpected(
+        kept.at(),
+        &format!(
+            "it answered {} where the API answers otherwise",
+            reply.status
+        ),
+    ))
 }
 
 /// Whether `reply` is the API's refusal with this `reason`.
@@ -1482,75 +1789,165 @@ fn refusal_is(reply: &client::Reply, reason: RefusalReason) -> bool {
 #[derive(Deserialize)]
 struct SentVersion {
     number: u64,
+    git_commit: String,
+    source: crate::api::wire::VersionSource<'static>,
 }
 
 /// The Application created when there is none, then the Version sent.
-async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
+async fn send(
+    ready: &Ready,
+    packed: source::Packed,
+    progress: &Progress,
+    recovery: &mut source::Recovery,
+) -> Result<Done, Ending> {
     let kept = &ready.kept;
     let (application, created) = match &ready.existing {
         Some(_) => (None, Origin::Existing),
-        None => (Some(create(ready).await?), Origin::Created),
+        None => (Some(create(ready, progress).await?), Origin::Created),
     };
-    creating.set(created);
+    let id = match &application {
+        Some(made) => {
+            let id = made.application_id.ok_or_else(source::unavailable)?;
+            // Cancellation during this check also leaves the current identity unknown.
+            progress.creation.set(Creation::CreatedOffName);
+            let target = source::expected(kept, &ready.name, Some(id)).await?;
+            if target.id != Some(id) {
+                return Err(source::unavailable());
+            }
+            progress.creation.set(Creation::Created);
+            id
+        }
+        None => {
+            let id = ready.target.id.ok_or_else(source::unavailable)?;
+            if ready
+                .existing
+                .as_ref()
+                .is_some_and(|existing| existing.id != id)
+            {
+                return Err(source::unavailable());
+            }
+            id
+        }
+    };
+    let upload = packed.bind(id, &ready.target);
+    let published = source::publish(kept, &ready.name, &upload, recovery).await?;
+    let submission = body(
+        &ready.bundle,
+        &ready.manifest,
+        Source::Hosted {
+            commit: &ready.git_commit,
+            id,
+            receipt: &published.receipt,
+        },
+        &ready.migrations,
+        &ready.structures,
+        ready.statics.as_ref(),
+        &WHO,
+    )?;
     // The files before the Version: the installation is asked which it
     // lacks, and each of those is sent, one at a time.
     let sent_static = match &ready.statics {
-        Some(statics) => Some(send_files(ready, statics).await?),
+        Some(statics) => Some(send_files(ready, id, statics).await?),
         None => None,
     };
     let application = match (&application, &ready.existing) {
-        (Some(made), _) => made,
+        (Some(made), _) => &made.application,
         (None, Some(existing)) => &existing.application,
         (None, None) => return Err(tool_failed("vibe deploy", "has no Application", &WHO)),
     };
-    let reply = client::send_waiting(
+    let reply = client::observed(
         &kept.at(),
         Method::POST,
         &ApiPath::Versions(&ready.name).target(),
         Sign::Credential(&kept.credential),
-        // A cheap clone: `Bytes` shares the one body.
-        Some(Bytes::clone(&ready.body)),
+        Some(submission),
         SEND_TIMEOUT,
+        || {
+            progress.version.set(VersionPhase::Attempted);
+            *recovery = source::Recovery::HostedVersion;
+        },
     )
     .await
     .map_err(|failure| match failure {
-        Failure::Unreachable(why) | Failure::Unexpected(why) => {
-            maybe_live(Unsure::Unreachable, &why)
+        Failure::Unreachable(why) => {
+            if progress.version.get() == VersionPhase::Attempted {
+                progress.version.set(VersionPhase::Unknown);
+                maybe_live(Unsure::Unreachable, &why)
+            } else {
+                super::failed(kept.at(), Failure::Unreachable(why))
+            }
+        }
+        Failure::Unexpected(what) => {
+            if progress.version.get() == VersionPhase::Attempted {
+                progress.version.set(VersionPhase::Unknown);
+                maybe_live(Unsure::Unreachable, &what)
+            } else {
+                super::failed(kept.at(), Failure::Unexpected(what))
+            }
         }
         // The handshake failed, or the authorities could not be read:
         // nothing of the Version was sent.
         refused @ (Failure::Certificate(_) | Failure::CaFile(_)) => {
             super::failed(kept.at(), refused)
         }
-    })?;
+    })?
+    .reply;
+    // A 4xx refusal establishes that no Version was recorded, so a hosted
+    // push warning is no longer needed. A 5xx or unverified answer does not.
+    if matches!(recovery, source::Recovery::HostedVersion) && reply.status.is_client_error() {
+        *recovery = source::Recovery::None;
+    }
     let serving = ready
         .existing
         .as_ref()
         .and_then(|existing| existing.application.serving_version);
     match reply.status {
-        StatusCode::CREATED => creating.set(Origin::Existing),
-        StatusCode::UNAUTHORIZED => return Err(sign_in_expired(kept)),
+        StatusCode::CREATED => (),
+        StatusCode::UNAUTHORIZED => {
+            progress.version.set(VersionPhase::DefiniteNotTaken);
+            return Err(sign_in_expired(kept));
+        }
         StatusCode::UNPROCESSABLE_ENTITY => {
+            progress.version.set(VersionPhase::DefiniteNotTaken);
             if let Some(ending) = load_refused(ready, &reply).await {
                 return Err(ending);
             }
             return Err(refused(kept, &reply, serving));
         }
-        _ => return Err(refused(kept, &reply, serving)),
+        status if status.is_client_error() => {
+            progress.version.set(VersionPhase::DefiniteNotTaken);
+            return Err(refused(kept, &reply, serving));
+        }
+        _ => {
+            progress.version.set(VersionPhase::Unknown);
+            return Err(version_uncertain(refused(kept, &reply, serving)));
+        }
     }
     let Some(sent) = reply
         .json
         .and_then(|body| body.to_object::<SentVersion>().ok())
+        .filter(|sent| {
+            sent.git_commit == ready.git_commit
+                && match &sent.source {
+                    crate::api::wire::VersionSource::Hosted {
+                        application_id,
+                        receipt,
+                    } => *application_id == id && receipt == &published.receipt,
+                    _ => false,
+                }
+        })
     else {
-        return Err(Ending::new(
+        progress.version.set(VersionPhase::Unknown);
+        return Err(version_uncertain(Ending::new(
             Exit::Failed,
             "unexpected",
             format!(
-                "the Version was taken and went live, but the installation's answer could not be read for its number: look with vibe applications ({}), and tell the Builder",
+                "the installation answered the Version, but the tool could not verify its answer for Application {}",
                 ready.name
             ),
-        ));
+        )));
     };
+    *recovery = source::Recovery::None;
     deployed(
         ready,
         application,
@@ -1562,17 +1959,9 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
 
 /// The files the installation lacks for the Application's name, asked after
 /// and sent, one at a time and each in the time of a Version's send.
-async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, Ending> {
+async fn send_files(ready: &Ready, id: i64, statics: &Statics) -> Result<StaticOutput, Ending> {
     let kept = &ready.kept;
-    // Each digest once, in the listing's order: files with the same bytes
-    // are one file.
-    let mut asked: Vec<&Carried> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for file in &statics.files {
-        if seen.insert(file.digest.as_str()) {
-            asked.push(file);
-        }
-    }
+    let asked: Vec<&Carried> = statics.unique_files().collect();
     let mut lacking: BTreeSet<String> = BTreeSet::new();
     for group in asked.chunks(crate::static_site::MAX_FILES) {
         let body = serde_json::to_vec(&StaticAskedIn {
@@ -1593,7 +1982,11 @@ async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, En
         let answer = call(
             kept,
             Method::POST,
-            &ApiPath::StaticMissing(&ready.name).target(),
+            &ApiPath::StaticMissingById {
+                application: &ready.name,
+                id,
+            }
+            .target(),
             Some(Bytes::from(body)),
             &[StatusCode::OK],
         )
@@ -1608,22 +2001,37 @@ async fn send_files(ready: &Ready, statics: &Statics) -> Result<StaticOutput, En
         .iter()
         .filter(|file| lacking.contains(file.digest.as_str()))
     {
-        let bytes = std::fs::read(&file.on_disk).map_err(|error| {
-            Ending::new(
+        let limit = file.size.saturating_add(1);
+        let bytes = super::static_folder::read_again(&statics.root, &file.beneath, limit)
+            .await
+            .map_err(|error| {
+                Ending::new(
+                    Exit::Failed,
+                    "project-file",
+                    format!(
+                        "the static file {} changed after it was checked and cannot be read as it was ({error}): restore it as it was checked, then run vibe deploy again",
+                        Theirs::from(file.path.as_str())
+                    ),
+                )
+            })?;
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size != file.size || crate::static_site::Digest::of(&bytes) != file.digest {
+            return Err(Ending::new(
                 Exit::Failed,
                 "project-file",
                 format!(
-                    "the static file {} cannot be read ({error}): make it readable by you, then run vibe deploy again",
-                    Theirs::from(file.path.as_str())
+                    "the static file {} changed after it was checked (it is no longer the {} bytes with its checked SHA-256): restore it as it was checked, then run vibe deploy again",
+                    Theirs::from(file.path.as_str()),
+                    file.size
                 ),
-            )
-        })?;
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            ));
+        }
         let reply = client::send_waiting(
             &kept.at(),
             Method::PUT,
-            &ApiPath::StaticFile {
+            &ApiPath::StaticFileById {
                 application: &ready.name,
+                id,
                 sha256: file.digest.as_str(),
             }
             .target(),
@@ -1695,6 +2103,7 @@ async fn load_refused(ready: &Ready, reply: &client::Reply) -> Option<Ending> {
         cx: &cx,
         tooling: &ready.tooling,
         map: ready.map.as_deref(),
+        timeout: Some(super::load::MAPPING_TIMEOUT),
     };
     Some(super::load::refused(&mapper, reason, &refusal.message, members).await)
 }
@@ -2175,31 +2584,67 @@ mod refusal_tests {
         assert!(!super::refusal_is(&no_envelope, RefusalReason::NotShared));
     }
 
-    /// The Application a deploy created stays: its sentence, and `created`
-    /// beside the reason, said by whatever ended the deploy.
+    /// What the unified finalization says after this deploy created the
+    /// Application: a definite refusal keeps the no-Version wording, while
+    /// an unknown Version outcome says it may or may not have gone live and
+    /// never claims the Application has no Version.
     #[test]
     fn a_created_application_that_stays_says_so_in_the_error() {
-        let ending = super::created_stays(
-            super::Ending::new(super::Exit::Failed, "unreachable", "no answer".to_owned()),
+        for version in [
+            super::VersionPhase::NotAttempted,
+            super::VersionPhase::DefiniteNotTaken,
+        ] {
+            let ending = super::finish_created(
+                super::Ending::new(
+                    super::Exit::Failed,
+                    "migration-failed",
+                    "The migration failed".to_owned(),
+                ),
+                "app",
+                super::Creation::Created,
+                version,
+            );
+            let (_, done) = ending.printed();
+            let wire = shown(&done);
+            assert_eq!(wire["error"]["created"], json!(true));
+            let message = wire["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("has no Version")
+                    && message.contains("nothing is at its address")
+                    && message.contains("Version was not taken"),
+                "expected the definite refusal to keep the no-Version wording, got {message:?}"
+            );
+            assert!(
+                !message.contains("may or may not have gone live"),
+                "definite refusal must not say the Version may have gone live: {message:?}"
+            );
+        }
+
+        let ending = super::finish_created(
+            super::version_uncertain(super::Ending::new(
+                super::Exit::Failed,
+                "unavailable",
+                "the platform could not complete the request".to_owned(),
+            )),
             "app",
+            super::Creation::Created,
+            super::VersionPhase::Unknown,
         );
         let (_, done) = ending.printed();
         let wire = shown(&done);
         assert_eq!(wire["error"]["created"], json!(true));
+        let message = wire["error"]["message"].as_str().unwrap_or_default();
         assert!(
-            wire["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("unless the Version went live"))
+            message.contains("may or may not have gone live")
+                && message.contains("created the Application app")
+                && message.contains("confirmed creation is recorded"),
+            "expected the unknown Version outcome to say what is known, got {message:?}"
         );
-        let ending = super::created_stays(
-            super::Ending::new(super::Exit::Failed, "x", "no".to_owned()),
-            "app",
-        );
-        let (_, done) = ending.printed();
         assert!(
-            !shown(&done)["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("unless the Version went live"))
+            !message.contains("no Version")
+                && !message.contains("nothing is at its address")
+                && !message.contains("without a Version"),
+            "unknown Version outcome must not claim the Application has no Version: {message:?}"
         );
     }
 

@@ -2,12 +2,15 @@
 
 use std::time::{Duration, Instant};
 
+use blackbox::admin;
 use blackbox::api::{marked_bundle, version_body_declaring};
 use blackbox::deploy::{
-    BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy, init_repository, signed_in,
+    BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy_approved, init_repository, signed_in,
 };
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE};
+use blackbox::outbound_surface::DbProxy;
 use blackbox::people::{administrator, alice, rita};
+use blackbox::postgres::{Platform, shared};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sql::Sql;
 use blackbox::structure::{pull, pull_into};
@@ -40,7 +43,10 @@ fn publish(s: &Scenario, app: &str, built: &Value, number: u64) {
     }
     let mut body = version_body_declaring(&marked_bundle(app), &[(RESOURCE, "read")]);
     body["structures"] = json!({"devops":built});
-    let version = owner.send_version(app, &body).expect_status(201).json();
+    let version = owner
+        .send_version_verified(app, &body)
+        .expect_status(201)
+        .json();
     assert_eq!(version["number"], number);
 }
 
@@ -63,13 +69,129 @@ fn assert_startup(vm: &Vm, applied: &[u64]) {
         .collect();
     assert_eq!(starts.len(), 1, "{starts:?}");
     assert_eq!(starts[0]["steps_applied"], json!(applied));
-    assert_eq!(starts[0]["structure_step"], 28);
+    assert_eq!(starts[0]["structure_step"], 32);
+}
+
+/// Versions from before the hosted Git upgrade keep every field and their
+/// source status is the historical `unverified`: they were stored without a
+/// verified receipt in the pre-step-30 schema.
+fn assert_historical_versions(before: &[Vec<Value>], after: &[Vec<Value>]) {
+    assert_eq!(before.len(), after.len());
+    for (old_list, new_list) in before.iter().zip(after) {
+        assert_eq!(old_list.len(), new_list.len());
+        for (old, new) in old_list.iter().zip(new_list) {
+            let mut old_fields = old.clone();
+            old_fields.as_object_mut().unwrap().remove("source");
+            let mut new_fields = new.clone();
+            new_fields.as_object_mut().unwrap().remove("source");
+            assert_eq!(
+                new_fields, old_fields,
+                "an upgrade changed a Version's stored fields other than source"
+            );
+            assert_eq!(
+                new["source"]["status"], "unverified",
+                "a Version stored before the hosted Git upgrade must remain unverified: {new}"
+            );
+            assert!(
+                new["source"].get("receipt").is_none_or(Value::is_null),
+                "a historical unverified Version gained no receipt: {new}"
+            );
+        }
+    }
+}
+
+#[test]
+fn upgrading_step_28_preserves_live_source_metadata_and_drift() {
+    upgrade_to_hosted_git(28);
+}
+
+#[test]
+fn upgrading_step_29_preserves_retention_and_drift() {
+    upgrade_to_hosted_git(29);
+}
+
+fn upgrade_to_hosted_git(from: u64) {
+    let mut s = Scenario::ready();
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN area text");
+    let current = observe(&s, RESOURCE);
+    assert_ne!(built, current);
+    let drift = report(&s.admin(), ADMIN);
+    assert_eq!(drift["entries"][0]["application"], "shop");
+    let owner = s.vm.api_as(&alice());
+    let versions = owner.versions("shop");
+    assert_eq!(versions.len(), 1);
+    assert_eq!(
+        versions[0]["source"]["status"], "hosted",
+        "the fixture Version was recorded with verified source: {}",
+        versions[0]
+    );
+    let db = admin::platform_sql(&s.vm);
+    let deadline = if from == 29 {
+        owner.create_application("reserved").expect_status(201);
+        admin::delete(&owner, "reserved");
+        Some(
+            db.value("SELECT expires_at FROM applications WHERE name='reserved'")
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let options = s.vm.options().clone().platform(s.vm.platform());
+    drop(s.vm);
+    if from == 28 {
+        blackbox::admin::revert_retention_step(&db);
+    } else {
+        blackbox::admin::revert_hosted_git_step(&db);
+    }
+    s.vm = Vm::start(&options);
+    assert_startup(&s.vm, &((from + 1)..=32).collect::<Vec<_>>());
+    for restart in [false, true] {
+        if restart {
+            s.vm = s.vm.restart();
+            assert_startup(&s.vm, &[]);
+        }
+        let owner = s.vm.api_as(&alice());
+        let upgraded = owner.versions("shop");
+        assert_historical_versions(
+            std::slice::from_ref(&versions),
+            std::slice::from_ref(&upgraded),
+        );
+        // No new Version may be `unverified`: a legacy omission is refused
+        // with no Version recorded, even after the upgrade.
+        let refused =
+            owner.send_version_raw("shop", &blackbox::api::version_body(&marked_bundle("shop")));
+        assert_api_error(&refused, 400, "malformed");
+        assert_eq!(owner.versions("shop"), upgraded);
+        owner.get("/v1/applications/shop/pushes").expect_status(200);
+        assert_eq!(report(&s.admin(), ADMIN), drift);
+        if let Some(expected) = &deadline {
+            assert_eq!(
+                &db.value("SELECT expires_at FROM applications WHERE name='reserved'")
+                    .unwrap(),
+                expected
+            );
+            assert_api_error(
+                &owner.get("/v1/applications/reserved/pushes"),
+                404,
+                "not-found",
+            );
+        }
+    }
+    if deadline.is_some() {
+        admin::restore(&s.vm, "reserved");
+        s.vm.api_as(&alice())
+            .get("/v1/applications/reserved/pushes")
+            .expect_status(200);
+    }
 }
 
 #[test]
 fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
     let mut s = Scenario::ready();
-    assert_startup(&s.vm, &(1..=28).collect::<Vec<_>>());
+    assert_startup(&s.vm, &(1..=32).collect::<Vec<_>>());
     let built = observe(&s, RESOURCE);
     publish(&s, "shop", &built, 1);
     // board's Version was sent without structures. Keep both Versions, their
@@ -77,9 +199,14 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
     let versions = [s.admin().versions("shop"), s.admin().versions("board")];
     assert_eq!(versions[0][0]["structures"][RESOURCE], built);
     assert_eq!(versions[1][0]["structures"], json!({}));
+    for app in ["shop", "board"] {
+        let listed = s.admin().versions(app);
+        assert_eq!(listed[0]["source"]["status"], "hosted", "in {listed:?}");
+    }
     let db = Sql::connect(s.vm.platform().url()).unwrap();
     let options = s.vm.options().clone().platform(s.vm.platform());
     drop(s.vm);
+    blackbox::admin::revert_retention_step(&db);
     db.batch(
         "BEGIN;
          DROP TABLE latest_pulls;
@@ -96,7 +223,7 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
         .batch("ALTER TABLE incidents ADD COLUMN area text");
     let before = s.db.statements();
     s.vm = Vm::start(&options);
-    assert_startup(&s.vm, &[28]);
+    assert_startup(&s.vm, &[28, 29, 30, 31, 32]);
     assert_eq!(
         db.value(
             "SELECT (SELECT count(*) FROM latest_pulls) + (SELECT count(*) FROM pulled_structures)"
@@ -130,9 +257,9 @@ fn upgrading_step_27_preserves_versions_until_new_pulls_supply_evidence() {
         report(&s.admin(), ADMIN),
         page(json!([finding("shop", &built, &current, &changes)]))
     );
-    assert_eq!(
-        [s.admin().versions("shop"), s.admin().versions("board")],
-        versions
+    assert_historical_versions(
+        &versions,
+        &[s.admin().versions("shop"), s.admin().versions("board")],
     );
     for app in ["shop", "board"] {
         assert_eq!(
@@ -371,6 +498,27 @@ fn silently_skipping_allowed_is_a_failed_completion() {
 #[test]
 fn silently_skipping_both_completions_reports_an_unwritten_entry() {
     check_failed_publication(&Fault::SkipBoth);
+}
+
+#[test]
+fn a_deleted_application_leaves_the_drift_report_until_restored() {
+    let s = Scenario::ready();
+    publish(&s, "shop", &observe(&s, RESOURCE), 1);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN area text");
+    observe(&s, RESOURCE);
+    let before = report(&s.admin(), ADMIN);
+    assert_eq!(before["entries"][0]["application"], "shop");
+    let owner = s.vm.api_as(&alice());
+    owner
+        .post("/v1/applications/shop/delete", &json!({"confirm":"shop"}))
+        .expect_status(200);
+    assert_api_error(&owner.get(SHOP), 404, "not-found");
+    assert_eq!(report(&s.admin(), ADMIN), page(json!([])));
+    s.admin()
+        .post("/v1/admin/applications/shop/restore", &json!({}))
+        .expect_status(200);
+    assert_eq!(report(&s.admin(), ADMIN), before);
 }
 
 #[test]
@@ -646,7 +794,7 @@ fn a_deploy_pull_updates_other_applications_and_preserves_each_builds_baseline()
     commit_all(&project.dir, "initial structure");
     s.db.superuser()
         .batch("ALTER TABLE incidents ADD COLUMN region text");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     let middle = &deployed.structures[RESOURCE];
     assert_ne!(*middle, built);
     let added = change("incidents", Some("region"), "added");
@@ -697,7 +845,9 @@ fn pages_continue_inside_one_application_and_skip_equal_fingerprints() {
     }
     let owner = s.vm.api_as(&alice());
     owner.create_application("shop").expect_status(201);
-    owner.send_version("shop", &body).expect_status(201);
+    owner
+        .send_version_verified("shop", &body)
+        .expect_status(201);
     s.db.superuser()
         .batch("ALTER TABLE incidents ADD COLUMN region text");
     for name in &names {
@@ -783,4 +933,137 @@ fn the_summary_counts_all_changes_even_when_only_fifty_fit() {
     expected["breaking"] = json!(true);
     expected["more"] = json!(6);
     assert_eq!(actual, page(json!([expected])));
+}
+
+fn proxy_scenario() -> (DbProxy, Scenario) {
+    let target = format!("{}:{}", shared().host(), shared().port())
+        .parse()
+        .unwrap();
+    let proxy = DbProxy::start(target);
+    let platform = Platform::on_address(shared(), Platform::fresh().name(), proxy.address());
+    let scenario = Scenario::start_with(&VmOptions::new().platform(&platform));
+    (proxy, scenario)
+}
+
+fn add_rita(api: &Api<'_>) {
+    api.change_contributors("shop", &json!({"add":[{"user":rita().id}]}))
+        .expect_status(200);
+}
+
+fn retire_shop(vm: &Vm, sql: &Sql) {
+    vm.api_as(&alice())
+        .post("/v1/applications/shop/delete", &json!({"confirm":"shop"}))
+        .expect_status(200);
+    assert_eq!(
+        sql.batch(
+            "UPDATE applications SET expires_at = now() - interval '1 day'
+              WHERE name='shop' AND expires_at > now() RETURNING 1"
+        )
+        .len(),
+        1
+    );
+    wait::until(
+        "release of shop",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        || sql.value("SELECT 1 WHERE NOT EXISTS (SELECT FROM applications WHERE name='shop')"),
+    );
+}
+
+#[test]
+fn a_named_drift_report_does_not_switch_to_a_same_name_replacement() {
+    let (proxy, s) = proxy_scenario();
+    s.register(RESOURCE);
+    s.grant(RESOURCE, READERS, "structure");
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    let owner = s.vm.api_as(&alice());
+    add_rita(&owner);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN old_only text");
+    let _old_current = observe(&s, RESOURCE);
+    let request = s.vm.api_as(&rita().in_groups(&[READERS])).request(SHOP);
+    proxy.arm("latest_pulls p");
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        wait::until(
+            "drift query waits before Postgres",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || (proxy.held() > 0).then_some(()),
+        );
+        let platform = blackbox::admin::platform_sql(&s.vm);
+        retire_shop(&s.vm, &platform);
+        s.db.superuser()
+            .batch("ALTER TABLE incidents ADD COLUMN replacement_only text");
+        let replacement_built = observe(&s, RESOURCE);
+        publish(&s, "shop", &replacement_built, 1);
+        add_rita(&owner);
+        s.db.superuser()
+            .batch("ALTER TABLE incidents ADD COLUMN newest_only text");
+        let replacement_current = observe(&s, RESOURCE);
+        proxy.release();
+        let answer = pending.join().unwrap();
+        assert_api_error(&answer, 404, "not-found");
+        let expected = page(json!([finding(
+            "shop",
+            &replacement_built,
+            &replacement_current,
+            &[change("incidents", Some("newest_only"), "added")]
+        )]));
+        assert_eq!(
+            report(&s.vm.api_as(&rita().in_groups(&[READERS])), SHOP),
+            expected
+        );
+        assert_eq!(report(&s.admin(), ADMIN), expected);
+        assert_eq!(report(&s.admin(), SHOP), expected);
+    });
+}
+
+#[test]
+fn a_named_drift_report_rechecks_permission_on_the_same_application() {
+    let (proxy, s) = proxy_scenario();
+    s.register(RESOURCE);
+    s.grant(RESOURCE, READERS, "structure");
+    let built = observe(&s, RESOURCE);
+    publish(&s, "shop", &built, 1);
+    let owner = s.vm.api_as(&alice());
+    add_rita(&owner);
+    s.db.superuser()
+        .batch("ALTER TABLE incidents ADD COLUMN revoked_only text");
+    let current = observe(&s, RESOURCE);
+    let request = s.vm.api_as(&rita().in_groups(&[READERS])).request(SHOP);
+    proxy.arm("latest_pulls p");
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| request.send());
+        wait::until(
+            "drift query waits before Postgres",
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || (proxy.held() > 0).then_some(()),
+        );
+        owner
+            .change_contributors("shop", &json!({"remove":[{"user":rita().id}]}))
+            .expect_status(200);
+        proxy.release();
+        let answer = pending.join().unwrap();
+        assert_api_error(&answer, 403, "not-a-contributor");
+        let reader = rita().in_groups(&[READERS]);
+        let api = s.vm.api_as(&reader);
+        assert_api_error(
+            &api.get(&format!("{SHOP}?after=bad")),
+            403,
+            "not-a-contributor",
+        );
+        add_rita(&owner);
+        assert_eq!(
+            report(&api, SHOP),
+            page(json!([finding(
+                "shop",
+                &built,
+                &current,
+                &[change("incidents", Some("revoked_only"), "added")]
+            )]))
+        );
+    });
 }

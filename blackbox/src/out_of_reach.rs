@@ -51,14 +51,14 @@ pub fn version_request(
     migrations: &[Migration],
     timeout: Duration,
 ) -> Request {
-    own.api()
-        .request(&format!("/v1/applications/{application}/versions"))
+    let api = own.api();
+    let body = api.verified_version_body(
+        application,
+        &version_body_with_migrations(&fixture_bundle(FIXTURE), &[], migrations),
+    );
+    api.request(&format!("/v1/applications/{application}/versions"))
         .method("POST")
-        .json(&version_body_with_migrations(
-            &fixture_bundle(FIXTURE),
-            &[],
-            migrations,
-        ))
+        .json(&body)
         .timeout(timeout)
 }
 

@@ -57,7 +57,7 @@ fn check_request_and_the_api_say_the_same_reason_message_and_error() {
     let built = build(&project.dir).unwrap_or_else(|e| panic!("{e}"));
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application(NAME).expect_status(201);
-    let answer = api.send_version(NAME, &version_body(&built.bundle));
+    let answer = api.send_version_verified(NAME, &version_body(&built.bundle));
     let refused = assert_refused(&answer, "load-threw");
 
     for (what, other) in [("vibe request", &requested), ("the API", &refused)] {

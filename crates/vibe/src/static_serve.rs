@@ -51,12 +51,21 @@ pub(crate) struct Streaming {
 pub(crate) fn body(
     registry: Arc<Registry>,
     application: ApplicationName,
+    application_id: i64,
     file: File,
     span: Span,
 ) -> Streaming {
     let (chunks, queue) = mpsc::channel(QUEUED_CHUNKS);
     let task = OwnedTask::spawn(async move {
-        let said = read_pieces(&registry, &application, &file, span, &chunks).await;
+        let said = read_pieces(
+            &registry,
+            &application,
+            application_id,
+            &file,
+            span,
+            &chunks,
+        )
+        .await;
         // A receiver that is gone has nothing more to be told.
         let _sent = chunks.send(said).await;
     });
@@ -71,6 +80,7 @@ pub(crate) fn body(
 async fn read_pieces(
     registry: &Registry,
     application: &ApplicationName,
+    application_id: i64,
     file: &File,
     span: Span,
     chunks: &mpsc::Sender<BodyMessage>,
@@ -85,7 +95,7 @@ async fn read_pieces(
             return BodyMessage::Failure(UNREADABLE.to_owned());
         };
         let piece = match registry
-            .static_piece(application, &file.digest, number)
+            .static_piece(application, application_id, &file.digest, number)
             .await
         {
             Ok(Some(piece)) => piece,

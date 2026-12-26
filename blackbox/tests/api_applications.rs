@@ -19,6 +19,11 @@ const RESERVED: [&str; 6] = ["api", "auth", "dashboard", "git", "admin", "www"];
 /// Fails unless `application` is the record of a fresh Application `name`
 /// created by `creator`.
 fn assert_new_application(application: &Value, name: &str, creator: &str) {
+    assert!(
+        application["application_id"]
+            .as_i64()
+            .is_some_and(|id| id > 0)
+    );
     assert_eq!(application["name"], name, "name in {application}");
     assert_eq!(
         application["address"],

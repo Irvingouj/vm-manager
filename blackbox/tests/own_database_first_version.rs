@@ -106,12 +106,14 @@ fn a_first_version_without_migrations_also_creates_the_own_database() {
     let own = Own::start();
     // The field left out, and an empty list.
     own.create("bare");
-    let sent = own.api().send_bundle("bare", &fixture_bundle(FIXTURE));
+    let sent = own
+        .api()
+        .send_bundle_verified("bare", &fixture_bundle(FIXTURE));
     sent.expect_status(201);
     own.create("empty");
     let sent = own
         .api()
-        .send_version("empty", &version_body_with_raw_migrations(&json!([])));
+        .send_version_verified("empty", &version_body_with_raw_migrations(&json!([])));
     sent.expect_status(201);
     for name in ["bare", "empty"] {
         let db = own.own_database(name);
@@ -354,7 +356,7 @@ fn the_version_record_lists_its_migrations_with_their_sha256() {
     own.create("bare");
     let bare = own
         .api()
-        .send_bundle("bare", &fixture_bundle(FIXTURE))
+        .send_bundle_verified("bare", &fixture_bundle(FIXTURE))
         .expect_status(201)
         .json();
     assert_eq!(

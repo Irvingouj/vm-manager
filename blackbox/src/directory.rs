@@ -1116,10 +1116,8 @@ pub fn deploy(at: &Installation, admin: &str, name: &str, file: &str, declared: 
     let post = |target: &str, body: &Value| crate::sessions::post_as_tool(at, admin, target, body);
     let made = post("/v1/applications", &json!({ "name": name }));
     assert_eq!(made.status, 201, "making {name}\n{}", made.describe());
-    let sent = post(
-        &format!("/v1/applications/{name}/versions"),
-        &crate::api::version_body_declaring(&crate::vm::fixture_bundle(file), declared),
-    );
+    let body = crate::api::version_body_declaring(&crate::vm::fixture_bundle(file), declared);
+    let sent = crate::sessions::send_tool_version_verified(at, admin, name, &body);
     assert_eq!(
         sent.status,
         201,

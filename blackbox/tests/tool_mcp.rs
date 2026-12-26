@@ -11,14 +11,16 @@ use blackbox::dev::{assert_nothing_left, free_port};
 use blackbox::generate::{Generated, generate};
 use blackbox::local::{Local, OUTSIDER, Requested, local_project, port_open, postmaster_of};
 use blackbox::mcp::{Client, LATEST, MARKER, command_json};
-use blackbox::people::{bea, nora, rita};
+use blackbox::people::{administrator, bea, nora, rita};
 use blackbox::project::{
     KillOnDrop, NOTES_SCHEMA_TS, check, help_commands, pids_in, sql_files, stand_ins,
     still_running_after,
 };
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::structure::{STOCK, Stock, assert_no_grant_message, pull_into, pull_project};
-use blackbox::tool::{Machine, Run, TOOL_TIMEOUT, refs, sign_in_args, signed_in_as, windows_in};
+use blackbox::tool::{
+    Machine, Run, TOOL_TIMEOUT, assert_delete_help, refs, sign_in_args, signed_in_as, windows_in,
+};
 use blackbox::vm::vm;
 use blackbox::wait;
 use serde_json::{Value, json};
@@ -87,12 +89,78 @@ fn discovery_matches_every_builder_command_and_only_those_commands() {
         "vibe_jobs_list",
         "vibe_contributors_add",
         "vibe_go_back",
+        "vibe_clone",
+        "vibe_push",
+        "vibe_pushes",
     ] {
         assert!(expected.contains(name));
     }
     assert!(names.contains("vibe_drift"));
+    assert!(names.contains("vibe_delete"));
+    assert!(!names.contains("vibe_admin_restore"));
     assert!(!names.contains("vibe_admin_drift"));
     assert_eq!(names, expected);
+    client.finish();
+}
+
+#[test]
+fn deletion_needs_fresh_confirmation_and_restore_is_unavailable_even_to_an_administrator() {
+    let vm = blackbox::admin::start();
+    // The same person is both Contributor and Platform administrator.
+    let admin = administrator();
+    let owner = vm.api_as(&admin);
+    let name = "agent-board";
+    owner.create_with_bundle(name, &blackbox::api::marked_bundle("original"));
+    let machine = signed_in_as(&vm, &admin);
+    let mut client = Client::ready(&machine);
+    client.secret = Some(machine.kept_credential(&vm));
+    let listed = client.rpc("tools/list", &json!({}));
+    let delete_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "vibe_delete")
+        .expect("vibe_delete is listed");
+    let description = delete_tool["description"].as_str().unwrap();
+    assert_delete_help(description);
+    let assert_live = || {
+        blackbox::api::assert_served_by(&vm, &vm.get_as(&bea(), name, "/"), name, "original", 1);
+    };
+    for args in [&[name][..], &[name, "--confirm", "another-board"]] {
+        let refused = client.refused("vibe_delete", args);
+        assert_eq!(refused["error"]["reason"], "confirmation-required");
+        assert_live();
+    }
+    let confirmed = [name, "--confirm", name];
+    let deleted = client.ok("vibe_delete", &confirmed);
+    assert_eq!(deleted["application"], name);
+    let deadline = deleted["expires_at"].as_str().unwrap();
+    assert!(blackbox::api::parse_rfc3339(deadline).is_some());
+    vm.get_as(&bea(), name, "/").expect_status(404);
+    let repeated = client.refused("vibe_delete", &confirmed);
+    assert_eq!(repeated["error"]["reason"], "not-found");
+    let restore = client.rpc(
+        "tools/call",
+        &json!({"name":"vibe_admin_restore","arguments":{"args":[name]}}),
+    );
+    assert_eq!(restore["error"]["code"], -32602, "{restore}");
+    vm.get_as(&bea(), name, "/").expect_status(404);
+    let sql = blackbox::admin::platform_sql(&vm);
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT expires_at = {}::timestamptz FROM applications WHERE name='agent-board'",
+            blackbox::own_database::literal(deadline)
+        ))
+        .as_deref(),
+        Some("t")
+    );
+    owner
+        .post("/v1/admin/applications/agent-board/restore", &json!({}))
+        .expect_status(200);
+    assert_live();
+    let unconfirmed = client.refused("vibe_delete", &[name]);
+    assert_eq!(unconfirmed["error"]["reason"], "confirmation-required");
+    assert_live();
     client.finish();
 }
 
@@ -387,7 +455,16 @@ fn a_real_migration_timeout_preserves_the_serving_version_and_the_mcp_session() 
     commit_all(&project.dir, "Exceed the shared migration limit");
     let mut client = Client::ready(&machine);
     client.secret = Some(machine.kept_credential(&vm));
-    let result = client.refused("vibe_deploy", &["--project", project.dir.to_str().unwrap()]);
+    let result = client.refused(
+        "vibe_deploy",
+        &[
+            "--project",
+            project.dir.to_str().unwrap(),
+            "--allow-source-upload",
+            "--confirm-source",
+            &deploy::source_target(&machine, &project.dir, None, &[]),
+        ],
+    );
     let error = &result["error"];
     assert_eq!(error["reason"], "migration-timed-out", "{result}");
     assert!(
@@ -423,10 +500,64 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
     let project = notes_project(&machine, "mcp-notes", name);
     let dir = project.dir.to_str().unwrap();
     let args = ["--project", dir];
-    let first = Deployed::of(&successful_output(&client.ok("vibe_deploy", &args)));
+    let consent = "source-upload-confirmation-required";
+    let ask = |client: &mut Client, command: &str, args: &[&str]| {
+        let reply = client.refused(command, args);
+        assert_eq!(reply["error"]["reason"], consent);
+        let approval = reply["error"]["confirmation"].as_str().unwrap();
+        assert!(!approval.is_empty());
+        approval.to_owned()
+    };
+    let create = ask(&mut client, "vibe_deploy", &args);
+    assert!(create.starts_with("create-"));
+    assert_eq!(
+        ask(
+            &mut client,
+            "vibe_deploy",
+            &["--project", dir, "--allow-source-upload"]
+        ),
+        create
+    );
+    assert_eq!(
+        ask(
+            &mut client,
+            "vibe_deploy",
+            &["--project", dir, "--confirm-source", &create]
+        ),
+        create
+    );
+    let upload = [
+        "--project",
+        dir,
+        "--allow-source-upload",
+        "--confirm-source",
+        &create,
+    ];
+    assert_eq!(
+        vm.api_as(&blackbox::people::dana())
+            .get_application(name)
+            .status,
+        404
+    );
+    let first = Deployed::of(&successful_output(&client.ok("vibe_deploy", &upload)));
     assert_eq!(first.application, name);
     assert_eq!(first.version, 1);
     assert_eq!(first.git_commit, deploy::head(&project.dir));
+    let history = client.ok("vibe_pushes", &[name]);
+    assert_eq!(history["pushes"][0]["git_commit"], first.git_commit);
+    let existing = ask(&mut client, "vibe_deploy", &upload);
+    assert!(!existing.starts_with("create-"));
+    let push = ask(&mut client, "vibe_push", &[name, "--project", dir]);
+    for extra in [
+        &["--allow-source-upload"][..],
+        &["--confirm-source", &push],
+        &deploy::source_flags(&create),
+    ] {
+        let mut flags = vec![name, "--project", dir];
+        flags.extend_from_slice(extra);
+        assert_eq!(ask(&mut client, "vibe_push", &flags), push);
+    }
+    assert_eq!(client.ok("vibe_pushes", &[name]), history);
     assert_eq!(versions_of(&vm, name), (1, json!(1)));
     assert_eq!(
         client.ok("vibe_logs", &[name]),
@@ -450,13 +581,41 @@ fn deploy_publishes_a_version_and_generation_consent_does_not_carry_over() {
     let stopped = deploy::deploy(&machine, &project.dir, &[]);
     stopped.json_error(3, "data-loss");
     assert_eq!(client.refused("vibe_deploy", &args), stopped.json());
+    assert_eq!(client.refused("vibe_deploy", &upload), stopped.json());
+    let current = ask(&mut client, "vibe_deploy", &confirmed);
+    assert_ne!(current, existing);
+    let mut stale = confirmed.to_vec();
+    stale.extend(deploy::source_flags(&existing));
+    assert_eq!(ask(&mut client, "vibe_deploy", &stale), current);
+    let mut stale_push = vec![name, "--project", dir];
+    stale_push.extend(deploy::source_flags(&push));
+    assert_ne!(ask(&mut client, "vibe_push", &stale_push), push);
+    assert_eq!(client.ok("vibe_pushes", &[name]), history);
     assert_eq!(versions_of(&vm, name), (1, json!(1)));
     assert_eq!(
         deploy::own(&vm, name).column("SELECT title FROM notes WHERE id = 1"),
         ["kept title"]
     );
-    let second = Deployed::of(&successful_output(&client.ok("vibe_deploy", &confirmed)));
+    let both = [
+        "--project",
+        dir,
+        "--allow-data-loss",
+        "--allow-source-upload",
+        "--confirm-source",
+        &current,
+    ];
+    let second = Deployed::of(&successful_output(&client.ok("vibe_deploy", &both)));
     assert_eq!(second.version, 2);
+    assert_eq!(versions_of(&vm, name), (2, json!(2)));
+    let next = commit_all(&project.dir, "Push without deploying");
+    let approval = ask(&mut client, "vibe_push", &[name, "--project", dir]);
+    let mut push = vec![name, "--project", dir];
+    push.extend(deploy::source_flags(&approval));
+    assert_eq!(client.ok("vibe_push", &push)["git_commit"], next);
+    assert_eq!(
+        client.ok("vibe_pushes", &[name])["pushes"][0]["git_commit"],
+        next
+    );
     assert_eq!(versions_of(&vm, name), (2, json!(2)));
     client.finish();
 }

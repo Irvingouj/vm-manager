@@ -24,6 +24,7 @@ use crate::deploy::{commit_all, init_repository};
 use crate::http::Response;
 use crate::project::checked_project;
 use crate::sdk::TempProject;
+use crate::sql::Sql;
 use crate::vm::Vm;
 
 /// The name of the Application most tests of static files make.
@@ -220,6 +221,21 @@ pub fn missing_of(api: &Api<'_>, application: &str, files: &[File]) -> Vec<Strin
         .collect()
 }
 
+/// More than one cleanup batch: 300 completed files and 150 staged pieces.
+pub fn seed_many_static(sql: &Sql, application: &str, by: &str) {
+    let application = crate::admin::literal(application);
+    let by = crate::admin::literal(by);
+    sql.batch(&format!(
+        "INSERT INTO static_files (application_name, sha256, size, sent_by)
+           SELECT {application}, lpad(to_hex(n), 64, '0'), 1, {by}
+             FROM generate_series(1, 300) n;
+         INSERT INTO static_file_pieces (application_name, sha256, upload, piece, bytes)
+           SELECT {application}, lpad(to_hex(n), 64, '0'),
+                  CASE WHEN n <= 300 THEN 0 ELSE 7 END, 0, decode('6b', 'hex')
+             FROM generate_series(1, 450) n"
+    ));
+}
+
 /// The body of a Version: `bundle`, no Resource, [`SOME_GIT_COMMIT`] and
 /// this `static` member.
 pub fn version_with(bundle: &str, static_member: &Value) -> Value {
@@ -254,7 +270,7 @@ pub fn send_site(
             sent.describe()
         );
     }
-    api.send_version(
+    api.send_version_verified(
         application,
         &version_with(&marked_bundle(marker), &static_member(not_found, files)),
     )

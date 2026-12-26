@@ -29,6 +29,10 @@ sql_words!(
 /// One snapshot of all three namespaces, shared by the requests of a Version.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Declared {
+    /// Bound by the registry when these declarations become executable.
+    /// Unbound loads and scripted test subjects have no installed identity.
+    pub(crate) application_id: Option<i64>,
+    pub(crate) private_by_id: bool,
     pub resources: BTreeMap<String, Declaration>,
     pub(crate) secrets: Names<SecretName>,
     pub(crate) jobs: Names<JobName>,

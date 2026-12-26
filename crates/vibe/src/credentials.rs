@@ -6,7 +6,7 @@
 //!
 //! [`Vault`] holds keys derived from the installation's key, one for each use
 //! (crate::credentials::seal). The vault holds [`Use::ResourceConnection`],
-//! [`Use::OwnDatabasePassword`] and the private Application Secret key.
+//! [`Use::OwnDatabasePassword`] and private keys for Application Secrets.
 //! A connection, a password and the key have no `Display`. Their `Debug`
 //! shows `<hidden>` or nothing.
 //!

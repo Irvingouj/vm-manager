@@ -172,7 +172,7 @@ fn vm_admin_applications_says_each_declared_resources_kind_with_its_level() {
     s.register_postgres("devops");
     let api = s.vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
-    let sent = api.send_version(
+    let sent = api.send_version_verified(
         "board",
         &blackbox::storage::version_body_with_kinds(
             &blackbox::vm::fixture_bundle("honest.js"),

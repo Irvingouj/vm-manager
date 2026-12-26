@@ -251,6 +251,18 @@ Options:
   -h, --help  Print help
 ```
 
+### `vibe retention`
+
+```text
+The retention period for future deletions: 30 days by default, and who set the period now
+
+Usage: vibe retention [OPTIONS]
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
 
 ## Running it on your computer
 
@@ -354,7 +366,81 @@ Options:
 ```
 
 
+## Hosted Git
+
+### `vibe clone`
+
+```text
+Check out an Application's hosted Git history in a new directory
+
+Usage: vibe clone [OPTIONS] <APPLICATION> <DIRECTORY>
+
+Arguments:
+  <APPLICATION>
+  <DIRECTORY>
+
+Options:
+      --commit <COMMIT>  Retrieve a previous pushed commit by its full SHA-1
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
+```
+
+### `vibe source-target`
+
+```text
+Preview the hosted Git destination and confirmation. Ask the Builder before each upload
+
+Usage: vibe source-target [OPTIONS]
+
+Options:
+      --project <PROJECT>
+      --application <APPLICATION>  Preview a push from a plain Git repository without reading a Manifest
+      --json                       Print exactly one JSON object on standard output
+  -h, --help                       Print help
+```
+
+### `vibe push`
+
+```text
+Publish committed HEAD for Contributors without deploying
+
+Usage: vibe push [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>
+
+Options:
+      --project <PROJECT>
+
+      --allow-source-upload
+          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the hosted Git repository
+      --confirm-source <CONFIRM_SOURCE>
+          Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval
+      --json
+          Print exactly one JSON object on standard output
+  -h, --help
+          Print help
+```
+
+### `vibe pushes`
+
+```text
+List the latest 50 signed-in pushes, newest first
+
+Usage: vibe pushes [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+
 ## Deploying
+
+Before each `vibe deploy` or `vibe push`, run `vibe source-target --json` (add `--application <name>` for a plain Git repository). Show the Builder the installation, User, Application, commit and the built-in Git destination. Ask for approval to upload the entire reachable Git history of the project repository (the project must be its working-tree root; a project inside a larger repository is refused), including deleted files and history beyond the project commit. All Contributors can read hosted source; built-in Git is the only destination and Git remotes that employees use independently are outside the platform. Only after approval pass both `--allow-source-upload --confirm-source <confirmation>` for this invocation. A `create-` confirmation authorizes creation only. Ask separately for `--allow-data-loss`. A push can survive a failed deployment. After a lost reply, check `vibe pushes <name>`, the hosted Git ref and `vibe versions <name>` before asking again. A new command may record another push.
 
 ### `vibe deploy`
 
@@ -364,12 +450,22 @@ Deploy the project: build it on this machine from its last commit, check it, and
 Usage: vibe deploy [OPTIONS]
 
 Options:
-      --project <PROJECT>  The project to deploy; without it, the current directory
-      --allow-data-loss    Deploy although a migration this Version adds destroys data while the Application already has a Version. Only when the Builder has clearly said that this data may be lost
-      --build-static       Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
-      --timeout <TIMEOUT>  The longest the deploy may take on this machine, in seconds (1 to 3600; 300 without it). Sending the Version has its own end
-      --json               Print exactly one JSON object on standard output
-  -h, --help               Print help
+      --allow-source-upload
+          Only after asking the Builder to approve this upload of the whole repository history, including deleted files, to the hosted Git repository
+      --confirm-source <CONFIRM_SOURCE>
+          Required with --allow-source-upload. Use the confirmation from vibe source-target only after Builder approval
+      --project <PROJECT>
+          The project to deploy; without it, the current directory
+      --allow-data-loss
+          Deploy although a migration this Version adds destroys data while the Application already has a Version. Only when the Builder has clearly said that this data may be lost
+      --build-static
+          Run the trusted commit's npm build locally and deploy its fresh public/ files. Commit package.json, package-lock.json and browser/ sources. Ignore /public/ in .gitignore and untrack previous output with git rm -r --cached public
+      --timeout <TIMEOUT>
+          Limit preparation to 1–3600 seconds (default: 300). Creating the Application, publishing Source, sending static files and sending the Version each have their own limits
+      --json
+          Print exactly one JSON object on standard output
+  -h, --help
+          Print help
 ```
 
 ### `vibe versions`
@@ -445,6 +541,32 @@ Options:
       --follow             Go on printing new entries as they are made, until interrupted
       --json               Print exactly one JSON object on standard output
   -h, --help               Print help
+```
+
+### `vibe delete`
+
+```text
+Delete an Application. Ask the Builder first.
+
+For every invocation, ask the Builder first and get explicit agreement for that deletion before repeating the exact name with --confirm. Serving stops immediately and the Application disappears from lists.
+
+Only a Platform administrator can restore it with vibe admin restore <application> within the 30-day retention period; the period is 30 days by default, and a Platform administrator can set another period for future deletions. Restoration is unavailable through MCP. When the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and the local hosted Git repository and its push records. Employees' own Git remotes are outside the platform and untouched. Backups may still contain copies made before removal.
+
+Usage: vibe delete [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>
+          The Application whose name the Builder must confirm
+
+Options:
+      --confirm <APPLICATION>
+          Repeat the exact Application name after asking the Builder on this invocation
+
+      --json
+          Print exactly one JSON object on standard output
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 
@@ -736,12 +858,12 @@ Options:
 
       --tool-credential-lifetime <TOOL_CREDENTIAL_LIFETIME>
           How long a tool credential lives from its sign-in, in seconds
-          
+
           [default: 2592000]
 
       --public-scheme <PUBLIC_SCHEME>
           How a browser reaches the installation: https (the default) or http
-          
+
           [default: https]
           [possible values: https, http]
 
@@ -750,12 +872,12 @@ Options:
 
       --session-renewal <SESSION_RENEWAL>
           How long the Groups read at sign-in are used before the identity provider is asked again, in seconds
-          
+
           [default: 600]
 
       --session-lifetime <SESSION_LIFETIME>
           How long a session lives from its sign-in, in seconds
-          
+
           [default: 43200]
 
       --storage-root <STORAGE_ROOT>
@@ -814,10 +936,12 @@ Commands:
   drift             Report shared database drift for all serving Versions, including disabled Applications
   disable           Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
   enable            Enable a disabled Application: it is served again by the Version that serves now
+  restore           Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions. After the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and hosted Git repository push records; external Git repositories are untouched
   operation-log     Read the Operation log, newest page first, filtered
   outbound          Allow Applications to call a host, or stop allowing it: add, remove
   secret            Set or remove an Application Secret for one HTTPS destination
   limits            Set a limit of every request, or put it back to its default: set, reset
+  retention         Set the retention period for future deletions, or put it back to its default: set, reset
   resources         Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
   resource          Register a Resource, replace its logins, or change its description, owner and contact
   grant             Give a person, a Group or everyone signed in access to a Resource, or change its level
@@ -1014,6 +1138,21 @@ Options:
   -h, --help  Print help
 ```
 
+### `vibe admin restore`
+
+```text
+Restore a deleted Application within its retention period: 30 days by default, and a Platform administrator can set another period for future deletions. After the retention period ends, cleanup permanently removes the own database, Application private Storage, Secrets, Jobs and their history, Application Logs, Change history, Versions, static files and staged pieces, permissions, and hosted Git repository push records; external Git repositories are untouched
+
+Usage: vibe admin restore [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>  The Application
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
 ### `vibe admin operation-log`
 
 ```text
@@ -1178,6 +1317,49 @@ Options:
   -h, --help  Print help
 ```
 
+### `vibe admin retention`
+
+```text
+Set the retention period for future deletions, or put it back to its default: set, reset
+
+Usage: vibe admin retention <COMMAND>
+
+Commands:
+  set    Set the retention period, in whole days from 1 to 365, for future deletions
+  reset  Put the retention period back to its default, 30 days, for future deletions
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe admin retention set`
+
+```text
+Set the retention period, in whole days from 1 to 365, for future deletions
+
+Usage: vibe admin retention set [OPTIONS] <DAYS>
+
+Arguments:
+  <DAYS>  The whole number of days, from 1 to 365
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin retention reset`
+
+```text
+Put the retention period back to its default, 30 days, for future deletions
+
+Usage: vibe admin retention reset [OPTIONS]
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
 ### `vibe admin resources`
 
 ```text
@@ -1222,7 +1404,7 @@ Register a Resource, its logins checked first. A database's passwords come from 
 Usage: vibe admin resource register [OPTIONS] --kind <KIND> --description <DESCRIPTION> --owner <OWNER> --contact <CONTACT> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --kind <KIND>                      postgres or storage
@@ -1250,7 +1432,7 @@ Replace a Resource's logins: each member optional, `--no-write` and `--no-struct
 Usage: vibe admin resource logins [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --host <HOST>                      The new host (an address change connects every login)
@@ -1275,7 +1457,7 @@ Change a Resource's description, owner or contact
 Usage: vibe admin resource edit [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --description <DESCRIPTION>  The new description
@@ -1293,7 +1475,7 @@ Change a Storage Resource's directory: files are not moved, and the old director
 Usage: vibe admin resource location [OPTIONS] --directory <DIRECTORY> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --directory <DIRECTORY>  The new directory, beneath the storage root
@@ -1309,7 +1491,7 @@ Remove a Resource, with its Grants: `--yes` is needed
 Usage: vibe admin resource remove [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --yes...  Remove it: without this, nothing is asked
@@ -1325,7 +1507,7 @@ Give a person, a Group or everyone signed in access to a Resource, or change its
 Usage: vibe admin grant [OPTIONS] --access <ACCESS> <--group <GROUP>|--platform-group <NAME>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
-  <RESOURCE>  
+  <RESOURCE>
 
 Options:
       --group <GROUP>          A Group, exactly as the company's directory names it
@@ -1346,7 +1528,7 @@ Take a person's, a Group's or everyone's access to a Resource away
 Usage: vibe admin revoke [OPTIONS] <--group <GROUP>|--platform-group <NAME>|--user <ID>|--email <ADDRESS>|--everyone> <RESOURCE>
 
 Arguments:
-  <RESOURCE>  
+  <RESOURCE>
 
 Options:
       --group <GROUP>          A Group, exactly as the company's directory names it
@@ -1419,7 +1601,7 @@ A Group of the platform: its description, its members, and every entry that name
 Usage: vibe admin group show [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --json  Print exactly one JSON object on standard output
@@ -1434,7 +1616,7 @@ Change a Group of the platform's description
 Usage: vibe admin group describe [OPTIONS] --description <DESCRIPTION> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --description <DESCRIPTION>  What it is for: at most 1,024 bytes; empty for none
@@ -1466,7 +1648,7 @@ Remove a Group of the platform, and with it every Grant, sharing, Contributors' 
 Usage: vibe admin group remove [OPTIONS] <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --yes...  Remove it: without this, nothing is asked
@@ -1482,7 +1664,7 @@ Add people to the Group
 Usage: vibe admin group members add [OPTIONS] <--user <ID>|--email <ADDRESS>> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --user <ID>        A person, by their user id (vibe whoami shows it)
@@ -1499,7 +1681,7 @@ Take people out of the Group
 Usage: vibe admin group members remove [OPTIONS] <--user <ID>|--email <ADDRESS>> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
       --user <ID>        A person, by their user id (vibe whoami shows it)
@@ -1528,40 +1710,46 @@ Options:
 Usage: vibe [COMMAND]
 
 Commands:
-  serve         Serve Applications, each on <name>.<domain>, and the platform's API on api.<domain>. The platform database is named by VIBE_DATABASE_URL, the installation's key is VIBE_SECRET_KEY
-  setup         Print the setup credential, good for 24 hours for connecting OIDC once (vibe admin connect-oidc). The platform database is named by VIBE_DATABASE_URL
-  mcp           Serve the Builder's commands over MCP on standard input and output
-  admin         Commands for Platform administrators: connect OIDC, see and disable Applications, read the Operation log, and keep the outbound hosts, the Resources and their Grants
-  sign-in       Sign the tool in to an installation, and keep its credential in your own configuration folder
-  sign-out      End the tool's credential at the installation and remove it from this machine
-  whoami        Who the tool is signed in as: the User, their Groups, the installation
-  capabilities  Show bundled SDK support, local simulation, installation limits and your Resource access
-  resources     Every registered Resource: its description, your Access level, and whom to ask
-  groups        The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
-  outbound      The hosts Applications may call, as the Platform administrators listed them, and who added each
-  secrets       List an Application's Secret names, destinations and schemes
-  jobs          Run, schedule and manage your own Jobs
-  limits        The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
-  applications  The Applications you contribute to and those shared with you: name, description, address, and which is which
-  show          An Application: its address, serving Version, Contributors and whom it is shared with
-  share         Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)
-  unshare       Stop sharing the Application with people, Groups or everyone
-  contributors  Change who maintains the Application: vibe contributors add|remove
-  pull          Pull a Resource's structure into the project, as a typed Drizzle definition (resources/<name>/schema.ts) and its link (resources/<name>/index.ts)
-  new           Make a new Application with a simple page or a Vite and TypeScript frontend
-  sdk           Manage the project's SDK
-  check         Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
-  generate      Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
-  docs          Browse or search the offline Builder reference bundled with this tool
-  deploy        Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
-  versions      The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
-  drift         Compare the serving Version with the last pull of each shared database
-  go-back       Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
-  logs          What the Application printed and the errors it did not catch, request by request; --follow prints new entries as they come
-  request       Run the project on this machine, beside a private Postgres with an empty stand-in of each pulled Resource, and send it one request as a test User of vibe.dev.json (--as builder, --as outsider, ...)
-  dev           Keep the project running on this machine and serve it to your browser at http://<name>.localhost:7480/, as the test User you choose there; rebuilt when the project changes, until interrupted
-  local         The project's local runs: what they recorded (operation-log, change-history), and reset, which starts the local databases over
-  help          Print this message or the help of the given subcommand(s)
+  serve          Serve Applications, each on <name>.<domain>, and the platform's API on api.<domain>. The platform database is named by VIBE_DATABASE_URL, the installation's key is VIBE_SECRET_KEY
+  setup          Print the setup credential, good for 24 hours for connecting OIDC once (vibe admin connect-oidc). The platform database is named by VIBE_DATABASE_URL
+  mcp            Serve the Builder's commands over MCP on standard input and output
+  admin          Commands for Platform administrators: connect OIDC, see and disable Applications, read the Operation log, and keep the outbound hosts, the Resources and their Grants
+  sign-in        Sign the tool in to an installation, and keep its credential in your own configuration folder
+  sign-out       End the tool's credential at the installation and remove it from this machine
+  whoami         Who the tool is signed in as: the User, their Groups, the installation
+  capabilities   Show bundled SDK support, local simulation, installation limits and your Resource access
+  resources      Every registered Resource: its description, your Access level, and whom to ask
+  groups         The Groups of the platform, by name, with their descriptions: the Groups Platform administrators keep here, which can be named where access is given
+  outbound       The hosts Applications may call, as the Platform administrators listed them, and who added each
+  secrets        List an Application's Secret names, destinations and schemes
+  jobs           Run, schedule and manage your own Jobs
+  limits         The limits of every request here (its time, CPU, memory, calls, response and statements), each with its unit and default, and who set it
+  retention      The retention period for future deletions: 30 days by default, and who set the period now
+  applications   The Applications you contribute to and those shared with you: name, description, address, and which is which
+  show           An Application: its address, serving Version, Contributors and whom it is shared with
+  share          Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)
+  unshare        Stop sharing the Application with people, Groups or everyone
+  contributors   Change who maintains the Application: vibe contributors add|remove
+  pull           Pull a Resource's structure into the project, as a typed Drizzle definition (resources/<name>/schema.ts) and its link (resources/<name>/index.ts)
+  new            Make a new Application with a simple page or a Vite and TypeScript frontend
+  sdk            Manage the project's SDK
+  check          Check whether the project will deploy: its Manifest, its Resources, its migrations, its types and whether it loads, every problem with its fix
+  generate       Generate the next migration from src/db/schema.ts into migrations/, stopping before one that destroys data
+  docs           Browse or search the offline Builder reference bundled with this tool
+  deploy         Deploy the project: build it on this machine from its last commit, check it, and send it as the Application's new Version, which goes live at its address
+  clone          Check out an Application's hosted Git history in a new directory
+  source-target  Preview the hosted Git destination and confirmation. Ask the Builder before each upload
+  push           Publish committed HEAD for Contributors without deploying
+  pushes         List the latest 50 signed-in pushes, newest first
+  versions       The Application's Versions: each one's commit, when and by whom it was deployed, and which one serves
+  drift          Compare the serving Version with the last pull of each shared database
+  delete         Delete an Application. Ask the Builder first
+  go-back        Serve an earlier Version again, at once: the one before the serving Version, or --to <number>. Migrations are not undone
+  logs           What the Application printed and the errors it did not catch, request by request; --follow prints new entries as they come
+  request        Run the project on this machine, beside a private Postgres with an empty stand-in of each pulled Resource, and send it one request as a test User of vibe.dev.json (--as builder, --as outsider, ...)
+  dev            Keep the project running on this machine and serve it to your browser at http://<name>.localhost:7480/, as the test User you choose there; rebuilt when the project changes, until interrupted
+  local          The project's local runs: what they recorded (operation-log, change-history), and reset, which starts the local databases over
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
   -V, --version  Print the version and the execution core, and exit

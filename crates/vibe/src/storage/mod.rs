@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use crate::application_name::ApplicationName;
 use crate::boundary::BodyMessage;
+use crate::platform_db::{DbError, PlatformDatabase, Prepared, Transaction, column};
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 
@@ -607,6 +608,278 @@ pub struct Storage {
     pub open: Arc<Open>,
     pub cursors: cursor::Sealer,
     pub root: Option<Arc<Root>>,
+    pub(crate) private_root: Arc<PrivateRoot>,
+}
+
+/// The number of lower-case hex digits in the installation identity a
+/// private Storage root marker records.
+pub(crate) const PRIVATE_INSTALLATION_HEX: usize = 64;
+
+/// The number of lower-case hex digits in a private Storage binding
+/// identifier.
+pub(crate) const PRIVATE_BINDING_HEX: usize = 32;
+
+fn is_lower_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The installation's durable identity for binding its private Storage
+/// root (ADR 0052): HMAC-SHA256 under the durable storage cursor key, as
+/// 64 lower-case hex digits. It names the installation rather than a
+/// path, device or inode, so a restored copy matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrivateInstallationId(String);
+
+impl PrivateInstallationId {
+    pub(crate) fn of_tag(tag: &[u8]) -> Self {
+        Self(crate::hex::encode(tag))
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        is_lower_hex(text, PRIVATE_INSTALLATION_HEX).then(|| Self(text.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One private Storage root binding's durable identifier (ADR 0052): 32
+/// lower-case hex digits drawn once at the first binding and kept in the
+/// one-row `private_storage_root` table and the root's marker, never a
+/// path, device or inode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrivateBindingId(String);
+
+impl PrivateBindingId {
+    pub(crate) fn fresh() -> Result<Self, crate::random::NoRandomness> {
+        crate::random::hex::<16>().map(Self)
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        is_lower_hex(text, PRIVATE_BINDING_HEX).then(|| Self(text.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The configured private Storage root bound to this installation (ADR
+/// 0052). The one row in `private_storage_root` carries a durable
+/// per-binding identifier, and a portable marker inside the root's
+/// reserved private subtree records both the installation's durable
+/// identity (derived from the storage cursor key) and that binding
+/// identifier explicitly, rather than a path, device or inode, so a
+/// restored copy matches and a missing or substituted root does not.
+/// Binding is lazy: first-binding attempts take one narrow nonblocking
+/// transaction advisory reservation before observing or publishing a
+/// candidate; the holder publishes a missing marker or adopts one valid
+/// for this installation, then records its identifier in the one row.
+/// Once that row exists only a root whose existing marker matches both
+/// values is used, and no marker is newly published.
+pub struct PrivateRoot {
+    database: Arc<PlatformDatabase>,
+    root: Option<Arc<Root>>,
+    files: Arc<Files>,
+    installation: PrivateInstallationId,
+}
+
+impl std::fmt::Debug for PrivateRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateRoot(<hidden>)")
+    }
+}
+
+/// The dedicated transaction advisory lock key reserving a first private
+/// Storage binding: "vmprivbd". It is distinct from every other advisory
+/// lock key in the program, and a bound row needs no reservation.
+const PRIVATE_BINDING_LOCK: i64 = 0x766d_7072_6976_6264;
+
+async fn reserve_first_binding(db: &impl Prepared) -> Result<bool, DbError> {
+    let row = db
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock($1) AS reserved",
+            &[&PRIVATE_BINDING_LOCK],
+        )
+        .await
+        .map_err(DbError::from)?;
+    column(&row, "reserved")
+}
+
+async fn recorded_binding(db: &impl Prepared) -> Result<Option<PrivateBindingId>, DbError> {
+    let Some(row) = db
+        .query_opt("SELECT binding_id FROM private_storage_root LIMIT 1", &[])
+        .await
+        .map_err(DbError::from)?
+    else {
+        return Ok(None);
+    };
+    let text: String = column(&row, "binding_id")?;
+    PrivateBindingId::parse(&text)
+        .map(Some)
+        .ok_or_else(|| DbError::unexpected("a private Storage binding identifier"))
+}
+
+async fn record_binding(
+    db: &impl Prepared,
+    id: &PrivateBindingId,
+) -> Result<Option<PrivateBindingId>, DbError> {
+    let row = db
+        .query_opt(
+            "INSERT INTO private_storage_root (one, binding_id) VALUES (true, $1)
+             ON CONFLICT (one) DO NOTHING RETURNING binding_id",
+            &[&id.as_str()],
+        )
+        .await
+        .map_err(DbError::from)?;
+    if let Some(row) = row {
+        let text: String = column(&row, "binding_id")?;
+        if let Some(parsed) = PrivateBindingId::parse(&text)
+            && parsed == *id
+        {
+            return Ok(Some(parsed));
+        }
+    }
+    recorded_binding(db).await
+}
+
+impl PrivateRoot {
+    pub(crate) fn new(
+        database: Arc<PlatformDatabase>,
+        root: Option<Arc<Root>>,
+        files: Arc<Files>,
+        cursors: &cursor::Sealer,
+    ) -> Self {
+        Self {
+            database,
+            root,
+            files,
+            installation: cursors.private_storage_identity(),
+        }
+    }
+
+    /// The opened and verified private base for one private Storage
+    /// operation, or `None` when the configured root cannot be used now;
+    /// the base's descriptors stay pinned for the whole operation. An
+    /// existing binding row needs no reservation and verifies its marker
+    /// directly. With no row, a transaction takes the narrow nonblocking
+    /// first-binding advisory reservation before any marker or file work:
+    /// if another holder has it, or a missing marker cannot be published,
+    /// or the candidate insert is not confirmed with that same identifier,
+    /// nothing is written and `None` is returned. The pinned base is
+    /// returned only after the confirming transaction commits.
+    pub(crate) async fn ready_for_operation(
+        &self,
+        application: &ApplicationName,
+    ) -> Option<Arc<directory::PrivateBase>> {
+        let root = self.root.as_ref()?;
+        let recorded = self
+            .database
+            .pool()
+            .run(async |client| recorded_binding(client).await)
+            .await
+            .ok()?;
+        if let Some(binding) = recorded {
+            return root
+                .open_bound_base(&self.files, &self.installation, &binding, Some(application))
+                .await;
+        }
+        self.database
+            .pool()
+            .run(async |client| {
+                let transaction = client.transaction().await.map_err(DbError::from)?;
+                if !reserve_first_binding(&transaction).await? {
+                    transaction.rollback().await.map_err(DbError::from)?;
+                    return Ok(None);
+                }
+                if let Some(binding) = recorded_binding(&transaction).await? {
+                    let base = root
+                        .open_bound_base(
+                            &self.files,
+                            &self.installation,
+                            &binding,
+                            Some(application),
+                        )
+                        .await;
+                    transaction.commit().await.map_err(DbError::from)?;
+                    return Ok(base);
+                }
+                let Some(bound) = root
+                    .bind_for_use(&self.files, &self.installation, application)
+                    .await
+                else {
+                    transaction.rollback().await.map_err(DbError::from)?;
+                    return Ok(None);
+                };
+                let recorded = record_binding(&transaction, &bound.binding).await?;
+                if recorded.as_ref() != Some(&bound.binding) {
+                    transaction.rollback().await.map_err(DbError::from)?;
+                    return Ok(None);
+                }
+                transaction.commit().await.map_err(DbError::from)?;
+                Ok(Some(bound.base))
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether expiry cleanup has removed this Application's private
+    /// files from a usable root whose marker matches the recorded
+    /// binding (or first bound a pre-marker usable root). A bound root
+    /// needs no reservation and never releases when missing, unreadable
+    /// or carrying a different marker. With no row and a root, cleanup
+    /// takes the narrow nonblocking first-binding advisory reservation
+    /// before any marker or file work; if another holder has it, cleanup
+    /// changes nothing, keeps the Application claimed and retries. The
+    /// holder re-reads the row, then publishes or adopts a candidate,
+    /// records it while this transaction holds the reservation, and
+    /// leaves removal to the next turn bound to the recorded identifier.
+    /// Only a root whose marker matches that binding removes files or
+    /// releases the name, so a competing binding or a changed root keeps
+    /// the Application claimed. An installation with no binding and no
+    /// usable root may proceed.
+    pub(crate) async fn remove_for_expiry(
+        &self,
+        transaction: &Transaction<'_>,
+        application: &ApplicationName,
+        id: i64,
+    ) -> Result<bool, DbError> {
+        let recorded = recorded_binding(transaction).await?;
+        let Some(root) = self.root.as_ref() else {
+            return Ok(recorded.is_none());
+        };
+        if let Some(binding) = recorded {
+            return Ok(root
+                .remove_bound_private(&self.files, &self.installation, &binding, application, id)
+                .await);
+        }
+        if !reserve_first_binding(transaction).await? {
+            return Ok(false);
+        }
+        if let Some(binding) = recorded_binding(transaction).await? {
+            return Ok(root
+                .remove_bound_private(&self.files, &self.installation, &binding, application, id)
+                .await);
+        }
+        match root.bind_for_cleanup(&self.files, &self.installation).await {
+            directory::CleanupBinding::Unused | directory::CleanupBinding::Missing => Ok(true),
+            directory::CleanupBinding::Refused => Ok(false),
+            directory::CleanupBinding::Bound(binding) => {
+                let recorded = record_binding(transaction, &binding).await?;
+                if recorded.as_ref() != Some(&binding) {
+                    return Ok(false);
+                }
+                // The binding is confirmed; cleanup commits it now and
+                // removes files on the next bound turn.
+                Ok(false)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

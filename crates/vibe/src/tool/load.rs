@@ -40,6 +40,9 @@ const MAP_FILE: &str = "bundle.map.json";
 /// How long the engine processes of the check are given to end.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
+/// The most the tooling's `positions` command is given to map a place.
+pub(super) const MAPPING_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The user the check loads the bundle as: nobody of the installation (no
 /// request is made, and every call is refused).
 const LOADED_BY: &str = "builder";
@@ -66,6 +69,9 @@ pub(super) struct Mapper<'a> {
     pub cx: &'a Cx<'a>,
     pub tooling: &'a Path,
     pub map: Option<&'a Path>,
+    /// The limit on one mapping call; none when the caller's own limit
+    /// covers it.
+    pub timeout: Option<Duration>,
 }
 
 /// The project built, with its source map in the command's own folder when
@@ -159,6 +165,7 @@ pub(super) async fn check(
                 cx,
                 tooling: &packages.tooling,
                 map: built.map.as_deref(),
+                timeout: None,
             };
             found.problems.push(problem(&mapper, &refusal).await);
             return Ok(None);
@@ -194,7 +201,7 @@ async fn load_here(manifest: &Manifest, bundle: &str, who: &Who) -> Result<Loadi
         Arc::new(crate::shares::Mentions::default()),
     )
     .map_err(|error| failed(&format!("cannot start an engine process ({error})")))?;
-    let loading = runner.load_bundle(&name, &user, bundle).await;
+    let loading = runner.load_bundle(&name, None, &user, bundle).await;
     runner.stop(STOP_WAIT).await;
     Ok(loading)
 }
@@ -231,19 +238,24 @@ impl Mapper<'_> {
         let Ok(asked) = serde_json::to_string(asked) else {
             return Mapped::default();
         };
-        let ran = self
-            .cx
-            .run(
-                &[
-                    self.tooling.as_os_str(),
-                    OsStr::new("positions"),
-                    map.as_os_str(),
-                    OsStr::new(&asked),
-                ],
-                KeptOutput::up_to(TEXT_BYTES),
-                KeptOutput::up_to(TEXT_BYTES),
-            )
-            .await;
+        let args = [
+            self.tooling.as_os_str(),
+            OsStr::new("positions"),
+            map.as_os_str(),
+            OsStr::new(&asked),
+        ];
+        let running = self.cx.run(
+            &args,
+            KeptOutput::up_to(TEXT_BYTES),
+            KeptOutput::up_to(TEXT_BYTES),
+        );
+        let ran = match self.timeout {
+            Some(limit) => match tokio::time::timeout(limit, running).await {
+                Ok(ran) => ran,
+                Err(_) => return Mapped::default(),
+            },
+            None => running.await,
+        };
         match ran {
             Ok(ran) if ran.status.success() => Open::read(ran.out.bytes())
                 .ok()

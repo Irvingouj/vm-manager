@@ -24,10 +24,10 @@ use serde_json::json;
 fn graces_board(at: &Installation) -> String {
     let grace = at.tool_credential_for(GRACE);
     post_as_tool(at, &grace, "/v1/applications", &json!({ "name": "board" })).expect_status(201);
-    post_as_tool(
+    blackbox::sessions::send_tool_version_verified(
         at,
         &grace,
-        "/v1/applications/board/versions",
+        "board",
         &version_body(&fixture_bundle(TRACED)),
     )
     .expect_status(201);

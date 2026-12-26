@@ -194,7 +194,7 @@ fn fields_the_platform_sets_are_refused_when_creating_an_application() {
         // alice did not become a Contributor by being named.
         assert_api_error(
             &vm.api_as(&eve())
-                .send_bundle("smuggled", &marked_bundle("eve")),
+                .send_version_raw("smuggled", &version_body(&marked_bundle("eve"))),
             403,
             "not-a-contributor",
         );
@@ -206,7 +206,8 @@ fn fields_the_platform_sets_are_refused_when_sending_a_version() {
     let vm = vm();
     two_owners(&vm);
     let bundle = marked_bundle("smuggled");
-    let mut body = version_body(&bundle);
+    let mallory_api = vm.api_as(&mallory());
+    let mut body = mallory_api.verified_version_body("mine", &version_body(&bundle));
     let extra = json!({
         "number": 99,
         "application": "theirs",
@@ -220,13 +221,13 @@ fn fields_the_platform_sets_are_refused_when_sending_a_version() {
     }
     let before = state_of(&vm.api_as(&alice()), "theirs");
     // Members the request does not have are refused, and nothing is made.
-    let response = vm.api_as(&mallory()).send_version("mine", &body);
+    let response = mallory_api.send_version_raw("mine", &body);
     assert_api_error(&response, 400, "malformed");
     assert_eq!(vm.api_as(&mallory()).versions("mine").len(), 1);
     // The request without them is taken, and the platform sets the rest.
     let response = vm
         .api_as(&mallory())
-        .send_version("mine", &version_body(&bundle));
+        .send_version_verified("mine", &version_body(&bundle));
     assert!(
         response.status == 201,
         "expected the request with the members it has to be taken (201), got\n{}",

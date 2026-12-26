@@ -17,14 +17,18 @@
 //! held to the command's own time (the check's, the deploy's); a file is read
 //! in pieces of [`PIECE`] bytes to be hashed.
 //!
-//! The reading is blocking and bounded as above, on the tool's one thread,
-//! as the project's other files are read.
+//! The walk is blocking and bounded as above, on the tool's one thread; a
+//! file's hash and its read again before sending run on a bounded blocking
+//! thread of their own, as the project's other files are read.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use rustix::fs::{CWD, FileType, Mode, OFlags};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -76,11 +80,17 @@ pub(super) struct Entry {
     pub path: String,
     /// Where it is on this machine.
     pub on_disk: PathBuf,
+    /// Beneath the project root, one component per path segment.
+    pub beneath: PathBuf,
+    /// Its size when the walk read its metadata.
+    pub size: u64,
 }
 
 /// The files of a folder that holds nothing refused.
 #[derive(Debug)]
 pub(super) struct Folder {
+    /// The project root the folder was read from.
+    pub root: PathBuf,
     /// By path, bytewise.
     pub files: Vec<Entry>,
 }
@@ -214,8 +224,12 @@ pub(super) fn read(project: &Path, directory: &str) -> Result<Folder, Vec<Proble
         }]);
     };
     let mut walk = Walk::default();
-    walk.folder(&root, "");
-    walk.end()
+    walk.folder(&root, "", Path::new(directory));
+    let files = walk.end()?;
+    Ok(Folder {
+        root: project.to_path_buf(),
+        files,
+    })
 }
 
 /// The folder's place when every part of its path from the project's root is
@@ -255,8 +269,9 @@ impl Walk {
 
     /// The names in `place`, in byte order, each looked at and, a folder,
     /// entered. `prefix` is the path of `place` beneath the folder, with a
-    /// `/` after it, or empty at the folder itself.
-    fn folder(&mut self, place: &Path, prefix: &str) {
+    /// `/` after it, or empty at the folder itself; `beneath` is `place`
+    /// beneath the project root.
+    fn folder(&mut self, place: &Path, prefix: &str, beneath: &Path) {
         let mut names: Vec<std::ffi::OsString> = match fs::read_dir(place) {
             Ok(entries) => entries
                 .filter_map(|entry| entry.ok().map(|e| e.file_name()))
@@ -268,11 +283,11 @@ impl Walk {
         };
         names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         for name in names {
-            self.name(place, prefix, &name);
+            self.name(place, prefix, beneath, &name);
         }
     }
 
-    fn name(&mut self, place: &Path, prefix: &str, name: &OsStr) {
+    fn name(&mut self, place: &Path, prefix: &str, beneath: &Path, name: &OsStr) {
         let on_disk = place.join(name);
         let Ok(metadata) = fs::symlink_metadata(&on_disk) else {
             self.refuse(shown(prefix, name), Rule::NotAFile);
@@ -308,7 +323,7 @@ impl Walk {
                 self.refuse(path, Rule::Character);
                 return;
             }
-            self.folder(&on_disk, &format!("{path}/"));
+            self.folder(&on_disk, &format!("{path}/"), &beneath.join(text));
             return;
         }
         match fault {
@@ -333,12 +348,17 @@ impl Walk {
         }
         // One past the most is kept: enough to say that there are too many.
         if self.files.len() <= MAX_FILES {
-            self.files.push(Entry { path, on_disk });
+            self.files.push(Entry {
+                path,
+                on_disk,
+                beneath: beneath.join(text),
+                size,
+            });
         }
     }
 
     /// What the walk found: the folder, or its problems.
-    fn end(self) -> Result<Folder, Vec<Problem>> {
+    fn end(self) -> Result<Vec<Entry>, Vec<Problem>> {
         let Self {
             files,
             found,
@@ -356,7 +376,7 @@ impl Walk {
             refused.push(Problem::TooLarge { bytes });
         }
         if refused.is_empty() {
-            Ok(Folder { files })
+            Ok(files)
         } else {
             Err(refused)
         }
@@ -370,10 +390,117 @@ fn shown(prefix: &str, name: &OsStr) -> String {
     path
 }
 
-/// The digest and size of the bytes of `file` as they are now, read in
-/// pieces.
-pub(super) fn hash(file: &Path) -> io::Result<File> {
-    let mut reading = fs::File::open(file)?;
+/// The most a file read is given before it is stopped.
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Opens `root` as the project folder (following whatever its own path
+/// names), then `beneath` one component at a time below it, never following
+/// a symbolic link beneath the root. The last component is opened as a
+/// regular file only.
+fn open_beneath(root: &Path, beneath: &Path) -> io::Result<fs::File> {
+    let mut current = rustix::fs::openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(reason)?;
+    let mut components = beneath.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path is not beneath the project root",
+            ));
+        };
+        if components.peek().is_some() {
+            current = rustix::fs::openat(
+                &current,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(fs::File::from)
+            .map_err(reason)?;
+        } else {
+            let file = rustix::fs::openat(
+                &current,
+                name,
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC
+                    | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+            .map(fs::File::from)
+            .map_err(reason)?;
+            let stat = rustix::fs::fstat(&file).map_err(reason)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "it is not a regular file",
+                ));
+            }
+            return Ok(file);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the path names no file",
+    ))
+}
+
+/// Why a path beneath the project root could not be opened: a link or a
+/// folder on its way says so in words; anything else as the system says.
+fn reason(error: rustix::io::Errno) -> io::Error {
+    match error {
+        rustix::io::Errno::LOOP => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it or a folder on its way is a symbolic link",
+        ),
+        rustix::io::Errno::NOTDIR => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a folder on its way is not a directory",
+        ),
+        other => io::Error::from(other),
+    }
+}
+
+/// Runs a bounded local file read on a blocking thread of its own, not on
+/// an async worker, with a time limit.
+async fn off_thread<R: Send + 'static>(
+    work: impl FnOnce() -> io::Result<R> + Send + 'static,
+) -> io::Result<R> {
+    let mut work_set = tokio::task::JoinSet::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: static folder read JoinSet; bound: one bounded read per static file"
+    )]
+    let _worker = work_set.spawn_blocking(work);
+    let joined = tokio::time::timeout(READ_TIMEOUT, work_set.join_next())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the read did not end in time"))?
+        .ok_or_else(|| io::Error::other("the read ended without an answer"))?;
+    match joined {
+        Ok(read) => read,
+        Err(_) => Err(io::Error::other("the read ended without an answer")),
+    }
+}
+
+/// The digest and size of the bytes at `beneath` the project root `root`,
+/// read in pieces of [`PIECE`] to at most the recorded `size` plus one and
+/// requiring exactly that recorded size.
+pub(super) async fn hash(root: &Path, beneath: &Path, recorded: u64) -> io::Result<File> {
+    let root = root.to_path_buf();
+    let beneath = beneath.to_path_buf();
+    // Copied: the read owns its paths on its own thread; once a file.
+    off_thread(move || hash_beneath(&root, &beneath, recorded)).await
+}
+
+fn hash_beneath(root: &Path, beneath: &Path, recorded: u64) -> io::Result<File> {
+    let mut reading = open_beneath(root, beneath)?.take(recorded.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut piece = vec![0u8; PIECE];
     let mut size: u64 = 0;
@@ -385,8 +512,30 @@ pub(super) fn hash(file: &Path) -> io::Result<File> {
         hasher.update(taken);
         size = size.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
     }
+    if size != recorded {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("it is no longer {recorded} bytes as it was when checked"),
+        ));
+    }
     Ok(File {
         digest: Digest::of_hash(&hasher.finalize()),
         size,
     })
+}
+
+/// Reads the file at `beneath` the project root `root` again, without
+/// following a link below the root, at most `limit` bytes, on a blocking
+/// thread of its own. The caller checks the size and digest.
+pub(super) async fn read_again(root: &Path, beneath: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let root = root.to_path_buf();
+    let beneath = beneath.to_path_buf();
+    // Copied: the read owns its paths on its own thread; once a file.
+    off_thread(move || {
+        let mut reading = open_beneath(&root, &beneath)?.take(limit);
+        let mut bytes = Vec::new();
+        reading.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await
 }

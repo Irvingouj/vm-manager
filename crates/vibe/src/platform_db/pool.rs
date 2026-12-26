@@ -147,7 +147,33 @@ pub struct Pool {
     idle: Mutex<Vec<Connection>>,
 }
 
+enum Reuse {
+    Return,
+    Disconnect,
+}
+
 impl Pool {
+    /// The sole retention worker changes role outside a transaction for
+    /// DROP DATABASE. Never return this connection to the idle pool.
+    pub(crate) async fn maintenance(&self) -> Result<Connection, DbError> {
+        Connection::open(&self.config, self.limits.connect).await
+    }
+
+    /// One disposable retirement connection, authenticated as the installer.
+    /// Pin name resolution before executing anything in the own database.
+    pub(crate) async fn retirement_target(
+        &self,
+        database: &str,
+        limit: Duration,
+    ) -> Result<Connection, DbError> {
+        let mut config = self.config.clone();
+        config.dbname(database).options(super::startup_options(
+            super::SearchPath::Pinned,
+            Some(limit),
+        ));
+        Connection::open(&config, self.limits.connect).await
+    }
+
     pub(crate) fn new(config: Config, limits: PoolLimits, first: Option<Connection>) -> Self {
         let size = limits.size.max(1);
         let mut idle = Vec::with_capacity(size);
@@ -166,6 +192,23 @@ impl Pool {
         &self,
         operation: impl AsyncFnOnce(&mut Client) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
+        self.run_with(Reuse::Return, operation).await
+    }
+
+    /// For session-level state (such as a lock around CREATE DATABASE):
+    /// keep the same checkout and operation limits, always disconnect.
+    pub(crate) async fn run_disposable<T>(
+        &self,
+        operation: impl AsyncFnOnce(&mut Client) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        self.run_with(Reuse::Disconnect, operation).await
+    }
+
+    async fn run_with<T>(
+        &self,
+        reuse: Reuse,
+        operation: impl AsyncFnOnce(&mut Client) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
         let checkout = self.limits.checkout;
         let _permit = tokio::time::timeout(checkout, self.permits.acquire())
             .await
@@ -178,7 +221,7 @@ impl Pool {
         let limit = self.limits.operation;
         match tokio::time::timeout(limit, operation(&mut connection.client)).await {
             Ok(result) => {
-                if !connection.client.is_closed() {
+                if matches!(reuse, Reuse::Return) && !connection.client.is_closed() {
                     self.give_back(connection);
                 }
                 result

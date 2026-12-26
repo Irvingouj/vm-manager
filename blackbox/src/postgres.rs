@@ -1173,6 +1173,7 @@ pub struct Platform {
     log_path: PathBuf,
     superuser_password: Password,
     limited_password: Option<Password>,
+    source_cache: std::sync::Arc<crate::source::SourceCache>,
 }
 
 impl Platform {
@@ -1199,6 +1200,7 @@ impl Platform {
             log_path: postgres.root.join("postgres.log"),
             superuser_password: postgres.password().clone(),
             limited_password: None,
+            source_cache: std::sync::Arc::new(crate::source::SourceCache::new()),
         }
     }
 
@@ -1285,6 +1287,20 @@ impl Platform {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The receipt cache of the fixture source helper, scoped to this
+    /// platform database and shared by the programs started on it.
+    pub(crate) fn source_cache(&self) -> &crate::source::SourceCache {
+        &self.source_cache
+    }
+
+    /// The guardian removes this with the private Postgres instance. A
+    /// restarted server sees the same files, including through a DB proxy.
+    pub fn data_home(&self) -> PathBuf {
+        self.log_path
+            .with_file_name("server-data")
+            .join(sha256_hex(self.name.as_bytes()))
     }
 
     /// The role `VIBE_DATABASE_URL` names: the superuser, or the limited role

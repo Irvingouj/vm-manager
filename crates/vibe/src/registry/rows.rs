@@ -35,7 +35,7 @@ pub(super) async fn record_of<C: Prepared>(
             concat!(
                 "SELECT a.id, a.name, a.description, a.serving_version, a.created_by, a.created_at, (SELECT max(v.number) FROM versions v WHERE v.application_id = a.id)
                    AS latest_version, a.lists_generation, a.disabled_at, a.disabled_by
-                  FROM applications a WHERE ",
+                  FROM applications a WHERE a.expires_at IS NULL AND ",
                 $condition
             )
         };
@@ -53,7 +53,6 @@ pub(super) async fn record_of<C: Prepared>(
         }
     }?;
     let Some(row) = row else { return Ok(None) };
-    let id: i64 = column(&row, "id")?;
     let mut record = ApplicationRecord::from_row(&row)?;
     let rows = client
         .query(
@@ -62,7 +61,7 @@ pub(super) async fn record_of<C: Prepared>(
                   LEFT JOIN users u ON e.kind = 'user' AND u.id = e.name
                   LEFT JOIN directory_groups dg ON e.kind = 'group' AND dg.group_id = e.name
                   WHERE e.application_id = $1 ORDER BY e.id",
-            &[&id],
+            &[&record.id],
         )
         .await?;
     for row in &rows {
@@ -83,6 +82,7 @@ impl FromRow for ApplicationRecord {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
+            id: column(row, "id")?,
             generation: column(row, "lists_generation")?,
             name: column(row, "name")?,
             description: column(row, "description")?,
@@ -214,10 +214,12 @@ impl FromRow for VersionRecord {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
+            application_id: column(row, "application_id")?,
             application: column(row, "application")?,
             number: number_of(column(row, "number")?)?,
             declared_access: column::<Json<Open>>(row, "declared_access")?.0,
             git_commit: column(row, "git_commit")?,
+            hosted_receipt: column(row, "hosted_receipt")?,
             bundle_sha256: column(row, "bundle_sha256")?,
             created_by: column(row, "created_by")?,
             created_at: column(row, "created_at")?,
@@ -321,11 +323,13 @@ impl FromRow for Option<StoredServing> {
         Ok(Some(StoredServing {
             version: number_of(number)?,
             bundle: Arc::from(bundle),
-            declared: Arc::new(
-                column::<Json<StoredDeclaration>>(row, "serving_declared_access")?
-                    .0
-                    .levels(),
-            ),
+            declared: column::<Json<StoredDeclaration>>(row, "serving_declared_access")?
+                .0
+                .levels()
+                .bound(
+                    column(row, "serving_id")?,
+                    super::types::PrivateFiles::from_row(row)?,
+                ),
             not_found: column(row, "serving_not_found")?,
         }))
     }
@@ -334,6 +338,7 @@ impl FromRow for Option<StoredServing> {
 /// What `lists_generation`, `serving_*`, `disabled` and `disabled_generation`
 /// say of an Application, for memory ([`Kept`]), without its lists.
 pub(super) struct KeptRow {
+    id: i64,
     generation: i64,
     serving: Option<StoredServing>,
     serving_generation: i64,
@@ -346,6 +351,7 @@ impl FromRow for KeptRow {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
+            id: column(row, "serving_id")?,
             generation: column(row, "lists_generation")?,
             serving: Option::<StoredServing>::from_row(row)?,
             serving_generation: column(row, "serving_generation")?,
@@ -365,6 +371,7 @@ impl KeptRow {
     ) -> Kept {
         lists.generation = self.generation;
         Kept {
+            id: self.id,
             lists: Arc::new(lists),
             serving: self
                 .serving

@@ -41,7 +41,7 @@ Keep `manifest.ts` a plain literal. Each shared operation needs both a declarati
 
 Use `ctx.user().id` and `ctx.user().groups` for the signed-in User. Query shared tables with Drizzle through `ctx.user().db(name)`. Use `ctx.user().ownDb()` or `ctx.app().ownDb()` for Application data. Enforce access in handlers.
 
-Private files: `ctx.user().ownStorage()` isolates Users; `ctx.app().ownStorage()` shares across this Application, so check access. Neither needs a Grant. For shared Storage declare `kind: "storage"`, run `vibe pull` and use `ctx.user().storage(name)`. Local shared files go in `.vibe/local/storage/<name>/`.
+Private files: Application private Storage uses `ctx.app().ownStorage()` only; there is no built-in User Storage. It needs no Grant, and because its Users share it, check access in your handlers. Old User-scoped files remain on disk untouched and unreachable. Files shared across Applications use a Storage Resource: declare `kind: "storage"`, run `vibe pull` and use `ctx.user().storage(name)` with Grants. Local shared files go in `.vibe/local/storage/<name>/`.
 
 Separate key segments with `/`; no leading `/` or `..`. `get` and `head` return `null` for a missing file. Download a stream with `new Response(file.body)` and upload with `put(key, request.body)` (5 GiB maximum). Use `text()`, `json()` or `arrayBuffer()` only for small files. Use `files.serve(request, key)` for Range requests and `get(key, { range })` for partial reads.
 
@@ -66,6 +66,8 @@ Local stand-ins start empty with the real structure. Keep test SQL in `test-rows
 `vibe dev` serves the Builder's browser at `http://<name>.localhost:7480/` and answers `vibe request` while running. Stop with Ctrl+C.
 
 Run `vibe check`, fix errors, explain warnings and commit everything needed. Confirm the tool version before `vibe sdk update`. **Ask the Builder before `vibe deploy`**: it publishes the commit immediately.
+
+Before each `vibe deploy` or `vibe push`, run `vibe source-target --json` (add `--application <name>` for a plain Git repository). Show the Builder the installation, User, Application, commit and the built-in Git destination. Ask for approval to upload the entire reachable Git history of the project's own repository (the project must be its working-tree root; a project inside a larger repository is refused), including deleted files and history beyond the project's current commit. All Contributors can read hosted source; built-in Git is the only destination and employees' own Git remotes are outside the platform. Only after approval pass both `--allow-source-upload --confirm-source <confirmation>` for this invocation. A `create-` confirmation authorizes creation only. Ask separately for `--allow-data-loss`. A push can survive a failed deployment. After a lost reply, check `vibe pushes <name>`, the hosted Git ref and `vibe versions <name>` before asking again. A new command may record another push.
 
 ## Visibility and recovery
 

@@ -255,7 +255,7 @@ async fn a_refusal_at_the_gate_carries_the_json_content_type_but_the_plain_401_i
 /// Grants, `disable` and `enable`) need the platform's parts for that, and
 /// are held by black-box tests (`blackbox/tests/api_*.rs`, `resources_*.rs`);
 /// what is answered before the lookup is tested below.
-const PLAIN: [(&str, &str); 18] = [
+const PLAIN: [(&str, &str); 19] = [
     ("/v1/applications", "GET, POST"),
     ("/v1/administrators", "GET, POST"),
     ("/v1/admin/applications", "GET"),
@@ -274,6 +274,7 @@ const PLAIN: [(&str, &str); 18] = [
     ("/v1/directory-groups", "GET"),
     ("/v1/limits", "GET"),
     ("/v1/limits/request-time", "PUT, DELETE"),
+    ("/v1/retention", "GET, PUT, DELETE"),
 ];
 
 #[tokio::test]
@@ -325,7 +326,7 @@ struct Policy {
     others: Who,
 }
 
-const POLICY: [Policy; 46] = {
+const POLICY: [Policy; 56] = {
     use Who::{Admin, Anyone, SetupOrAdmin, User};
     [
         Policy {
@@ -413,9 +414,57 @@ const POLICY: [Policy; 46] = {
             others: User,
         },
         Policy {
+            uri: "/v1/applications/a/static/1/missing",
+            pattern: "/v1/applications/{name}/static/{application_id}/missing",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/static/1/files/00",
+            pattern: "/v1/applications/{name}/static/{application_id}/files/{sha256}",
+            taken: &[("PUT", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/delete",
+            pattern: "/v1/applications/{name}/delete",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
             uri: "/v1/applications/a/go-back",
             pattern: "/v1/applications/{name}/go-back",
             taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/git/1/info/refs",
+            pattern: "/v1/applications/{name}/git/{application_id}/info/refs",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/git/1/git-upload-pack",
+            pattern: "/v1/applications/{name}/git/{application_id}/git-upload-pack",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/git/1/git-receive-pack",
+            pattern: "/v1/applications/{name}/git/{application_id}/git-receive-pack",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/source",
+            pattern: "/v1/applications/{name}/source",
+            taken: &[("GET", User), ("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/pushes",
+            pattern: "/v1/applications/{name}/pushes",
+            taken: &[("GET", User)],
             others: User,
         },
         Policy {
@@ -469,6 +518,12 @@ const POLICY: [Policy; 46] = {
         Policy {
             uri: "/v1/applications/a/enable",
             pattern: "/v1/applications/{name}/enable",
+            taken: &[("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/admin/applications/a/restore",
+            pattern: "/v1/admin/applications/{name}/restore",
             taken: &[("POST", Admin)],
             others: Admin,
         },
@@ -603,6 +658,12 @@ const POLICY: [Policy; 46] = {
             pattern: "/v1/limits/{name}",
             taken: &[("PUT", Admin), ("DELETE", Admin)],
             others: Admin,
+        },
+        Policy {
+            uri: "/v1/retention",
+            pattern: "/v1/retention",
+            taken: &[("GET", User), ("PUT", Admin), ("DELETE", Admin)],
+            others: User,
         },
     ]
 };
@@ -984,7 +1045,7 @@ fn a_null_is_refused_where_it_always_was_a_member_that_is_there_is_never_null() 
 
 #[tokio::test]
 async fn a_body_past_its_bound_is_413_first_and_the_bound_is_16_mib_or_64_kib_by_the_path() {
-    // 64 KiB on the paths of "Resources and Grants in full", whoever sends.
+    // 64 KiB on these paths, whoever sends.
     let past_small = vec![b' '; 64 * 1024 + 1];
     for (method, path) in [
         (Method::POST, "/v1/resources"),
@@ -993,6 +1054,8 @@ async fn a_body_past_its_bound_is_413_first_and_the_bound_is_16_mib_or_64_kib_by
         (Method::PUT, "/v1/resources/orders/connection"),
         (Method::PUT, "/v1/resources/orders/location"),
         (Method::GET, "/v1/admin/resources"),
+        (Method::GET, "/v1/applications/a/git/1/info/refs"),
+        (Method::GET, "/v1/applications/a/pushes"),
     ] {
         for who in [ADA, ROOT] {
             let said = send(method.clone(), path, &[who], past_small.clone()).await;
@@ -1199,6 +1262,7 @@ fn every_body_type_is_refused_for_an_unknown_member_a_repeated_one_and_a_non_obj
     strict::<forms::LoginsIn>(r#""host":"h""#);
     strict::<forms::LocationIn>(r#""backend":"directory""#);
     strict::<forms::GrantIn>(r#""group":"g""#);
+    strict::<forms::RetentionIn>(r#""days":30"#);
     assert!(extract::ApiJson::<extract::NoMembers>::parse(br#"{"a":1}"#).is_err());
     assert!(extract::ApiJson::<extract::NoMembers>::parse(b"{}").is_ok());
     assert!(extract::ApiJson::<extract::NoMembers>::parse(b"[]").is_err());

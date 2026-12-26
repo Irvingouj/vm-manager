@@ -157,6 +157,7 @@ impl Installation {
         };
 
         {
+            let _retention = installed.ingress().registry().start_retention();
             let _scheduler = crate::scheduler::start(Arc::clone(&installed));
 
             server::serve_until(
@@ -169,6 +170,11 @@ impl Installation {
             .await;
         }
 
+        installed
+            .ingress()
+            .registry()
+            .stop_git(SERVER_STOP_WAIT)
+            .await;
         installed.ingress().stop(SERVER_STOP_WAIT).await;
         watching.shutdown().await;
         workers.stop().await;

@@ -222,7 +222,7 @@ fn the_declared_access_the_manifest_command_prints_is_accepted_by_the_api_unchan
     let api = vm.api_as(&installer());
     api.create_application(manifest["name"].as_str().unwrap())
         .expect_status(201);
-    let sent = api.send_version(
+    let sent = api.send_version_verified(
         manifest["name"].as_str().unwrap(),
         &json!({
             "bundle": "globalThis.default = { fetch() { return new Response('not the SDK'); } };",

@@ -313,7 +313,7 @@ fn a_browser_is_answered_with_a_page_of_the_platforms_own_naming_the_person_and_
         "description": "Description-only-its-Contributors-know",
     }))
     .expect_status(201);
-    api.send_bundle(APP, &fixture_bundle(TRACED))
+    api.send_bundle_verified(APP, &fixture_bundle(TRACED))
         .expect_status(201);
     contributors_ok(
         &api,
@@ -548,7 +548,7 @@ fn being_able_to_open_gives_nothing_on_a_resource_held_by_no_grant() {
     let installer = s.vm.api_as(&installer());
     installer.create_application(APP).expect_status(201);
     installer
-        .send_version(
+        .send_version_verified(
             APP,
             &version_body_declaring(&fixture_bundle("query.js"), &[(RESOURCE, "read")]),
         )
@@ -594,7 +594,7 @@ fn someone_who_cannot_open_it_reaches_no_resource_through_it() {
     let installer = s.vm.api_as(&installer());
     installer.create_application(APP).expect_status(201);
     installer
-        .send_version(
+        .send_version_verified(
             APP,
             &version_body_declaring(&fixture_bundle("query.js"), &[(RESOURCE, "read")]),
         )

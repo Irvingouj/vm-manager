@@ -73,6 +73,8 @@ pub enum Wire {
     Tls(Arc<ServerConfig>),
     /// No TLS: it reads what comes and answers a plain HTTP `200`.
     Plain,
+    /// Parse HTTP requests and run the script behind a separate TLS front.
+    BehindFront,
     /// Accepts the connection and does nothing: no handshake, no byte.
     Silent,
 }
@@ -719,6 +721,11 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
                 let id = {
                     let mut conns = locked(&shared.conns);
                     let next = conns.len();
+                    // Small scripted fixtures behind Front get at most 64
+                    // connections, each carrying at most eight requests.
+                    if matches!(shared.wire, Wire::BehindFront) && next >= 64 {
+                        continue;
+                    }
                     conns.push(ConnSeen {
                         id: next,
                         opened_at: Instant::now(),
@@ -935,17 +942,21 @@ fn serve_connection(tcp: TcpStream, id: usize, shared: &Arc<Shared>) {
     match &shared.wire {
         Wire::Plain => serve_plain(tcp, id, shared, true),
         Wire::Silent => serve_plain(tcp, id, shared, false),
-        Wire::Tls(config) => {
-            let Ok(connection) = ServerConnection::new(Arc::clone(config)) else {
-                return;
+        Wire::BehindFront | Wire::Tls(_) => {
+            let stream: Box<dyn Duplex> = if let Wire::Tls(config) = &shared.wire {
+                let Ok(connection) = ServerConnection::new(Arc::clone(config)) else {
+                    return;
+                };
+                Box::new(StreamOwned::new(connection, tcp))
+            } else {
+                Box::new(tcp)
             };
-            let stream = StreamOwned::new(connection, tcp);
             let mut conn = Conn {
-                stream: Box::new(stream),
+                stream,
                 buf: Vec::new(),
                 id,
                 shared,
-                tls: true,
+                tls: matches!(shared.wire, Wire::Tls(_)),
                 version: String::new(),
             };
             drop(requests_on(&mut conn));
@@ -1035,7 +1046,7 @@ fn requests_on(conn: &mut Conn<'_>) -> Result<(), End> {
         );
         conn.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
         nth += 1;
-        if !finished? {
+        if !finished? || (matches!(conn.shared.wire, Wire::BehindFront) && nth >= 8) {
             return Ok(());
         }
     }

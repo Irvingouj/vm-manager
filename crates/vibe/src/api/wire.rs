@@ -40,6 +40,26 @@ use crate::user::UserId;
 use crate::who::HolderView;
 use authz::AccessLevel;
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+pub(crate) use super::extract::NoMembers;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Deleted {
+    pub application: ApplicationName,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Restored {
+    pub application: ApplicationName,
+}
+
 /// Opt in to the signed-in person's details for this reply only.
 pub(crate) const SHOW_IDENTITY: &str = "vibe-show-identity";
 pub(crate) const SHOW_IDENTITY_VALUE: &str = "1";
@@ -305,6 +325,14 @@ impl<'a> DisabledView<'a> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct IdentifiedApplication<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<i64>,
+    #[serde(flatten)]
+    pub application: ApplicationView<'a>,
+}
+
 /// An Application as the API answers it (`GET /v1/applications/<name>`,
 /// and the base of what a change of a list and a disable answer).
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -356,6 +384,9 @@ impl ApplicationView<'static> {
 pub(crate) struct ChangedView<'a> {
     #[serde(flatten)]
     pub application: ApplicationView<'a>,
+    /// The same id a Contributor reads with the Application after the change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<i64>,
     pub added: Vec<EntryView<'a>>,
     pub removed: Vec<EntryView<'a>>,
 }
@@ -415,6 +446,102 @@ impl<'a> VersionView<'a> {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct VersionsView<'a> {
     pub versions: Vec<VersionView<'a>>,
+}
+
+/// A receipt identifies the hosted Git history for this Version. No
+/// inference is made about the bundle produced on the Builder's machine.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(crate) enum VersionSource<'a> {
+    Unverified,
+    Hosted {
+        application_id: i64,
+        receipt: Cow<'a, str>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct VersionWithSource<'a> {
+    #[serde(flatten)]
+    pub version: VersionView<'a>,
+    pub source: VersionSource<'a>,
+}
+
+impl<'a> VersionWithSource<'a> {
+    pub(super) fn of(version: &'a VersionRecord) -> Self {
+        let source = match &version.hosted_receipt {
+            Some(receipt) => VersionSource::Hosted {
+                application_id: version.application_id,
+                receipt: Cow::Borrowed(receipt),
+            },
+            None => VersionSource::Unverified,
+        };
+        Self {
+            version: VersionView::of(version),
+            source,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct VersionHistory<'a> {
+    pub versions: Vec<VersionWithSource<'a>>,
+}
+
+/// A missing field defaults to None. An explicit null is invalid.
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Upload {
+    pub application_id: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expected: Option<String>,
+    pub git_commit: String,
+    pub pack: String,
+    pub request_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Checkout {
+    pub git_commit: String,
+    pub pack: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Published {
+    pub application_id: i64,
+    pub receipt: String,
+    pub application: ApplicationName,
+    pub git_commit: String,
+}
+
+/// Native Git appends the discovery or RPC suffix to this remote.
+pub(crate) fn git_url(domain: &str, application: &ApplicationName, id: i64) -> String {
+    use crate::origin::{API_NAME, Address, Host, Scheme};
+    let path = crate::api_path::git_remote(application, id);
+    Address {
+        scheme: Scheme::Https,
+        host: Host::Under {
+            label: API_NAME,
+            domain,
+        },
+        port: None,
+        path: &path,
+    }
+    .text()
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Pushes {
+    pub application_id: i64,
+    pub git_url: String,
+    pub application: ApplicationName,
+    pub pushes: Vec<crate::registry::Push>,
 }
 
 /// An Application in `GET /v1/applications`.
@@ -546,6 +673,9 @@ pub(crate) struct ResourceRead<'a> {
 
 /// Installation facts carried separately so older clients see the same list.
 pub(crate) const RELEASE: &str = "vibe-version";
+pub(crate) const SOURCE: &str = "vibe-source";
+pub(crate) const SOURCE_PROTOCOL: &str = "2";
+pub(crate) const SOURCE_INSTALLATION: &str = "vibe-source-installation";
 pub(crate) const FILE_LIMIT: &str = "vibe-file-bytes";
 pub(crate) const REQUEST_LIMIT: &str = "vibe-request-body-bytes";
 pub(crate) const PRIVATE_STORAGE: &str = "vibe-private-storage";
@@ -1468,11 +1598,13 @@ mod view_tests {
     fn a_change_and_a_switch_are_the_application_with_their_own_members_after_it() {
         let changed = ChangedView {
             application: application(),
+            application_id: Some(42),
             added: vec![entry()],
             removed: vec![],
         };
         let mut wire = application_wire();
         if let Some(object) = wire.as_object_mut() {
+            object.insert("application_id".into(), json!(42));
             object.insert("added".into(), json!([entry_wire()]));
             object.insert("removed".into(), json!([]));
         }

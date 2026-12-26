@@ -39,7 +39,7 @@ fn latest_version_is_null_before_a_version_the_highest_number_after_and_above_se
         "expected `latest_version` null with no Version"
     );
     for n in 1..=3 {
-        api.send_bundle("board", &marked_bundle(&format!("v{n}")))
+        api.send_bundle_verified("board", &marked_bundle(&format!("v{n}")))
             .expect_status(201);
         assert_eq!(api.application("board")["latest_version"], n);
     }
@@ -47,7 +47,7 @@ fn latest_version_is_null_before_a_version_the_highest_number_after_and_above_se
     let after = api.application("board");
     assert_eq!(after["latest_version"], 3, "{after}");
     assert_eq!(after["serving_version"], 1, "{after}");
-    api.send_bundle("board", &marked_bundle("v4"))
+    api.send_bundle_verified("board", &marked_bundle("v4"))
         .expect_status(201);
     let after = api.application("board");
     assert_eq!(after["latest_version"], 4, "{after}");
@@ -69,7 +69,7 @@ fn the_list_of_versions_with_limit_is_the_newest_n_oldest_first() {
     let api = vm.api_as(&alice());
     api.create_application("board").expect_status(201);
     for n in 1..=3 {
-        api.send_bundle("board", &marked_bundle(&format!("v{n}")))
+        api.send_bundle_verified("board", &marked_bundle(&format!("v{n}")))
             .expect_status(201);
     }
     let list = |query: &str| {
@@ -94,7 +94,7 @@ fn a_limit_outside_1_to_1000_or_given_twice_is_malformed() {
     let vm = vm();
     let api = vm.api_as(&alice());
     api.create_application("board").expect_status(201);
-    api.send_bundle("board", &marked_bundle("v1"))
+    api.send_bundle_verified("board", &marked_bundle("v1"))
         .expect_status(201);
     for query in [
         "?limit=0",

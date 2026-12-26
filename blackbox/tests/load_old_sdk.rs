@@ -14,7 +14,7 @@
 
 use std::fs;
 
-use blackbox::deploy::{commit_all, deploy, init_repository};
+use blackbox::deploy::{commit_all, deploy_approved, init_repository};
 use blackbox::local::{Local, OUTSIDER, local_project};
 use blackbox::project::{Report, check, check_in_words, sdk_before_the_load_check};
 use blackbox::scenario::Scenario;
@@ -85,7 +85,7 @@ fn a_project_with_the_older_sdk_deploys_and_is_answered_locally() {
     let project = old_project(&local);
     init_repository(&project.dir);
     commit_all(&project.dir, "an older SDK");
-    let deployed = deploy(&machine, &project.dir, &[]).ok_json();
+    let deployed = deploy_approved(&machine, &project.dir, &[]).ok_json();
     assert_eq!(deployed["version"], 1, "{deployed}");
     let run = local.request(&project.dir, "/", OUTSIDER, &["--timeout", "60"]);
     let answered = run.ok_json();

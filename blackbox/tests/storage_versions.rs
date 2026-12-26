@@ -30,7 +30,7 @@ fn a_version_declaring_storage_at_read_or_write_is_taken_and_shown_as_sent() {
             ("devops", "postgres", "read"),
         ],
     );
-    let sent = api.send_version("files", &body);
+    let sent = api.send_version_verified("files", &body);
     sent.expect_status(201);
     let declared = body["declared_access"].clone();
     assert_eq!(
@@ -83,7 +83,8 @@ fn storage_at_structure_a_kind_that_is_neither_and_structures_naming_storage_are
         with_structures,
     ));
     for (what, body) in &cases {
-        let answer = api.send_version("files", body);
+        let body = api.verified_version_body("files", body);
+        let answer = api.send_version_raw("files", &body);
         assert!(
             answer.status == 400,
             "{what}: expected `400 malformed`, got\n{}",
@@ -104,7 +105,8 @@ fn storage_at_structure_a_kind_that_is_neither_and_structures_naming_storage_are
         ],
     );
     mixed["structures"] = json!({ "devops": format!("sha256:{}", "b".repeat(64)) });
-    api.send_version("files", &mixed).expect_status(201);
+    api.send_version_verified("files", &mixed)
+        .expect_status(201);
 }
 
 const HEAD: &str = "import { defineManifest } from \"@vm/sdk\";\n";

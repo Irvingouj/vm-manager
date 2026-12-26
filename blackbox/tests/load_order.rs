@@ -19,13 +19,15 @@ fn malformed_not_a_contributor_and_migrations_diverged_come_before_the_load() {
     let own = Own::start();
     own.install("board", &standard());
     // Malformed: a member the body does not have.
-    let mut body = version_body(THROWS);
+    let mut body = own
+        .api()
+        .verified_version_body("board", &version_body(THROWS));
     body["extra"] = serde_json::json!(1);
-    assert_api_error(&own.send_body("board", &body), 400, "malformed");
+    assert_api_error(&own.send_body_raw("board", &body), 400, "malformed");
     // Not a Contributor.
     let as_bob = own.vm.api_as(&bob().in_groups(&["staff"]));
     assert_api_error(
-        &as_bob.send_version(
+        &as_bob.send_version_raw(
             "board",
             &version_body_with_migrations(THROWS, &[], &standard()),
         ),
@@ -34,7 +36,7 @@ fn malformed_not_a_contributor_and_migrations_diverged_come_before_the_load() {
     );
     // Migrations that diverge (an empty list).
     assert_api_error(
-        &own.send_body("board", &version_body_with_migrations(THROWS, &[], &[])),
+        &own.send_body_verified("board", &version_body_with_migrations(THROWS, &[], &[])),
         409,
         "migrations-diverged",
     );
@@ -45,7 +47,7 @@ fn a_bundle_that_does_not_load_with_a_migration_that_would_be_refused_is_the_loa
     let own = Own::start();
     own.create("fresh");
     let refused_migration = Migration::new("0000_commit_early", &["COMMIT;"]);
-    let answer = own.send_body(
+    let answer = own.send_body_verified(
         "fresh",
         &version_body_with_migrations(THROWS, &[], &[refused_migration]),
     );

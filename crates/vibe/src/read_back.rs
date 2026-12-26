@@ -2,10 +2,12 @@
 //! (blackbox/CONTRACT.md, "A write whose answer is lost"): one task for the
 //! table, started by the first write and owned by what holds the table in
 //! memory, that reads the whole table again and again until it has an
-//! answer, each time it is asked. The outbound list (crate::outbound) and
-//! the limits (crate::limits) hold their tables this way; what each does
-//! with a lost answer meanwhile is its own (the list forgets the entry, a
-//! limit stays what it was).
+//! answer, each time it is asked. The outbound list (crate::outbound), the
+//! limits (crate::limits) and the retention period (crate::retention) hold
+//! their tables this way; what each does with a lost answer meanwhile is
+//! its own (the list forgets the entry, a limit and the period stay what
+//! they were). A write holds [`Unsettled`] so that a write dropped before
+//! its answer asks for the table to be read back.
 
 use std::future::Future;
 use std::sync::{Arc, Weak};
@@ -99,6 +101,45 @@ impl ReadBack {
                     // A request is waiting already: it is served next.
                 }
             }
+        }
+    }
+}
+
+/// A write whose answer has not come: held across the write, it asks for the
+/// table to be read back if dropped before [`Unsettled::settle`]. Settling
+/// consumes it once the write's outcome is known, so memory is decided by
+/// its answer and no read-back is asked for.
+pub struct Unsettled<'a> {
+    read_back: &'a ReadBack,
+    state: Settling,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settling {
+    Open,
+    Settled,
+}
+
+impl<'a> Unsettled<'a> {
+    /// Guards one write of the table `read_back` belongs to.
+    pub fn new(read_back: &'a ReadBack) -> Self {
+        Self {
+            read_back,
+            state: Settling::Open,
+        }
+    }
+
+    /// The write has an answer, or its failure asks for a read-back itself:
+    /// dropping this asks for nothing.
+    pub fn settle(mut self) {
+        self.state = Settling::Settled;
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if self.state == Settling::Open {
+            self.read_back.later();
         }
     }
 }

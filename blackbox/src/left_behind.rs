@@ -152,7 +152,7 @@ pub fn first_version() -> Vec<Migration> {
 
 /// Sends a Version of `application` with [`BUNDLE`] and these migrations.
 pub fn send(own: &Own, application: &str, migrations: &[Migration]) -> Response {
-    own.send_body(
+    own.send_body_verified(
         application,
         &version_body_with_migrations(&fixture_bundle(BUNDLE), &[], migrations),
     )

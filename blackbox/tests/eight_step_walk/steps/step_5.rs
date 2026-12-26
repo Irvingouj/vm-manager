@@ -1,7 +1,10 @@
-//! Step 5: commit the same project and deploy it as Dana; verify Version 1
-//! serving, its Git commit, applied migration and Application address, and
-//! that the deployed database starts with no local rows or notes. Then share
-//! the Application with Group `staff` for the later steps.
+//! Step 5: commit the same project and deploy it as Dana; verify the
+//! unapproved attempt is refused without creating an Application and offers
+//! the current creation target's confirmation, then deploy with that
+//! explicit approval and verify Version 1 serving, its Git commit, applied
+//! migration and Application address, and that the deployed database starts
+//! with no local rows or notes. Then share the Application with Group `staff`
+//! for the later steps.
 
 use blackbox::DOMAIN;
 use blackbox::deploy::{self, Deployed};
@@ -36,7 +39,52 @@ pub fn step_5_commit_deploy_and_verify_first_version(
         .assert_project_clear(&dir, "step 5 before commit");
 
     let before_deploy = deploy::project_tree(&dir);
-    let run = deploy::deploy(&builder.machine, &dir, &[]);
+
+    let unapproved = deploy::deploy(&builder.machine, &dir, &[]);
+    world
+        .audit
+        .keep_run(&unapproved, "vibe deploy without source approval");
+    unapproved.json_error(3, "source-upload-confirmation-required");
+    let refusal = unapproved.json();
+    let confirmation = refusal["error"]["confirmation"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "expected the refusal to carry `error.confirmation`, got {}",
+                unapproved.describe()
+            )
+        });
+    assert!(
+        !confirmation.trim().is_empty(),
+        "expected a non-empty `error.confirmation`, got {}",
+        unapproved.describe()
+    );
+    assert!(
+        confirmation.starts_with("create-"),
+        "expected a create-only confirmation for the missing Application, got {confirmation:?}"
+    );
+
+    let run = builder.machine.run(&["applications", "--json"]);
+    world
+        .audit
+        .keep_run(&run, "vibe applications after the refused deploy as Dana");
+    let applications = run.ok_json();
+    let apps = applications["applications"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected `applications` an array, got {applications}"));
+    assert!(
+        apps.is_empty(),
+        "expected the refused deploy not to create an Application, got {applications}"
+    );
+
+    let target = deploy::source_target(&builder.machine, &dir, None, &[]);
+    assert_eq!(
+        confirmation, target,
+        "expected the refused deploy to offer the current source target's confirmation"
+    );
+
+    let flags = deploy::source_flags(confirmation);
+    let run = deploy::deploy(&builder.machine, &dir, &flags);
     world.audit.keep_run(&run, "vibe deploy");
     let deployed = Deployed::of(&run);
     assert_eq!(deployed.application, reference::APPLICATION);

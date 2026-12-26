@@ -448,7 +448,7 @@ impl Storage {
             ));
         }
         api.share_with_everyone(name);
-        let sent = api.send_version(
+        let sent = api.send_version_verified(
             name,
             &version_body_with_kinds(&fixture_bundle(file), declared),
         );
@@ -981,6 +981,75 @@ pub fn place(path: &Path, bytes: &[u8]) {
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", parent.display()));
     }
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
+}
+
+/// The reserved directory beneath a storage root that holds private
+/// namespaces (CONTRACT.md, "Private files").
+pub fn private_root(root: &Path) -> PathBuf {
+    root.join(".vibe-staging").join("private-v1")
+}
+
+/// The directory of an Application private namespace preserved from
+/// before step 29, named by the Application name as the old layout did.
+/// Old User-scoped files before #198 live beside these in the same
+/// reserved subtree and are never erased by an upgrade, expiry or reuse.
+pub fn legacy_private_application(root: &Path, application: &str) -> PathBuf {
+    let mut input = b"application\0".to_vec();
+    input.extend_from_slice(application.as_bytes());
+    private_root(root).join(crate::body::sha256_hex(&input))
+}
+
+/// The old User-scoped directory of `application` and `user` before
+/// #198; it is never erased or exposed by the platform.
+pub fn legacy_private_user(root: &Path, application: &str, user: &str) -> PathBuf {
+    let mut input = b"user\0".to_vec();
+    input.extend_from_slice(application.as_bytes());
+    input.push(0);
+    input.extend_from_slice(user.as_bytes());
+    private_root(root).join(crate::body::sha256_hex(&input))
+}
+
+/// The portable marker inside a storage root's reserved private subtree
+/// that matches the root to the installation's durable identity.
+pub fn private_marker(root: &Path) -> PathBuf {
+    private_root(root).join(".vibe-installation")
+}
+
+/// The private namespace directory holding one `docs/file` of `text`.
+pub fn private_namespace_with_file(root: &Path, text: &str) -> PathBuf {
+    let needle = format!("/docs/file ({} bytes)", text.len());
+    let stored = tree(root);
+    let matching: Vec<&String> = stored
+        .iter()
+        .filter(|line| line.ends_with(&needle))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected one private file of {} bytes in {stored:?}",
+        text.len()
+    );
+    root.join(matching[0].strip_suffix(&needle).unwrap())
+}
+
+/// Copies the whole storage root, hidden entries, modes and extended
+/// attributes included, to a new path as an offline backup or restore.
+pub fn copy_storage_root(from: &Path, to: &Path) {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .unwrap_or_else(|e| panic!("cannot create {}: {e}", parent.display()));
+    }
+    let mut cp = Command::new("/usr/bin/cp");
+    cp.env_clear().args(["-a", "--"]).arg(from).arg(to);
+    let finished = run_to_exit(cp, Duration::from_secs(60))
+        .unwrap_or_else(|problem| panic!("cannot copy {}: {problem}", from.display()));
+    assert!(
+        finished.status.is_some_and(|status| status.success()),
+        "cp -a {} {} failed: {}",
+        from.display(),
+        to.display(),
+        finished.stderr
+    );
 }
 
 /// Every entry under `dir`, not following links, as `<relative path>` plus

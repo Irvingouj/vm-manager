@@ -306,7 +306,7 @@ fn a_second_version_and_a_go_back_are_served_by_the_same_process() {
         "{}\n// the second Version\n",
         fixture_bundle("engine-process.js")
     );
-    api.send_version(APP, &version_body(&second_bundle))
+    api.send_version_verified(APP, &version_body(&second_bundle))
         .expect_status(201);
     let served = vm.request(APP, "/plain").as_user(&alice()).send();
     served.expect_status(200);

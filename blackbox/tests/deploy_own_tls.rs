@@ -212,9 +212,10 @@ fn the_two_variables_name_the_files_of_certs_mounted_read_only() {
         vec![
             ("/etc/vibe/ca".to_owned(), true),
             ("/etc/vibe/certs".to_owned(), true),
+            ("/var/lib/vibe/git-data".to_owned(), false),
             ("/var/lib/vibe/storage".to_owned(), false)
         ],
-        "expected vibe's mounts, merged, to be /etc/vibe/ca and /etc/vibe/certs read-only and /var/lib/vibe/storage read-write"
+        "expected vibe's mounts, merged, to be /etc/vibe/ca and /etc/vibe/certs read-only and Git and Storage read-write"
     );
 }
 
@@ -228,7 +229,7 @@ fn the_hardening_of_vibe_is_left_as_compose_yaml_gives_it() {
         let name = name.as_str().unwrap_or_default();
         assert!(
             ["ports", "environment", "volumes"].contains(&name),
-            "expected {OWN_TLS} to change only vibe's ports, environment and mounts (read-only root, no capability, no-new-privileges, the image's user, no tmpfs, its command: as compose.yaml gives them); it sets {name:?}"
+            "expected {OWN_TLS} to change only vibe's ports, environment and mounts (read-only root, no capability, no-new-privileges, the image's user, private /tmp tmpfs, its command: as compose.yaml gives them); it sets {name:?}"
         );
     }
 }

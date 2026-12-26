@@ -172,7 +172,7 @@ fn finishing_on_a_new_version_leaves_the_older_requests_body_and_logs_intact() {
     // the other User's request has finished on a different Version.
     let within = Duration::from_secs(5);
     assert!(first.wait_interim(within).is_some());
-    api.send_bundle("board", &prints_bundle("v2", 1))
+    api.send_bundle_verified("board", &prints_bundle("v2", 1))
         .expect_status(201);
     let second = printed(vm, "/second", &[Print::new("warn", "newer")]);
     assert_eq!(second.expect_status(200).json()["marker"], "v2");
@@ -347,7 +347,7 @@ fn what_is_printed_while_loading_is_first_in_the_requests_own_entry() {
         "expected the loading lines first, then the request's own, {entry}"
     );
 
-    api.send_bundle("board", &prints_bundle("v2", 1))
+    api.send_bundle_verified("board", &prints_bundle("v2", 1))
         .expect_status(201);
     let third = quiet(&own.vm, "/");
     let (entry, _) = wait_for_entry(&api, "board", &third.request_id());
@@ -863,7 +863,7 @@ fn more_than_64_kib_of_messages_keeps_what_came_first() {
 fn entries_stay_when_a_version_is_gone_back_from() {
     let own = board(0);
     let api = own.vm.api_as(&installer());
-    api.send_bundle("board", &prints_bundle("v2", 0))
+    api.send_bundle_verified("board", &prints_bundle("v2", 0))
         .expect_status(201);
     let on_two = printed(&own.vm, "/", &[Print::new("log", "served by two")]);
     let (entry, _) = wait_for_entry(&api, "board", &on_two.request_id());

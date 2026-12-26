@@ -2,7 +2,7 @@
 #
 #   docker compose -f compose.yaml -f compose.own-postgres.yaml up -d
 #
-# There is no postgres service and no volume then. The values, from .env:
+# Only the git-data volume remains. The values, from .env:
 #   VIBE_DATABASE_URL  required. postgres://<role>:<password>@<host>:<port>/<database>:
 #                      your Postgres 18 and the platform database in it, as a
 #                      role that may create databases and roles and is not a
@@ -23,7 +23,8 @@ services:
     environment:
       VIBE_DATABASE_URL: ${VIBE_DATABASE_URL:?VIBE_DATABASE_URL is required in .env with compose.own-postgres.yaml, the address of your Postgres 18 and the platform database}
 
-volumes: !reset {}
+volumes:
+  postgres-data: !reset null
 
 configs:
   postgres-first-start: !reset null

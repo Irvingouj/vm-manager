@@ -1898,6 +1898,45 @@ pub fn configured(install: &Install) -> Value {
     })
 }
 
+/// The same private scratch space in Compose and in Docker's HostConfig.
+pub fn assert_git_tmpfs(options: &str) {
+    let words: Vec<_> = options.split(',').collect();
+    for required in ["noexec", "nosuid", "nodev", "uid=65532", "gid=65532"] {
+        assert!(words.contains(&required), "missing {required} in {options}");
+    }
+    assert!(words.iter().any(|w| matches!(*w, "mode=0700" | "mode=700")));
+    assert!(words.iter().any(|w| matches!(
+        *w,
+        "size=268435456" | "size=256m" | "size=256M" | "size=262144k"
+    )));
+    assert!(
+        !words
+            .iter()
+            .any(|w| matches!(*w, "ro" | "exec" | "suid" | "dev"))
+    );
+}
+
+/// Check the Git mounts independently of the CA, TLS and Storage binds.
+pub fn assert_git_mounts(vibe: &Value) {
+    assert_eq!(vibe["Config"]["User"], "65532:65532");
+    let env = vibe["Config"]["Env"].as_array().unwrap();
+    for assignment in ["XDG_DATA_HOME=/var/lib/vibe/git-data", "TMPDIR=/tmp"] {
+        assert!(env.iter().any(|v| v == assignment), "missing {assignment}");
+    }
+    let tmp = vibe["HostConfig"]["Tmpfs"].as_object().unwrap();
+    assert_eq!(tmp.len(), 1);
+    assert_git_tmpfs(tmp["/tmp"].as_str().unwrap());
+    let git = vibe["Mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["Destination"] == "/var/lib/vibe/git-data")
+        .unwrap();
+    assert_eq!(git["Type"], "volume");
+    assert_eq!(git["RW"], true);
+    assert!(git["Name"].as_str().unwrap().ends_with("git-data"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

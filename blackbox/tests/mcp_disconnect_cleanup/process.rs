@@ -227,7 +227,7 @@ fn process_children(pid: u32, edges: &mut usize) -> Result<Option<Vec<u32>>, Str
 /// every thread of every visited process. The root is included in the node
 /// limit but not in the returned list; cycles and repeated children are
 /// visited once.
-fn descendants_of(root_pid: u32) -> Result<Vec<u32>, String> {
+pub(super) fn descendants_of(root_pid: u32) -> Result<Vec<u32>, String> {
     require_procfs_mounted()?;
     let mut visited = BTreeSet::new();
     visited.insert(root_pid);

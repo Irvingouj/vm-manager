@@ -39,16 +39,25 @@ words! {
         Job => "/v1/applications/{name}/jobs/{id}",
         Secret => "/v1/applications/{name}/secrets/{binding}",
         Versions => "/v1/applications/{name}/versions",
+        Source => "/v1/applications/{name}/source",
+        Pushes => "/v1/applications/{name}/pushes",
+        GitDiscovery => "/v1/applications/{name}/git/{application_id}/info/refs",
+        GitUpload => "/v1/applications/{name}/git/{application_id}/git-upload-pack",
+        GitReceive => "/v1/applications/{name}/git/{application_id}/git-receive-pack",
         Drift => "/v1/applications/{name}/drift",
         AdminDrift => "/v1/admin/drift",
         Version => "/v1/applications/{name}/versions/{number}",
         VersionStatic => "/v1/applications/{name}/versions/{number}/static",
         StaticMissing => "/v1/applications/{name}/static/missing",
         StaticFile => "/v1/applications/{name}/static/files/{sha256}",
+        StaticMissingById => "/v1/applications/{name}/static/{application_id}/missing",
+        StaticFileById => "/v1/applications/{name}/static/{application_id}/files/{sha256}",
         GoBack => "/v1/applications/{name}/go-back",
         Logs => "/v1/applications/{name}/logs",
         Contributors => "/v1/applications/{name}/contributors",
         Sharing => "/v1/applications/{name}/sharing",
+        Delete => "/v1/applications/{name}/delete",
+        Restore => "/v1/admin/applications/{name}/restore",
         Disable => "/v1/applications/{name}/disable",
         Enable => "/v1/applications/{name}/enable",
         AdminApplications => "/v1/admin/applications",
@@ -72,6 +81,7 @@ words! {
         DirectoryGroups => "/v1/directory-groups",
         Limits => "/v1/limits",
         Limit => "/v1/limits/{name}",
+        Retention => "/v1/retention",
     }
 }
 
@@ -100,6 +110,19 @@ pub(crate) enum ApiPath<'a> {
         binding: &'a str,
     },
     Versions(&'a str),
+    Source(&'a str),
+    Pushes(&'a str),
+    GitDiscovery(&'a str, i64),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Native Git builds this service path")
+    )]
+    GitUpload(&'a str, i64),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Native Git builds this service path")
+    )]
+    GitReceive(&'a str, i64),
     Drift(&'a str),
     AdminDrift,
     Version(&'a str, u64),
@@ -113,16 +136,43 @@ pub(crate) enum ApiPath<'a> {
     )]
     VersionStatic(&'a str, u64),
     /// Which static files an Application's name lacks.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "legacy clients use the name-only static paths; the tool uses the identity paths"
+        )
+    )]
     StaticMissing(&'a str),
     /// A static file sent for an Application's name, by its SHA-256.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "legacy clients use the name-only static paths; the tool uses the identity paths"
+        )
+    )]
     StaticFile {
         application: &'a str,
+        sha256: &'a str,
+    },
+    /// Which static files an Application's identity lacks.
+    StaticMissingById {
+        application: &'a str,
+        id: i64,
+    },
+    /// A static file sent for an Application's identity, by its SHA-256.
+    StaticFileById {
+        application: &'a str,
+        id: i64,
         sha256: &'a str,
     },
     GoBack(&'a str),
     Logs(&'a str),
     Contributors(&'a str),
     Sharing(&'a str),
+    Delete(&'a str),
+    Restore(&'a str),
     Disable(&'a str),
     Enable(&'a str),
     AdminApplications,
@@ -157,6 +207,8 @@ pub(crate) enum ApiPath<'a> {
     Limits,
     /// One limit, by name, set or put back.
     Limit(&'a str),
+    /// The installation's retention period for future deletions.
+    Retention,
 }
 
 impl ApiPath<'_> {
@@ -176,16 +228,25 @@ impl ApiPath<'_> {
             Self::Job { .. } => ApiPattern::Job,
             Self::Secret { .. } => ApiPattern::Secret,
             Self::Versions(_) => ApiPattern::Versions,
+            Self::Source(_) => ApiPattern::Source,
+            Self::Pushes(_) => ApiPattern::Pushes,
+            Self::GitDiscovery(..) => ApiPattern::GitDiscovery,
+            Self::GitUpload(..) => ApiPattern::GitUpload,
+            Self::GitReceive(..) => ApiPattern::GitReceive,
             Self::Drift(_) => ApiPattern::Drift,
             Self::AdminDrift => ApiPattern::AdminDrift,
             Self::Version(..) => ApiPattern::Version,
             Self::VersionStatic(..) => ApiPattern::VersionStatic,
             Self::StaticMissing(_) => ApiPattern::StaticMissing,
             Self::StaticFile { .. } => ApiPattern::StaticFile,
+            Self::StaticMissingById { .. } => ApiPattern::StaticMissingById,
+            Self::StaticFileById { .. } => ApiPattern::StaticFileById,
             Self::GoBack(_) => ApiPattern::GoBack,
             Self::Logs(_) => ApiPattern::Logs,
             Self::Contributors(_) => ApiPattern::Contributors,
             Self::Sharing(_) => ApiPattern::Sharing,
+            Self::Delete(_) => ApiPattern::Delete,
+            Self::Restore(_) => ApiPattern::Restore,
             Self::Disable(_) => ApiPattern::Disable,
             Self::Enable(_) => ApiPattern::Enable,
             Self::AdminApplications => ApiPattern::AdminApplications,
@@ -209,6 +270,7 @@ impl ApiPath<'_> {
             Self::DirectoryGroups => ApiPattern::DirectoryGroups,
             Self::Limits => ApiPattern::Limits,
             Self::Limit(_) => ApiPattern::Limit,
+            Self::Retention => ApiPattern::Retention,
         }
     }
 
@@ -259,17 +321,21 @@ impl fmt::Display for ApiPath<'_> {
     /// The pattern with each `{capture}` filled by its part, in order.
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let number;
-        let (first, second): (Option<&str>, Option<&str>) = match self {
+        let (first, second, third): (Option<&str>, Option<&str>, Option<&str>) = match self {
             Self::Application(a)
             | Self::Jobs(a)
             | Self::Secrets { application: a }
             | Self::Versions(a)
+            | Self::Source(a)
+            | Self::Pushes(a)
             | Self::Drift(a)
             | Self::StaticMissing(a)
             | Self::GoBack(a)
             | Self::Logs(a)
             | Self::Contributors(a)
             | Self::Sharing(a)
+            | Self::Delete(a)
+            | Self::Restore(a)
             | Self::Disable(a)
             | Self::Enable(a)
             | Self::AdminResource(a)
@@ -281,21 +347,39 @@ impl fmt::Display for ApiPath<'_> {
             | Self::OutboundHost(a)
             | Self::Group(a)
             | Self::GroupMembers(a)
-            | Self::Limit(a) => (Some(a), None),
+            | Self::Limit(a) => (Some(a), None, None),
+            Self::GitDiscovery(a, n)
+            | Self::GitUpload(a, n)
+            | Self::GitReceive(a, n)
+            | Self::StaticMissingById {
+                application: a,
+                id: n,
+            } => {
+                number = n.to_string();
+                (Some(a), Some(number.as_str()), None)
+            }
             Self::Version(a, n) | Self::VersionStatic(a, n) => {
                 number = n.to_string();
-                (Some(a), Some(number.as_str()))
+                (Some(a), Some(number.as_str()), None)
             }
-            Self::GroupAccess { resource, group } => (Some(resource), Some(group)),
-            Self::Job { application, id } => (Some(application), Some(id)),
+            Self::StaticFileById {
+                application,
+                id,
+                sha256,
+            } => {
+                number = id.to_string();
+                (Some(application), Some(number.as_str()), Some(sha256))
+            }
+            Self::GroupAccess { resource, group } => (Some(resource), Some(group), None),
+            Self::Job { application, id } => (Some(application), Some(id), None),
             Self::Secret {
                 application,
                 binding,
-            } => (Some(application), Some(binding)),
+            } => (Some(application), Some(binding), None),
             Self::StaticFile {
                 application,
                 sha256,
-            } => (Some(application), Some(sha256)),
+            } => (Some(application), Some(sha256), None),
             Self::Me
             | Self::Installation
             | Self::ToolSignIns
@@ -313,9 +397,10 @@ impl fmt::Display for ApiPath<'_> {
             | Self::Administrators
             | Self::Groups
             | Self::DirectoryGroups
-            | Self::Limits => (None, None),
+            | Self::Limits
+            | Self::Retention => (None, None, None),
         };
-        let mut parts = [first, second].into_iter().flatten();
+        let mut parts = [first, second, third].into_iter().flatten();
         let mut rest = self.pattern().word();
         // A capture with no part would be a variant that does not carry
         // what its pattern has: written as nothing (and found by the test
@@ -331,6 +416,15 @@ impl fmt::Display for ApiPath<'_> {
     }
 }
 
+/// Git builds each service path from this remote.
+pub(crate) fn git_remote(
+    application: &crate::application_name::ApplicationName,
+    id: i64,
+) -> String {
+    let discovery = ApiPath::GitDiscovery(application, id).to_string();
+    discovery.trim_end_matches("/info/refs").to_owned()
+}
+
 /// The queries the API's paths take, one type each, which the server reads
 /// and the tool writes (ADR 0030). A member's type is a parameter: the server
 /// reads each as the checked type of its own (a [`crate`] `Limit`, a name
@@ -338,6 +432,11 @@ impl fmt::Display for ApiPath<'_> {
 /// Builder gave them, so that the API's refusal is what the Builder reads.
 pub(crate) mod shape {
     use serde::{Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize)]
+    pub(crate) struct SourceQuery<T> {
+        pub(crate) commit: Option<T>,
+    }
 
     #[derive(Deserialize, Serialize)]
     pub(crate) struct DriftQuery<A> {
@@ -434,6 +533,11 @@ mod tests {
             ApiPath::Oidc,
             ApiPath::Applications,
             ApiPath::Application(name),
+            ApiPath::GitDiscovery(name, 7),
+            ApiPath::GitUpload(name, 7),
+            ApiPath::GitReceive(name, 7),
+            ApiPath::Source(name),
+            ApiPath::Pushes(name),
             ApiPath::Versions(name),
             ApiPath::Version(name, 7),
             ApiPath::VersionStatic(name, 7),
@@ -442,7 +546,17 @@ mod tests {
                 application: name,
                 sha256: group,
             },
+            ApiPath::StaticMissingById {
+                application: name,
+                id: 7,
+            },
+            ApiPath::StaticFileById {
+                application: name,
+                id: 7,
+                sha256: group,
+            },
             ApiPath::GoBack(name),
+            ApiPath::Delete(name),
             ApiPath::Logs(name),
             ApiPath::Drift(name),
             ApiPath::Contributors(name),
@@ -459,6 +573,7 @@ mod tests {
             },
             ApiPath::Disable(name),
             ApiPath::Enable(name),
+            ApiPath::Restore(name),
             ApiPath::AdminApplications,
             ApiPath::AdminDrift,
             ApiPath::AdminResources,
@@ -484,6 +599,7 @@ mod tests {
             ApiPath::DirectoryGroups,
             ApiPath::Limits,
             ApiPath::Limit(name),
+            ApiPath::Retention,
         ]
     }
 
@@ -501,7 +617,14 @@ mod tests {
                     &get(
                         |matched: MatchedPath, parts: axum::http::request::Parts| async move {
                             let seen: Vec<String> = [
-                                "name", "number", "group", "entry", "sha256", "binding", "id",
+                                "name",
+                                "number",
+                                "application_id",
+                                "group",
+                                "entry",
+                                "sha256",
+                                "binding",
+                                "id",
                             ]
                             .iter()
                             .filter_map(|capture| {
@@ -583,6 +706,19 @@ mod tests {
                     ApiPath::Version(..) | ApiPath::VersionStatic(..) => {
                         format!("name={} number=7", encoded(name))
                     }
+                    ApiPath::GitDiscovery(..)
+                    | ApiPath::GitUpload(..)
+                    | ApiPath::GitReceive(..)
+                    | ApiPath::StaticMissingById { .. } => {
+                        format!("name={} application_id=7", encoded(name))
+                    }
+                    ApiPath::StaticFileById { .. } => {
+                        format!(
+                            "name={} application_id=7 sha256={}",
+                            encoded(name),
+                            encoded(group)
+                        )
+                    }
                     ApiPath::StaticFile { .. } => {
                         format!("name={} sha256={}", encoded(name), encoded(group))
                     }
@@ -613,7 +749,8 @@ mod tests {
                     | ApiPath::Administrators
                     | ApiPath::Groups
                     | ApiPath::DirectoryGroups
-                    | ApiPath::Limits => String::new(),
+                    | ApiPath::Limits
+                    | ApiPath::Retention => String::new(),
                     _ => format!("name={}", encoded(name)),
                 };
                 assert_eq!(captures, expected, "{sent}");

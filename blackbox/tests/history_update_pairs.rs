@@ -5,7 +5,7 @@ use blackbox::history::{APP, Change, assert_change, history, platform_sql, send_
 use blackbox::history_earlier::{CURRENT_FORM, assert_form};
 use blackbox::out_of_reach::{CaptureTrigger, ON_UPDATE, assert_answer, capture_triggers, refused};
 use blackbox::own_database::{Migration, Own, OwnDatabase, assert_ok, ident, own_execute};
-use blackbox::people::alice;
+use blackbox::people::{administrator, alice};
 use blackbox::scenario::assert_rows;
 use blackbox::vm::VmOptions;
 use serde_json::json;
@@ -496,6 +496,79 @@ fn a_migration_cannot_disable_rename_or_drop_the_update_row_trigger() {
     assert_eq!(update_trigger(&db), original);
 }
 
+fn return_to_form_four(db: &OwnDatabase) {
+    // Recreate the earlier trigger set without touching the statement
+    // triggers, the migration ledger or the Application's rows.
+    for trigger in capture_triggers(db) {
+        if trigger.table == "items" && trigger.tgtype & ROW != 0 {
+            db.rows(&format!("DROP TRIGGER {} ON items", ident(&trigger.name)));
+        }
+    }
+    let earlier = capture_triggers(db);
+    assert!(!earlier.is_empty() && earlier.iter().all(|t| t.tgtype & ROW == 0));
+    let admin = platform_sql(db);
+    assert_eq!(
+        admin
+            .value("UPDATE own_databases SET form = 4 WHERE ready RETURNING form")
+            .as_deref(),
+        Some("4")
+    );
+}
+
+#[test]
+fn a_retained_application_upgrades_before_restore_and_keeps_its_deadline_and_history() {
+    let own = Own::start();
+    let db = own.install(APP, &[items(&[])]);
+    write(&own, "UPDATE items SET v = 11 WHERE id = 1");
+    let before = history(&db);
+    assert_eq!(before.len(), 1);
+    let deleted = own
+        .api()
+        .post("/v1/applications/board/delete", &json!({"confirm":APP}))
+        .expect_status(200)
+        .json();
+    let deadline = blackbox::own_database::literal(deleted["expires_at"].as_str().unwrap());
+    let stopped = blackbox::storage::kill(own.vm);
+    return_to_form_four(&db);
+    let upgraded = Own {
+        vm: stopped.start(),
+    };
+    let sql = platform_sql(&db);
+    assert_form(&db, CURRENT_FORM);
+    update_trigger(&db);
+    assert_eq!(
+        sql.value(&format!(
+            "SELECT expires_at = {deadline}::timestamptz FROM applications WHERE name='board'"
+        ))
+        .as_deref(),
+        Some("t")
+    );
+    upgraded.vm.get_as(&alice(), APP, "/").expect_status(404);
+    upgraded
+        .vm
+        .api_as(&administrator())
+        .post("/v1/admin/applications/board/restore", &json!({}))
+        .expect_status(200);
+    assert_eq!(db.column("SELECT v FROM items WHERE id=1"), ["11"]);
+    assert_eq!(history(&db), before);
+    let request = write(&upgraded, "UPDATE items SET v = 12 WHERE id = 1");
+    let after = history(&db);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0], before[0]);
+    assert_change(
+        &after[1],
+        &Change::by(&alice().id, "user", &request)
+            .on("public", "items")
+            .update(
+                json!({"id":1}),
+                json!({"id":1,"v":11}),
+                json!({"id":1,"v":12}),
+                json!(["v"]),
+            ),
+        "first update after restore",
+    );
+}
+
 #[test]
 fn startup_upgrades_form_four_once_preserving_history_and_statement_capture() {
     let own = Own::start();
@@ -505,23 +578,7 @@ fn startup_upgrades_form_four_once_preserving_history_and_statement_capture() {
     assert_eq!(before.len(), 1);
     let platform = own.vm.platform().clone();
     drop(own);
-
-    // Recreate the earlier trigger set without touching the statement
-    // triggers, the migration ledger or the Application's rows.
-    for trigger in capture_triggers(&db) {
-        if trigger.table == "items" && trigger.tgtype & ROW != 0 {
-            db.rows(&format!("DROP TRIGGER {} ON items", ident(&trigger.name)));
-        }
-    }
-    let earlier = capture_triggers(&db);
-    assert!(!earlier.is_empty() && earlier.iter().all(|t| t.tgtype & ROW == 0));
-    let admin = platform_sql(&db);
-    assert_eq!(
-        admin
-            .value("UPDATE own_databases SET form = 4 WHERE ready RETURNING form")
-            .as_deref(),
-        Some("4")
-    );
+    return_to_form_four(&db);
     let options = VmOptions::new().platform(&platform);
     let upgraded = Own::start_with(&options);
     update_trigger(&db);

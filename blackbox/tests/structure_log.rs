@@ -6,8 +6,11 @@
 //!
 //! - anything on the program's side but that file prints (`std::io::stdout`
 //!   or `stderr` by any name, the print macros); the tool,
-//!   `crates/vibe/src/tool/`, talks to a person and prints, and `main.rs`
-//!   prints what a command line gets wrong, each line pinned by its text;
+//!   `crates/vibe/src/tool/`, talks to a person and prints, `main.rs`
+//!   prints what a command line gets wrong, and the MCP process guard writes
+//!   its one fixed readiness byte to its standard output, the private
+//!   readiness socket the parent gave it (not logging; docs/adr/0048), each
+//!   line pinned by its text;
 //! - a `tracing` event, span or subscriber, or the `log` crate's macros,
 //!   are used outside that file, by any import form;
 //! - another logging crate is declared in any manifest, however;
@@ -48,6 +51,16 @@ const MAIN: &str = "crates/vibe/src/main.rs";
 const ENGINE_CHANNELS: &str = "crates/engine/src/child.rs";
 const ENGINE_CHANNEL_PRINTS: [&str; 1] = ["std::io::stdout in fn output"];
 
+/// The MCP process guard's private readiness channel. Its standard output is
+/// not a stream it logs to: the parent gives it a readiness socket as
+/// standard output and waits for the one fixed readiness byte before starting
+/// the command in the guard's private process group (docs/adr/0048). Only
+/// that fixed byte belongs on this socket, written by `write_ready`; stdout
+/// in another function, stderr, the print macros or a second print are
+/// refused. Exact, by its text, so that a line that prints is looked at.
+const GUARD_CHANNELS: &str = "crates/vibe/src/child/guard.rs";
+const GUARD_CHANNEL_PRINTS: [&str; 1] = ["std::io::stdout in fn write_ready"];
+
 /// What `main.rs` prints, each by its text: what a command line gets wrong,
 /// and the tool's ending. Exact: replacing one of them is a new line to look
 /// at.
@@ -70,7 +83,7 @@ const BY_NAME: [(&str, usize); 0] = [];
 /// ordinary course is `info`), which no test can apply to a name; this table
 /// is the record of what was chosen, and it is read both ways against the
 /// source (ADR 0028). Adding an event, or changing a level, is a line here.
-const EVENTS: [(&str, &str); 106] = [
+const EVENTS: [(&str, &str); 108] = [
     ("accept-failed", "Warn"),
     ("administrators-changed", "Info"),
     ("answer-not-written", "Error"),
@@ -144,6 +157,8 @@ const EVENTS: [(&str, &str); 106] = [
     ("randomness-failed", "Error"),
     ("request", "Info"),
     ("resource-changed", "Info"),
+    ("retention-put-back", "Info"),
+    ("retention-set", "Info"),
     ("resource-location-changed", "Info"),
     ("resource-login-failed", "Warn"),
     ("resource-login-warning", "Warn"),
@@ -215,6 +230,7 @@ fn disallowed_prints(found: &Program) -> Vec<String> {
     let mut problems = Vec::new();
     let mut main_prints: Vec<&str> = Vec::new();
     let mut engine_prints: Vec<&str> = Vec::new();
+    let mut guard_prints: Vec<&str> = Vec::new();
     for (file, what) in &found.prints {
         if file == LOG || file.starts_with(TOOL) {
             continue;
@@ -227,6 +243,10 @@ fn disallowed_prints(found: &Program) -> Vec<String> {
             engine_prints.push(what);
             continue;
         }
+        if file == GUARD_CHANNELS {
+            guard_prints.push(what);
+            continue;
+        }
         problems.push(format!(
             "{file} prints ({what}): the program's log is made by `crate::log::report` and \
              written by its one layer (docs/adr/0028); a line printed beside it is not a \
@@ -236,7 +256,7 @@ fn disallowed_prints(found: &Program) -> Vec<String> {
     main_prints.sort_unstable();
     let mut expected: Vec<&str> = MAIN_PRINTS.to_vec();
     expected.sort_unstable();
-    if main_prints != expected {
+    if !main_prints.is_empty() && main_prints != expected {
         problems.push(format!(
             "{MAIN} prints {main_prints:?} and this test knows {expected:?}: what the program \
              has to say while it serves is a record; a command line's own message is a new \
@@ -255,6 +275,17 @@ fn disallowed_prints(found: &Program) -> Vec<String> {
              engine process prints nothing; what it has to say crosses the channels"
         ));
     }
+    guard_prints.sort_unstable();
+    let mut expected: Vec<&str> = GUARD_CHANNEL_PRINTS.to_vec();
+    expected.sort_unstable();
+    if !guard_prints.is_empty() && guard_prints != expected {
+        problems.push(format!(
+            "{GUARD_CHANNELS} names a standard stream {guard_prints:?} and this test knows \
+             {expected:?}, the guard's one fixed readiness byte on its private readiness \
+             socket, written by write_ready (docs/adr/0048). The guard sends no log; stderr, \
+             the print macros or a second print are refused"
+        ));
+    }
     problems
 }
 
@@ -268,6 +299,25 @@ fn only_the_log_writes_to_the_program_s_standard_streams() {
         found.prints.iter().any(|(file, _)| file == LOG),
         "{LOG}: the writer was not found"
     );
+    for (file, known) in [
+        (MAIN, MAIN_PRINTS.as_slice()),
+        (ENGINE_CHANNELS, ENGINE_CHANNEL_PRINTS.as_slice()),
+        (GUARD_CHANNELS, GUARD_CHANNEL_PRINTS.as_slice()),
+    ] {
+        let mut prints: Vec<&str> = found
+            .prints
+            .iter()
+            .filter(|(path, _)| path == file)
+            .map(|(_, what)| what.as_str())
+            .collect();
+        prints.sort_unstable();
+        let mut expected: Vec<&str> = known.to_vec();
+        expected.sort_unstable();
+        assert_eq!(
+            prints, expected,
+            "{file}: expected the exception's exact pinned print(s)"
+        );
+    }
 }
 
 /// The `Instrument` trait of `tracing` is what carries a request's span to
@@ -779,6 +829,76 @@ fn the_exceptions_are_counted_and_the_rest_fails() {
         "log::record_type! { A = \"same-name\", Info {} } log::record_type! { B = \"same-name\", Warn {} }".to_owned(),
     )]);
     assert!(!event_problems(&two_events, &[]).is_empty());
+}
+
+#[test]
+fn the_guard_readiness_print_is_the_only_guard_exception() {
+    let allowed =
+        "fn write_ready() { let mut out = std::io::stdout().lock(); let _ = out.flush(); }";
+    let accepted = read_one(GUARD_CHANNELS, allowed);
+    assert!(
+        disallowed_prints(&accepted).is_empty(),
+        "{:?}",
+        disallowed_prints(&accepted)
+    );
+    assert_eq!(
+        accepted.prints,
+        vec![(
+            GUARD_CHANNELS.to_owned(),
+            GUARD_CHANNEL_PRINTS[0].to_owned()
+        )]
+    );
+    for (why, sample) in [
+        (
+            "a second stdout in write_ready",
+            "fn write_ready() { let _ = std::io::stdout(); let _ = std::io::stdout(); }",
+        ),
+        (
+            "a second stdout in another guard function",
+            "fn write_ready() { let _ = std::io::stdout(); } fn again() { let _ = std::io::stdout(); }",
+        ),
+        (
+            "stderr in write_ready",
+            "fn write_ready() { let _ = std::io::stderr(); }",
+        ),
+        (
+            "stdout in a different guard function",
+            "fn write_ready() { let _ = std::io::stdout(); } fn other() { let _ = std::io::stdout(); }",
+        ),
+        (
+            "stderr beside stdout in write_ready",
+            "fn write_ready() { let _ = std::io::stdout(); let _ = std::io::stderr(); }",
+        ),
+        (
+            "a println! in guard.rs",
+            "fn write_ready() { let _ = std::io::stdout(); } fn helper() { println!(\"ready\"); }",
+        ),
+        (
+            "a print! in guard.rs",
+            "fn write_ready() { let _ = std::io::stdout(); } fn helper() { print!(\"ready\"); }",
+        ),
+    ] {
+        let found = read_one(GUARD_CHANNELS, sample);
+        assert!(
+            !found.prints.is_empty(),
+            "{why}: the sample did not print: {sample}"
+        );
+        assert!(
+            !disallowed_prints(&found).is_empty(),
+            "{why}: the guard exception accepted a second or wrong print: {sample}"
+        );
+    }
+    // The existing engine exception remains exact and independent.
+    let engine = read_one(
+        ENGINE_CHANNELS,
+        "fn output() { let _ = std::io::stdout(); }",
+    );
+    assert!(disallowed_prints(&engine).is_empty());
+    let bad_engine = read_one(
+        ENGINE_CHANNELS,
+        "fn output() { let _ = std::io::stdout(); let _ = std::io::stderr(); }",
+    );
+    assert!(!disallowed_prints(&bad_engine).is_empty());
 }
 
 #[test]

@@ -13,9 +13,9 @@ use std::fs;
 use blackbox::Vm;
 use blackbox::api::marked_bundle;
 use blackbox::deploy::{
-    BUILDERS, DEPLOY_TIMEOUT, Deployed, MANIFEST_DESCRIPTION, commit_all, deploy, deploy_args,
-    deploy_in_words, deploy_project, deploy_with_env, init_repository, path_without_git,
-    path_without_node, project_tree, signed_in, tool_path,
+    BUILDERS, DEPLOY_TIMEOUT, Deployed, MANIFEST_DESCRIPTION, commit_all, deploy, deploy_approved,
+    deploy_args, deploy_in_words, deploy_project, deploy_with_env, init_repository,
+    path_without_git, path_without_node, project_tree, signed_in, tool_path,
 };
 use blackbox::people::{dana, erin};
 use blackbox::project::{manifest_ts, type_errors, write_checked};
@@ -28,7 +28,7 @@ fn the_first_deploy_creates_the_application_with_the_manifests_description() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("deploy-creates", "created-board");
-    let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let deployed = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert!(deployed.created);
     assert_eq!(deployed.version, 1);
     let application = vm
@@ -52,13 +52,13 @@ fn a_later_change_of_the_description_is_not_sent() {
     let vm = vm();
     let machine = signed_in(&vm);
     let project = deploy_project("deploy-description", "described-board");
-    Deployed::of(&deploy(&machine, &project.dir, &[]));
+    Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     project.write(
         "manifest.ts",
         &manifest_ts("described-board", "{}").replace(MANIFEST_DESCRIPTION, "Said otherwise."),
     );
     commit_all(&project.dir, "another description");
-    let second = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let second = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert_eq!(second.version, 2);
     assert!(!second.created);
     assert_eq!(
@@ -132,7 +132,7 @@ fn a_name_taken_by_an_application_not_shared_with_the_user_is_refused_naming_no_
     // dana `not-shared`).
     erins.create_application("taken-board").expect_status(201);
     erins
-        .send_bundle("taken-board", &marked_bundle("erin's"))
+        .send_bundle_verified("taken-board", &marked_bundle("erin's"))
         .expect_status(201);
     erins.create_application("bare-board").expect_status(201);
     for name in ["taken-board", "bare-board"] {
@@ -154,7 +154,7 @@ fn a_name_taken_by_an_application_shared_with_the_user_is_refused_naming_its_con
     let erins = vm.api_as(&erin().in_groups(&["elsewhere"]));
     erins.create_application("taken-board").expect_status(201);
     erins
-        .send_bundle("taken-board", &marked_bundle("erin's"))
+        .send_bundle_verified("taken-board", &marked_bundle("erin's"))
         .expect_status(201);
     blackbox::sharing::share_ok(
         &erins,

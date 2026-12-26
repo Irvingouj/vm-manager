@@ -110,6 +110,8 @@ mod migrate;
 mod problem;
 mod provision;
 mod relay;
+mod retirement;
+pub(crate) use retirement::Claim;
 mod structure;
 
 #[cfg(test)]
@@ -449,7 +451,7 @@ impl OwnDatabases {
                     .query(
                         "SELECT a.name, o.application_id, o.platform_password, o.runtime_password
                          FROM own_databases o JOIN applications a ON a.id = o.application_id
-                         WHERE o.ready",
+                         WHERE NOT a.retiring AND (a.expires_at IS NULL OR a.expires_at > now()) AND o.ready",
                         &[],
                     )
                     .await
@@ -789,13 +791,30 @@ impl OwnDatabases {
         sender: &crate::user::UserId,
         list: &[Migration],
     ) -> Result<(), Problem> {
-        let known = match self.known(name) {
+        // A deleted Application can still have cached credentials during
+        // retention. Check the original binding before repair or migration;
+        // first registration checks it again under the retirement lock.
+        self.platform
+            .pool()
+            .run(async |client: &mut Client| {
+                client
+                    .query_one(
+                        "SELECT id FROM applications WHERE id = $1 AND name = $2
+                           AND expires_at IS NULL AND NOT retiring",
+                        &[&number, &name.as_str()],
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| Problem::unavailable(steps::SET_UP, &e))?;
+        let known = match self.replace_at_use(name, Some(number)).await? {
             Some(own) => own.known,
-            None => match self.replace_at_use(name).await? {
-                Some(own) => own.known,
-                None => self.provision(number, name).await?,
-            },
+            None => self.provision(number, name).await?,
         };
+        if known.number != number {
+            return Err(Problem::NotServed);
+        }
         self.migrate(&known, name, sender, list).await
     }
 
@@ -866,7 +885,12 @@ impl OwnDatabases {
     /// was answered (blackbox/CONTRACT.md, "Shipping: When"). Nothing for an
     /// Application without an own database.
     pub fn ship(&self, application: &ApplicationName) {
-        self.ask_shipment(application, Asked::Unawaited);
+        self.ask_shipment(application, None, Asked::Unawaited);
+    }
+
+    /// The Version can finish migrating after the name has been reused.
+    pub(crate) fn ship_version(&self, application: &ApplicationName, number: i64) {
+        self.ask_shipment(application, Some(number), Asked::Unawaited);
     }
 
     /// Whether `application` has a ready own database this program knows:
@@ -882,7 +906,7 @@ impl OwnDatabases {
     /// database. Before a read of the history; the caller bounds the wait
     /// (the shipment goes on by itself if it stops waiting).
     pub async fn ship_and_wait(&self, application: &ApplicationName) -> bool {
-        match self.ask_shipment(application, Asked::Waited) {
+        match self.ask_shipment(application, None, Asked::Waited) {
             Some((known, Some(ticket))) => known.shipping.wait(ticket).await,
             _ => false,
         }
@@ -895,7 +919,7 @@ impl OwnDatabases {
     pub fn ship_all(&self) {
         let names: Vec<Arc<ApplicationName>> = self.known.read().keys().map(Arc::clone).collect();
         for name in &names {
-            self.ask_shipment(name, Asked::Unawaited);
+            self.ask_shipment(name, None, Asked::Unawaited);
         }
     }
 
@@ -905,9 +929,13 @@ impl OwnDatabases {
     fn ask_shipment(
         &self,
         application: &ApplicationName,
+        expected: Option<i64>,
         asked: Asked,
     ) -> Option<(Arc<Known>, Option<u64>)> {
         let KnownOwn { name, known } = self.known(application)?;
+        if expected.is_some_and(|id| id != known.number) {
+            return None;
+        }
         let relay::Asking { ticket, task } = known.shipping.ask(asked);
         if task == relay::TaskState::Running {
             return Some((known, ticket));
@@ -967,7 +995,7 @@ impl OwnDatabases {
     ) -> Result<Option<Arc<executor::Pool>>, Problem> {
         let KnownOwn { name: key, known } = match self.known(application) {
             Some(found) => found,
-            None => match self.replace_at_use(application).await? {
+            None => match self.replace_at_use(application, None).await? {
                 Some(found) => found,
                 None => return Ok(None),
             },

@@ -182,7 +182,7 @@ impl ResourceCalls {
         let groups = deciding.groups;
         match target {
             Resolved::Own if kind == ResourceKind::Storage => (
-                On::Private(facts.private_files(actor)),
+                On::Private(facts.private_files()),
                 (!activity.is_in_flight()).then(Refusal::no_request),
             ),
             Resolved::Own => {

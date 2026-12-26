@@ -1195,7 +1195,7 @@ pub fn create(vm: &Vm, user: &User, name: &str, description: Option<&str>) {
 /// Sends `fixtures/honest.js` as a Version of `name` as this User, with
 /// these declared Resources; fails unless it is `201`. Returns its number.
 pub fn deploy(vm: &Vm, user: &User, name: &str, declared: &[(&str, &str)]) -> u64 {
-    let answer = vm.api_as(user).send_version(
+    let answer = vm.api_as(user).send_version_verified(
         name,
         &crate::api::version_body_declaring(
             &crate::vm::fixture_bundle(crate::sharing::TRACED),

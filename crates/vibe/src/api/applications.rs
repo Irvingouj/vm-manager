@@ -23,7 +23,7 @@ use super::inputs::{ApiQuery, AppName, Named, VersionPath};
 use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
     ApplicationView, ChangedView, DisabledView, EntryView, GoneBackView, ListedApplicationView,
-    ListedApplicationsView, SwitchedView, VersionView, VersionsView,
+    ListedApplicationsView, SwitchedView, VersionHistory, VersionWithSource,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
 use crate::answer::Answer;
@@ -34,6 +34,56 @@ use crate::registry::{
 };
 use crate::user::User;
 use crate::version_number::VersionNumber;
+
+impl Sends for super::wire::DeleteBody {
+    const FORM: &'static str = r#"{ "confirm": "application name" }"#;
+}
+
+pub(super) async fn delete<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    body: ApiJson<super::wire::DeleteBody>,
+) -> Result<Answer, ApiError> {
+    let editor = host
+        .api()
+        .editor(&name, &signed.user, Contributing::Delete)
+        .await?;
+    if body.read()?.confirm.as_deref() != Some(name.as_str()) {
+        return Err(ApiError::ConfirmationRequired(name));
+    }
+    match editor.delete().await? {
+        Decision::Allowed(expires_at) => Ok(Answer::json(
+            StatusCode::OK,
+            &super::wire::Deleted {
+                application: name,
+                expires_at,
+            },
+        )),
+        Decision::Refused(why) => Err(ApiError::denied_edit(why, Contributing::Delete)),
+    }
+}
+
+pub(super) async fn restore<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(AppName(name)): Named<AppName>,
+    body: ApiJson<NoMembers>,
+) -> Result<Answer, ApiError> {
+    body.read()?;
+    if !host
+        .api()
+        .registry
+        .restore(administrator.authority()?, &name)
+        .await?
+    {
+        return Err(ApiError::NoApplication);
+    }
+    Ok(Answer::json(
+        StatusCode::OK,
+        &super::wire::Restored { application: name },
+    ))
+}
 
 /// `GET /v1/applications`.
 pub(super) async fn list<H: ApiHost>(
@@ -135,7 +185,10 @@ pub(super) async fn version<H: ApiHost>(
     let version = api
         .readable_version(&signed.user, &name, number.map(|number| number.0.0))
         .await?;
-    Ok(Answer::json(StatusCode::OK, &VersionView::of(&version)))
+    Ok(Answer::json(
+        StatusCode::OK,
+        &VersionWithSource::of(&version),
+    ))
 }
 
 /// A method a Version's path does not take. Who may read is decided before
@@ -150,18 +203,20 @@ pub(super) async fn version_then_405<H: ApiHost>(
     wrong: WrongMethod,
 ) -> ApiError {
     let api = host.api();
-    let Some(standing) = (match api.standing(&name, &signed.user).await {
-        Ok(found) => found,
+    let found = match api.registry.admission(&name, &signed.user).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return ApiError::NoApplication,
         Err(error) => return error.into(),
-    }) else {
-        return ApiError::NoApplication;
     };
-    match api.may_read(standing, &signed.user) {
+    match api.may_read(found.standing, &signed.user) {
         Ok(true) => {}
         Ok(false) => return wrong.error(),
         Err(error) => return error,
     }
-    match api.version_of(&name, number.map(|number| number.0.0)).await {
+    match api
+        .version_of(found.id, &name, number.map(|number| number.0.0))
+        .await
+    {
         Ok(_) => wrong.error(),
         Err(error) => error,
     }
@@ -260,7 +315,10 @@ impl Api {
         match created {
             Created::Created(application) => Ok(Answer::json(
                 StatusCode::CREATED,
-                &self.after_change(&application, user)?,
+                &super::wire::IdentifiedApplication {
+                    application_id: Some(application.id),
+                    application: self.after_change(&application, user)?,
+                },
             )),
             Created::NameTaken => Err(ApiError::NameTaken(Taken::Application)),
         }
@@ -283,7 +341,18 @@ impl Api {
             self.administrator_standing(user),
         ) {
             Viewing::Visible { summary, .. } => {
-                Ok(Answer::json(StatusCode::OK, &self.view(&summary)))
+                let view = self.view(&summary);
+                if view.contributor {
+                    Ok(Answer::json(
+                        StatusCode::OK,
+                        &super::wire::IdentifiedApplication {
+                            application_id: Some(application.id),
+                            application: view,
+                        },
+                    ))
+                } else {
+                    Ok(Answer::json(StatusCode::OK, &view))
+                }
             }
             Viewing::GroupsUnknown => Err(ApiError::Unavailable(Unavailable::GroupsUnknown)),
             Viewing::AdministratorsUnknown => {
@@ -324,15 +393,31 @@ impl Api {
         &self,
         name: &ApplicationName,
         user: &User,
-    ) -> Result<(), ApiError> {
-        let standing = self.standing_of(name, user).await?;
-        if !self.may_read(standing, user)? {
-            return Err(ApiError::NotAContributor(Contributing::ReadVersions));
-        }
-        Ok(())
+    ) -> Result<i64, ApiError> {
+        self.check_versions_reader_at(name, user, None).await
     }
 
-    async fn editor<'a>(
+    /// Check reading `name` as `user`, and when `expected` is given require
+    /// that it is still the same Application.
+    pub(super) async fn check_versions_reader_at(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+        expected: Option<i64>,
+    ) -> Result<i64, ApiError> {
+        let Some(found) = self.registry.admission(name, user).await? else {
+            return Err(ApiError::NoApplication);
+        };
+        if expected.is_some_and(|id| found.id != id) {
+            return Err(ApiError::NoApplication);
+        }
+        if !self.may_read(found.standing, user)? {
+            return Err(ApiError::NotAContributor(Contributing::ReadVersions));
+        }
+        Ok(found.id)
+    }
+
+    pub(super) async fn editor<'a>(
         &'a self,
         name: &'a ApplicationName,
         user: &'a User,
@@ -372,14 +457,19 @@ impl Api {
                 application,
                 added,
                 removed,
-            } => Ok(Answer::json(
-                StatusCode::OK,
-                &ChangedView {
-                    application: self.after_change(&application, user)?,
-                    added: added.iter().map(EntryView::of).collect(),
-                    removed: removed.iter().map(EntryView::of).collect(),
-                },
-            )),
+            } => {
+                let view = self.after_change(&application, user)?;
+                let application_id = view.contributor.then_some(application.id);
+                Ok(Answer::json(
+                    StatusCode::OK,
+                    &ChangedView {
+                        application: view,
+                        application_id,
+                        added: added.iter().map(EntryView::of).collect(),
+                        removed: removed.iter().map(EntryView::of).collect(),
+                    },
+                ))
+            }
             refused => Err(ApiError::of_change(refused, list)),
         }
     }
@@ -390,13 +480,13 @@ impl Api {
         name: &ApplicationName,
         query: Result<VersionsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
-        self.check_versions_reader(name, user).await?;
+        let id = self.check_versions_reader(name, user).await?;
         let limit = query?.limit();
-        let Some(versions) = self.registry.versions(name, limit).await? else {
+        let Some(versions) = self.registry.versions(id, name, limit).await? else {
             return Err(ApiError::NoApplication);
         };
-        let versions = VersionsView {
-            versions: versions.iter().map(VersionView::of).collect(),
+        let versions = VersionHistory {
+            versions: versions.iter().map(VersionWithSource::of).collect(),
         };
         Ok(Answer::json(StatusCode::OK, &versions))
     }
@@ -408,17 +498,20 @@ impl Api {
         body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
         let editor = self.editor(name, user, Contributing::SendVersion).await?;
-        let version = body
-            .read()?
-            .into_new()
-            .map_err(|problem| ApiError::Invalid {
-                problem,
-                form: super::forms::VERSION_FORM,
-            })?;
+        let input = body.read()?;
+        let version = input.into_new().map_err(|problem| ApiError::Invalid {
+            problem,
+            form: super::forms::VERSION_FORM,
+        })?;
+        if let crate::registry::VersionSource::Hosted { application_id, .. } = &version.source
+            && *application_id != editor.id()
+        {
+            return Err(ApiError::NoApplication);
+        }
         match editor.send(version).await? {
             Sent::Sent(version) => Ok(Answer::json(
                 StatusCode::CREATED,
-                &VersionView::of(&version),
+                &VersionWithSource::of(&version),
             )),
             refused => Err(ApiError::of_unsent(refused)),
         }
@@ -428,12 +521,13 @@ impl Api {
     /// number that cannot name one and for one that is not there.
     pub(super) async fn version_of(
         &self,
+        id: i64,
         name: &ApplicationName,
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let number = number?;
         self.registry
-            .version(name, number)
+            .version_for(id, name, number)
             .await?
             .ok_or(ApiError::NoVersion)
     }
@@ -447,8 +541,8 @@ impl Api {
         name: &ApplicationName,
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
-        self.check_versions_reader(name, user).await?;
-        self.version_of(name, number).await
+        let id = self.check_versions_reader(name, user).await?;
+        self.version_of(id, name, number).await
     }
 
     /// `POST /v1/applications/<name>/go-back` (blackbox/CONTRACT.md,

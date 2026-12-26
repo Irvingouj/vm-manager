@@ -22,7 +22,7 @@ For the Builder's computer:
 
 - Linux on `x86-64` with glibc 2.35 or later (Ubuntu 22.04, Debian 12 and later), or macOS on Apple silicon;
 - Node.js 22 or later, with `npm`;
-- `git`.
+- For deployment, pushes and clones: Git 2.45 or later with `--no-lazy-fetch` support, plus `/usr/bin/prlimit` (util-linux) on Linux.
 
 ## 1. Install the platform
 
@@ -229,7 +229,7 @@ After browser changes, repeat `npm test` and `npm run build` before plain `vibe 
 
 For the Vite starter, add `/public/` to `.gitignore`. If already tracked, run `git rm -r --cached public` to stop tracking the output while keeping your local copy. Commit that change with the sources, root `package.json`, `package-lock.json` and `.vibe/packages/` SDK archive. Check `git status --short` is empty.
 
-Run `vibe deploy --build-static --json` on every deployment of this layout. The tool copies only the root package and lock files, SDK archives and non-hidden `browser/` sources from the selected commit into a fresh folder. It runs `npm ci --ignore-scripts --no-audit --no-fund` and `npm run build`, then checks and sends the new `public/` alongside the normal server bundle. Your local `public/` is neither read nor replaced. Failed builds stop before migrations. Keep `git_commit` and `static.sha256` from the deploy result. Going back uses the Version's original files without a build.
+For this layout, add `--build-static --json` to the approved deployment command in [Deploy it](#8-deploy-it) every time. The tool copies only the root package and lock files, SDK archives and non-hidden `browser/` sources from the selected commit into a fresh folder. It runs `npm ci --ignore-scripts --no-audit --no-fund` and `npm run build`, then checks and sends the new `public/` alongside the normal server bundle. Your local `public/` is neither read nor replaced. Failed builds stop before migrations. Keep `git_commit` and `static.sha256` from the deploy result. Going back uses the Version's original files without a build.
 
 Only do this with trusted source, dependencies and tools. Use a Builder account or disposable runner without sensitive host access. The build gets a fresh home and cache, no inherited sign-in, npm credentials or Resource bindings, and no project `.npmrc`. It may need registry network access. Like other local commands it can deliberately read files accessible to that account or use its network. The installation never runs npm.
 
@@ -255,16 +255,48 @@ vibe request --as outsider /
 
 ## 8. Deploy it
 
-A deploy sends the project's last commit, so the project must be a Git repository with everything committed:
+A deploy sends the project's last commit, so the project must be the working-tree root of its own Git repository, with everything committed. A project inside a larger repository is refused; separate it into its own repository at the project root:
 
 ```sh
 git init
 git add --all
 git commit -m "The first version"
-vibe deploy
+vibe source-target --json
 ```
 
+Show the Builder the installation, User, Application, commit and the built-in
+Git destination. Ask for approval to upload all Git history reachable from
+that commit in the project's own repository, including deleted files and
+history beyond the project's current commit. All Contributors can read hosted
+Git; built-in Git is the only destination the platform manages, and
+employees' own Git remotes are outside the platform. After approval,
+substitute the preview’s `confirmation` in
+`vibe deploy --allow-source-upload --confirm-source <confirmation>`.
+A `create-` confirmation applies only to creation. Preview again for the
+next upload. A push can remain even if deployment fails. After a lost reply,
+check `vibe pushes hello`, the hosted Git ref and `vibe versions hello` before
+trying again. Another invocation can record another push.
+Ask separately before using `--allow-data-loss`: explain which data the
+migration would destroy. Neither approval covers the other.
+
 Open the URL printed by `vibe deploy` in your browser (`https://hello.vibe.example.com/` in this example). You can open the Application because you are its Contributor.
+
+### Work on hosted source from another machine
+
+As a Contributor, sign in on the second machine and clone the latest hosted push into a new directory:
+
+```sh
+vibe sign-in --domain vibe.example.com
+vibe whoami
+vibe clone hello hello-checkout
+cd hello-checkout
+```
+
+Edit and commit your changes with Git. Run `vibe source-target --application hello --json` and ask the Builder to approve the destination and reachable history again. Use the new `confirmation` in `vibe push hello --allow-source-upload --confirm-source <confirmation>`. Check `vibe pushes hello` for the commit and signed-in User. A push leaves the serving Version unchanged.
+
+`vibe clone` and `vibe push` use your tool sign-in. The checkout has no Git remote, and `git clone` and `git push` do not pick up that sign-in. Keep the tool credential out of Git URLs, arguments and configuration files.
+
+### Serve static files
 
 Pages, scripts, styles and images can be files instead of strings in code. Name their folder in `manifest.ts` (`static: { directory: "public" }`, and `notFound: "single-page-application"` for an application that draws its own pages in the browser), put the files in it, and `vibe deploy` sends the ones the installation does not have yet and says how many it sent. They are served at their paths (`/` is `index.html`) to the people the Application is shared with, and no code runs for them; a path with no file reaches the code as before. `vibe request` and `vibe dev` serve the same folder from your disk as it is at each request, with no rebuild. A file is at most 25 MiB, a Version at most 2,000 files and 100 MiB, and `vibe check` reports a link in the folder.
 

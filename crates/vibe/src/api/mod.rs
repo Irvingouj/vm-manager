@@ -70,9 +70,11 @@ mod limits;
 mod outbound;
 mod queries;
 mod resources;
+mod retention;
 #[cfg(test)]
 mod routes_tests;
 mod secrets;
+mod source;
 mod static_files;
 pub(crate) mod wire;
 pub(crate) use admin::{
@@ -82,7 +84,7 @@ pub use administrators::made_on_host;
 pub(crate) use error::ApiError;
 pub(crate) use extract::Callers;
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
-pub(crate) use forms::{DescribeIn, GroupIn, LimitIn};
+pub(crate) use forms::{DescribeIn, GroupIn, LimitIn, RetentionIn};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use inputs::group_segment;
 pub(crate) use queries::{
@@ -148,6 +150,8 @@ pub struct Api {
     secrets: Arc<crate::credentials::application::Secrets>,
     /// The installation's limits, from memory.
     limits: Arc<crate::limits::Installation>,
+    /// The retention period for future deletions, from memory.
+    retention: Arc<crate::retention::Installation>,
     changes: Arc<Changes>,
     log: Arc<OperationLog>,
     /// Applications' log entries, read here.
@@ -206,6 +210,7 @@ impl Api {
         outbound: Arc<crate::outbound::Outbound>,
         secrets: Arc<crate::credentials::application::Secrets>,
         limits: Arc<crate::limits::Installation>,
+        retention: Arc<crate::retention::Installation>,
         storage: Arc<Storage>,
         log: Arc<OperationLog>,
         logs: Arc<Logs>,
@@ -227,6 +232,7 @@ impl Api {
             outbound,
             secrets,
             limits,
+            retention,
             log,
             logs,
             credentials,
@@ -463,6 +469,29 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
+        ApiPattern::GitDiscovery,
+        &route().small().get(Users, source::discovery::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::GitUpload,
+        &route().post(Users, source::upload_pack::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::GitReceive,
+        &route().post(Users, source::receive_pack::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::Source,
+        &route()
+            .get(Users, source::checkout::<H>)
+            .post(Users, source::publish::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Pushes,
+        &route().small().get(Users, source::pushes::<H>).finish(),
+    );
+    table.register(
         ApiPattern::Versions,
         &route()
             .get(Users, applications::versions::<H>)
@@ -496,6 +525,19 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
+        ApiPattern::StaticMissingById,
+        &route()
+            .post(Users, static_files::missing_by_id::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::StaticFileById,
+        &route()
+            .streamed()
+            .put(Users, static_files::send_file_by_id::<H>)
+            .finish(),
+    );
+    table.register(
         ApiPattern::GoBack,
         &route()
             .post(Users, applications::go_back::<H>)
@@ -521,6 +563,20 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .post(Users, applications::sharing::<H>)
             .refusing(Then::Application)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Delete,
+        &route()
+            .post(Users, applications::delete::<H>)
+            .refusing(Then::Application)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Restore,
+        &route()
+            .post(Administrators, applications::restore::<H>)
+            .administrators()
             .finish(),
     );
     table.register(
@@ -689,6 +745,15 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .administrators()
             .put(Administrators, limits::set::<H>)
             .delete(Administrators, limits::put_back::<H>)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::Retention,
+        &route()
+            .signed_in_others()
+            .get(Users, retention::show::<H>)
+            .put(Administrators, retention::set::<H>)
+            .delete(Administrators, retention::put_back::<H>)
             .finish(),
     );
     let router = table

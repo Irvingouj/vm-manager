@@ -273,7 +273,6 @@ interface UserSide {
   readonly groups: readonly string[];
   db(name: string): HostDatabase;
   ownDb(): HostDatabase;
-  ownStorage(): Storage;
   storage(name: string): Storage;
 }
 
@@ -306,7 +305,6 @@ function context(raw: RawContext, structures: Declared): Built {
     }
     return db;
   };
-  let userFiles: Storage | undefined;
   let appFiles: Storage | undefined;
   const files = (name: string, as: Actor): Storage => {
     // A call forced past the types still goes to the shared target reader.
@@ -348,7 +346,6 @@ function context(raw: RawContext, structures: Declared): Built {
         db: (name: string) =>
           handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
         ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
-        ownStorage: () => (userFiles ??= storageHandle({ own: true, as: OperationActorWords.user }, run)),
         storage: (name: string) => files(name, OperationActorWords.user),
       });
     },

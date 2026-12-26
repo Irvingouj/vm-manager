@@ -417,7 +417,7 @@ fn both_actors_read_with_a_request_in_flight_and_none_reads_without_one() {
     }
     // At load, with no request in flight: own-at-load.js reads `notes`.
     own.create("loader");
-    let sent = own.send_body(
+    let sent = own.send_body_verified(
         "loader",
         &version_body_with_migrations(
             &fixture_bundle("own-at-load.js"),
@@ -1172,7 +1172,7 @@ fn an_uncommitted_change_is_not_read_and_a_committed_one_is() {
     let own = Own::start();
     let ledger = "ledger";
     own.create(ledger);
-    let sent = own.send_body(
+    let sent = own.send_body_verified(
         ledger,
         &version_body_with_migrations(&fixture_bundle("transactions.js"), &[], &history_standard()),
     );

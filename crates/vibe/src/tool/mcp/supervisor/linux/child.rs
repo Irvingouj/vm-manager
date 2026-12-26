@@ -193,7 +193,7 @@ fn spawn_cli(command: &[String]) -> io::Result<rustix::process::Pid> {
     let parent = getpid();
     let mut process = std::process::Command::new(executable);
     process
-        .arg(crate::tool::child::GUARD_CHILDREN_ARGUMENT)
+        .arg(crate::child::GUARD_CHILDREN_ARGUMENT)
         .arg(SUPERVISED_CHILD_ARGUMENT)
         .arg(SUPERVISED_PARENT_ARGUMENT)
         .arg(parent.as_raw_nonzero().get().to_string())

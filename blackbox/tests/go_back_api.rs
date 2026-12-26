@@ -41,7 +41,7 @@ fn with_versions(vm: &Vm, name: &str, n: u64) {
     // Shared with everyone: these tests are not about who can open it.
     api.share_with_everyone(name);
     for i in 1..=n {
-        api.send_bundle(name, &marked_bundle(&format!("v{i}")))
+        api.send_bundle_verified(name, &marked_bundle(&format!("v{i}")))
             .expect_status(201);
     }
 }
@@ -157,12 +157,12 @@ fn the_version_gone_back_to_serves_with_its_own_declared_access() {
     // Shared with everyone: this test is not about who can open it.
     api.share_with_everyone("board");
     let bundle = fixture_bundle("operations.js");
-    api.send_version(
+    api.send_version_verified(
         "board",
         &version_body_declaring(&bundle, &[("devops", "read")]),
     )
     .expect_status(201);
-    api.send_version("board", &version_body_declaring(&bundle, &[]))
+    api.send_version_verified("board", &version_body_declaring(&bundle, &[]))
         .expect_status(201);
     let call = op("query", &json!({ "resource": "devops", "sql": "select 1" }));
     let (_, answer) = own.one(&bob().in_groups(&["staff"]), "board", &call);

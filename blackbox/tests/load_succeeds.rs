@@ -33,7 +33,7 @@ fn a_bundle_that_loads_is_201_with_the_same_members_within_the_load_s_time() {
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let started = Instant::now();
-    let plain = api.send_bundle("board", &marked_bundle("plain"));
+    let plain = api.send_bundle_verified("board", &marked_bundle("plain"));
     assert!(started.elapsed() < LOAD_TIME, "{:?}", started.elapsed());
     plain.expect_status(201);
     let worked = format!(
@@ -41,7 +41,7 @@ fn a_bundle_that_loads_is_201_with_the_same_members_within_the_load_s_time() {
         marked_bundle("worked")
     );
     let started = Instant::now();
-    let second = api.send_bundle("board", &worked);
+    let second = api.send_bundle_verified("board", &worked);
     assert!(started.elapsed() < LOAD_TIME, "{:?}", started.elapsed());
     second.expect_status(201);
     assert_eq!(keys(&plain.json()), keys(&second.json()));
@@ -59,7 +59,8 @@ fn what_a_successful_load_prints_is_in_the_program_s_log_only() {
         "console.log(\"LOAD-OK-PRINT\");\n{}",
         marked_bundle("printing")
     );
-    api.send_bundle("board", &bundle).expect_status(201);
+    api.send_bundle_verified("board", &bundle)
+        .expect_status(201);
     let printed = vm.wait_for_record("the load's `printed` record, before any request", |r| {
         event(r) == "printed" && r["message"] == "LOAD-OK-PRINT"
     });

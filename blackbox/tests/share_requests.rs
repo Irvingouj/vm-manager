@@ -466,7 +466,7 @@ fn two_applications_at_their_share_fill_the_program_and_a_third_is_answered_busy
     let mut version = blackbox::api::version_body(&bundle);
     version["declared_access"]["jobs"] = json!(["digest"]);
     vm.api_as(&installer())
-        .send_version(third, &version)
+        .send_version_verified(third, &version)
         .expect_status(201);
     let paused = thread::scope(|scope| {
         // A exactly at its share, refused nothing; then B past its own.

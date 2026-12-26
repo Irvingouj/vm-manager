@@ -104,15 +104,14 @@ impl Facts {
         self.subject().application()
     }
 
-    pub(super) fn private_files(
-        &self,
-        actor: authz::Actor,
-    ) -> crate::storage::directory::Namespace {
-        let user = match actor {
-            authz::Actor::Application => None,
-            authz::Actor::User => Some(&self.user().id),
-        };
-        crate::storage::directory::Namespace::new(self.application(), user)
+    pub(super) fn private_files(&self) -> crate::storage::directory::Namespace {
+        crate::storage::directory::Namespace::new(
+            self.application(),
+            self.declared()
+                .application_id
+                .filter(|_| self.declared().private_by_id),
+            None,
+        )
     }
 
     pub(crate) fn version(&self) -> u64 {

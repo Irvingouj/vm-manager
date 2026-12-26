@@ -23,6 +23,7 @@ use crate::own_db::Migration;
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{
     ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, NewVersion, Resource,
+    VersionSource,
 };
 use crate::resource_changes::{LoginsChange, TextChange};
 use crate::resource_name::{JobName, MAX_NAMES, Names, SecretName};
@@ -70,6 +71,9 @@ pub(crate) enum FormProblem {
     /// A limit's value outside its range: the range and the unit.
     #[error("{}", crate::limits::range_words(*.0))]
     OutOfRange(crate::limits::LimitName),
+    /// The retention period outside 1 to 365 days.
+    #[error("days is a whole number from 1 to 365")]
+    RetentionOutOfRange,
 }
 
 /// A member that, when it is there, is a `T` or `null`: `null` is
@@ -131,7 +135,7 @@ impl Sends for CreateIn {
 }
 
 /// `POST /v1/applications/<name>/versions`
-pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } }, "secrets": ["<up to 32 distinct Secret names>"] (optional), "jobs": ["<up to 32 distinct Job names>"] (optional) }, "git_commit": "<40 hex characters>", "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
+pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } }, "secrets": ["<up to 32 distinct Secret names>"] (optional), "jobs": ["<up to 32 distinct Job names>"] (optional) }, "git_commit": "<40 hex characters>", "application_id": <positive integer> (required), "hosted_receipt": "<source receipt>" (required), "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional), "static": { "not_found": "handler" | "single-page-application", "files": [ { "path": "<beneath the folder>", "sha256": "<64 lower-case hex>", "size": <bytes> } ] } (optional) }"#;
 
 /// The most migrations a Version holds: the whole history of an Application's
 /// migrations is sent each time. Chosen by the agent (ADR 0030): far above
@@ -153,6 +157,10 @@ pub(crate) struct VersionIn {
     bundle: String,
     declared_access: ObjectOnly<DeclaredIn>,
     git_commit: String,
+    #[serde(default, deserialize_with = "super::wire::present")]
+    pub(super) application_id: Option<i64>,
+    #[serde(default, deserialize_with = "super::wire::present")]
+    hosted_receipt: Option<String>,
     migrations: Option<AtMost<MAX_MIGRATIONS, ObjectOnly<MigrationIn>>>,
     structures: Option<UniqueMap<MAX_DECLARED_RESOURCES, String>>,
     #[serde(rename = "static", default)]
@@ -216,13 +224,47 @@ struct MigrationIn {
     sql: String,
 }
 
+fn source_required() -> FormProblem {
+    FormProblem::Fixed(
+        "application_id and hosted_receipt are required, with a positive application_id and the receipt of a hosted Git push",
+    )
+}
+
 impl VersionIn {
-    /// The Version the body asks for: `git_commit` 40 hex characters, no
-    /// Storage Resource declared with the access `structure`, each of
-    /// `structures` a fingerprint of a database Resource the Version
-    /// declares, `migrations` named by 1 to 200 ASCII letters, digits, `_`
-    /// and `-`, once each, none holding a NUL, which Postgres cannot take.
-    pub(crate) fn into_new(self) -> Result<NewVersion, FormProblem> {
+    /// The Version the installation's API asks for: both verified-source
+    /// fields are required. `git_commit` is 40 hex characters, no Storage
+    /// Resource is declared with the access `structure`, each of
+    /// `structures` is a fingerprint of a database Resource the Version
+    /// declares, and `migrations` are named by 1 to 200 ASCII letters,
+    /// digits, `_` and `-`, once each, none holding a NUL, which Postgres
+    /// cannot take.
+    pub(crate) fn into_new(mut self) -> Result<NewVersion, FormProblem> {
+        let source = match (self.application_id.take(), self.hosted_receipt.take()) {
+            (Some(application_id), Some(receipt))
+                if application_id > 0 && crate::hosted_git::publication_id(&receipt) =>
+            {
+                VersionSource::Hosted {
+                    application_id,
+                    receipt,
+                }
+            }
+            _ => return Err(source_required()),
+        };
+        self.into_new_for(source)
+    }
+
+    /// The Version the local run asks for: a local Version has no
+    /// installation submission and no hosted source.
+    pub(crate) fn into_local(mut self) -> Result<NewVersion, FormProblem> {
+        match (self.application_id.take(), self.hosted_receipt.take()) {
+            (None, None) => self.into_new_for(VersionSource::Local),
+            _ => Err(FormProblem::Fixed(
+                "a local Version carries neither application_id nor hosted_receipt",
+            )),
+        }
+    }
+
+    fn into_new_for(self, source: VersionSource) -> Result<NewVersion, FormProblem> {
         if self.git_commit.len() != 40 || !self.git_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(FormProblem::Fixed("git_commit is not 40 hex characters"));
         }
@@ -317,6 +359,7 @@ impl VersionIn {
                 jobs,
             },
             git_commit: self.git_commit,
+            source,
             migrations,
             structures,
             static_files,
@@ -354,11 +397,12 @@ impl StaticIn {
     }
 }
 
-/// A Version as the local run reads the SDK tooling's: the same reading as
-/// `POST /v1/applications/<name>/versions`.
+/// A Version as the local run reads the SDK tooling's. A local Version has
+/// no installation submission and no hosted source; `POST
+/// /v1/applications/<name>/versions` requires verified hosted source.
 pub(crate) fn read_version(body: &[u8]) -> Result<NewVersion, ApiError> {
     ApiJson::<VersionIn>::parse(body)?
-        .into_new()
+        .into_local()
         .map_err(|problem| ApiError::Invalid {
             problem,
             form: VERSION_FORM,
@@ -950,6 +994,30 @@ impl LimitIn {
     ) -> Result<crate::limits::LimitValue, FormProblem> {
         crate::limits::LimitValue::new(name, self.value)
             .map_err(|out| FormProblem::OutOfRange(out.name))
+    }
+}
+
+/// `PUT /v1/retention`
+pub(super) const RETENTION_FORM: &str = r#"{ "days": N }, days is a whole number from 1 to 365"#;
+
+/// The body that sets the retention period: what the API reads and the tool
+/// writes. The whole number is serde's `u64`: a fraction, a number with an
+/// exponent (`5e0`), a negative one, a text and `null` are refused by the
+/// type; a `+` is no JSON.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetentionIn {
+    pub(crate) days: u64,
+}
+
+impl Sends for RetentionIn {
+    const FORM: &'static str = RETENTION_FORM;
+}
+
+impl RetentionIn {
+    /// The period, from 1 to 365 days (the one constructor).
+    pub(super) fn read(self) -> Result<crate::retention::Days, FormProblem> {
+        crate::retention::Days::new(self.days).map_err(|_| FormProblem::RetentionOutOfRange)
     }
 }
 

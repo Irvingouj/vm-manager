@@ -25,16 +25,18 @@ fn world() -> Storage {
     s.grant(MARKETING, "staff", "read");
     s.grant("devops", "staff", "read");
     create(&s.vm, &alice().in_groups(&["staff"]), "board", None);
-    let sent = s.vm.api_as(&alice().in_groups(&["staff"])).send_version(
-        "board",
-        &blackbox::storage::version_body_with_kinds(
-            &fixture_bundle(TRACED),
-            &[
-                (MARKETING, "storage", "write"),
-                ("devops", "postgres", "read"),
-            ],
-        ),
-    );
+    let sent =
+        s.vm.api_as(&alice().in_groups(&["staff"]))
+            .send_version_verified(
+                "board",
+                &blackbox::storage::version_body_with_kinds(
+                    &fixture_bundle(TRACED),
+                    &[
+                        (MARKETING, "storage", "write"),
+                        ("devops", "postgres", "read"),
+                    ],
+                ),
+            );
     sent.expect_status(201);
     s
 }

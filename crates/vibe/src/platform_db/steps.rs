@@ -973,6 +973,65 @@ pub const STEPS: &[Step] = &[
         );
         ",
     },
+    Step {
+        number: 29,
+        name: "Application retention and private file identity",
+        sql: "
+        ALTER TABLE applications ADD COLUMN expires_at timestamptz,
+            ADD COLUMN retiring boolean NOT NULL DEFAULT false,
+            ADD COLUMN private_by_id boolean NOT NULL DEFAULT false;
+        -- Existing Applications keep the original private namespaces.
+        ALTER TABLE applications ALTER COLUMN private_by_id SET DEFAULT true;
+        CREATE INDEX applications_expiring ON applications (id)
+            WHERE expires_at IS NOT NULL AND name NOT LIKE ':%';
+        -- Keep the immutable parent through the retirement batches. A
+        -- name foreign key would cascade an unbounded number of old Jobs.
+        ALTER TABLE jobs DROP CONSTRAINT jobs_application_fkey,
+            ADD COLUMN application_id bigint REFERENCES applications(id);
+        UPDATE jobs j SET application_id=a.id FROM applications a
+            WHERE j.application=a.name;
+        ALTER TABLE session_codes ADD COLUMN application_id bigint;
+        UPDATE session_codes c SET application_id=a.id FROM applications a
+            WHERE c.application=a.name;
+        CREATE INDEX application_sessions_by_name ON application_sessions(application);
+        CREATE INDEX session_codes_by_name ON session_codes(application);
+        ",
+    },
+    Step {
+        number: 30,
+        name: "hosted bare Git repository namespace, push history and Version source receipts",
+        sql: include_str!("hosted_git.sql"),
+    },
+    Step {
+        number: 31,
+        name: "the installation's Application retention period",
+        sql: "
+        -- One period for the installation (ADR 0051): at most one row, the
+        -- setter's user id and time. No row means the default, 30 days.
+        CREATE TABLE retention (
+            one boolean PRIMARY KEY DEFAULT true CHECK (one),
+            days bigint NOT NULL CHECK (days BETWEEN 1 AND 365),
+            set_by text NOT NULL,
+            set_at timestamptz NOT NULL DEFAULT now()
+        );
+    ",
+    },
+    Step {
+        number: 32,
+        name: "the installation's bound private Storage root",
+        sql: "
+        -- One row once this installation has bound a Storage root for
+        -- Application private Storage (ADR 0052). binding_id is the
+        -- durable identifier chosen once at that first binding; the
+        -- portable marker in the root's reserved private subtree records
+        -- both the installation's durable identity and this binding_id.
+        -- No path, device or inode is stored.
+        CREATE TABLE private_storage_root (
+            one boolean PRIMARY KEY DEFAULT true CHECK (one),
+            binding_id text NOT NULL CHECK (binding_id ~ '^[0-9a-f]{32}$')
+        );
+    ",
+    },
 ];
 
 /// The advisory lock every step's transaction takes first: "vm steps".

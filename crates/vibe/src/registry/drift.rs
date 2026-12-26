@@ -49,6 +49,7 @@ impl Registry {
     pub(crate) async fn drift(
         &self,
         application: Option<&ApplicationName>,
+        application_id: Option<i64>,
         after: Option<&Cursor>,
         limit_time: std::time::Duration,
     ) -> Result<Vec<Finding>, DbError> {
@@ -69,13 +70,14 @@ impl Registry {
                    CROSS JOIN LATERAL jsonb_each_text(v.structures) s
                    JOIN resources r ON r.name = s.key AND r.kind = 'postgres'
                    JOIN latest_pulls p ON p.resource_id = r.id
-                  WHERE ($1::text IS NULL OR a.name = $1)
+                  WHERE a.expires_at IS NULL AND ($1::text IS NULL OR a.name = $1)
+                    AND ($5::bigint IS NULL OR a.id = $5)
                     AND (a.name COLLATE \"C\", r.name COLLATE \"C\") > ($2, $3)
                     AND v.declared_access->'resources'->r.name->>'access' IN ('structure', 'read', 'write')
                     AND coalesce(v.declared_access->'resources'->r.name->>'kind', 'postgres') = 'postgres'
                     AND s.value <> p.fingerprint
                   ORDER BY a.name COLLATE \"C\", r.name COLLATE \"C\" LIMIT $4",
-                &[&only, &start, &resource, &limit],
+                &[&only, &start, &resource, &limit, &application_id],
             ).await?;
             transaction.commit().await?;
             crate::platform_db::all(&rows)

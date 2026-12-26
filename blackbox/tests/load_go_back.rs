@@ -19,7 +19,7 @@ fn going_back_to_a_version_whose_bundle_no_longer_loads_is_taken_and_serves_the_
     let timed = LoadsThenFails::new();
     timed.install(&vm, "board");
     let api = vm.api_as(&installer());
-    api.send_bundle("board", &marked_bundle("second"))
+    api.send_bundle_verified("board", &marked_bundle("second"))
         .expect_status(201);
     let served = vm.get_as(&alice(), "board", "/");
     assert_served_by(&vm, &served, "board", "second", 2);

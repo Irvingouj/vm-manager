@@ -1109,7 +1109,10 @@ mod table_tests {
 
     fn key(code: Code) -> VersionKey {
         VersionKey {
-            application: ApplicationName::shaped("table").expect("a name"),
+            application: vibe_protocol::boundary::EngineApplication {
+                name: ApplicationName::shaped("table").expect("a name"),
+                id: None,
+            },
             version: code,
         }
     }

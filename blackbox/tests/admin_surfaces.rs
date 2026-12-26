@@ -16,7 +16,8 @@ use blackbox::admin::{self, assert_disabled_member, disable_ok};
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::dashboard::Dashboard;
 use blackbox::deploy::{
-    BUILDERS, Deployed, commit_all, deploy, deploy_in_words, deploy_project, signed_in,
+    BUILDERS, Deployed, commit_all, deploy_approved, deploy_approved_in_words, deploy_project,
+    signed_in,
 };
 use blackbox::people::{administrator, alice, bob, dana};
 use blackbox::project::{manifest_ts, squashed};
@@ -140,7 +141,7 @@ fn vm_go_back_on_an_application_that_is_not_disabled_has_disabled_null_and_no_wa
     let vm = admin::start();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("v1"));
-    api.send_version("board", &version_body(&marked_bundle("v2")))
+    api.send_version_verified("board", &version_body(&marked_bundle("v2")))
         .expect_status(201);
     let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     let run = machine.run(&["go-back", "board", "--json"]);
@@ -161,7 +162,7 @@ fn vm_go_back_on_a_disabled_application_is_made_and_warns() {
     let vm = admin::start();
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("v1"));
-    api.send_version("board", &version_body(&marked_bundle("v2")))
+    api.send_version_verified("board", &version_body(&marked_bundle("v2")))
         .expect_status(201);
     let disabled = disable_ok(&vm, "board")["disabled"].clone();
     let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
@@ -185,7 +186,7 @@ fn vm_go_back_on_a_disabled_application_is_made_and_warns() {
         "a go-back does not enable"
     );
     // In words, the same; exit code 0.
-    api.send_version("board", &version_body(&marked_bundle("v3")))
+    api.send_version_verified("board", &version_body(&marked_bundle("v3")))
         .expect_status(201);
     let words = machine.run(&["go-back", "board"]).ok_text();
     let lower = squashed(&words).to_lowercase();
@@ -227,7 +228,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
     let vm = admin::start();
     let machine = signed_in(&vm);
     let project = deploy_project("admin-deploy-disabled", "parked");
-    let first = Deployed::of(&deploy(&machine, &project.dir, &[]));
+    let first = Deployed::of(&deploy_approved(&machine, &project.dir, &[]));
     assert!(
         first.body["disabled"].is_null(),
         "`disabled` is null when it is not disabled\n{}",
@@ -242,7 +243,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
             .replace("A project for the tests", "Another word for the tests"),
     );
     commit_all(&project.dir, "a second Version");
-    let run = deploy(&machine, &project.dir, &[]);
+    let run = deploy_approved(&machine, &project.dir, &[]);
     let second = Deployed::of(&run);
     assert_eq!(second.version, 2);
     assert_disabled_member(
@@ -272,7 +273,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
             .replace("A project for the tests", "A third word for the tests"),
     );
     commit_all(&project.dir, "a third Version");
-    let words = deploy_in_words(&machine, &project.dir, &[]);
+    let words = deploy_approved_in_words(&machine, &project.dir, &[]);
     words.expect_code(0);
     let text = squashed(&words.stdout).to_lowercase();
     assert!(
