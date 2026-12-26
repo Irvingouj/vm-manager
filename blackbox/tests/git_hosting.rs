@@ -768,7 +768,7 @@ fn nested_subdirectory_is_refused_before_consent_and_sends_no_history() {
     assert_eq!(git_ok(&root.dir, &["count-objects", "-v"]), objects_before);
     assert_eq!(git_ok(&root.dir, &["status", "--porcelain"]), status_before);
     assert_eq!(
-        git_ok(&root.dir, &["rev-parse", "HEAD:unrelated.txt"]),
+        git_ok(&root.dir, &["rev-parse", "unrelated:unrelated.txt"]),
         blob
     );
     assert_eq!(
