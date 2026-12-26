@@ -7,6 +7,15 @@ and [engine](../../crates/engine/src/child.rs) currently use Unix socket pairs.
 **Not verified:** the Windows design below. It needs a new dependency and
 native tests before it can be adopted.
 
+**Verified by type checking on Linux:** a scratch Rust 1.99.1 library with
+`#![forbid(unsafe_code)]` and Tokio 1.54.1 (`net`, `time`) passed
+`cargo check --offline --locked --target x86_64-pc-windows-msvc`.
+It checked the server options below, a timed `connect`, opening an
+overlapped client with `SECURITY_IDENTIFICATION`, passing two owned handles
+as standard input and output, and cloning both inherited handles. These
+were separate functions. The check excluded `interprocess`, the H2
+handshake and the engine. It neither opened a pipe nor started a process.
+
 ## Design assessed
 
 For each of the two engine channels, the parent creates a Tokio named pipe server with an unpredictable name, `first_pipe_instance(true)`, `max_instances(1)` and `reject_remote_clients(true)`. Before starting the child, the parent opens the client end by name with the safe standard-library Windows `OpenOptionsExt` API, passing `FILE_FLAG_OVERLAPPED` and `security_qos_flags`. The client end is converted to an `OwnedHandle` and attached to the child's standard input or output with `Stdio`. The parent awaits `NamedPipeServer::connect` under a timeout. The child inherits the client handle, duplicates it safely with `AsHandle::try_clone_to_owned`, and adopts it only inside the child through `interprocess`'s Tokio `PipeStream` for the existing H2 wire.
