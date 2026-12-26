@@ -1773,16 +1773,11 @@ fn concurrent_first_binding_reserves_one_root_and_publishes_no_second_marker() {
         first_written,
         "the first binding did not write root1: {first_body}"
     );
-    wait::until(
-        "the first binding row is recorded",
-        Duration::from_secs(10),
-        Duration::from_millis(20),
-        || {
-            (sql.value("SELECT count(*) FROM private_storage_root")
-                .as_deref()
-                == Some("1"))
-            .then_some(())
-        },
+    assert_eq!(
+        sql.value("SELECT count(*) FROM private_storage_root")
+            .as_deref(),
+        Some("1"),
+        "a successful private put returned before its binding row committed"
     );
     assert!(has_private_file(&first_root, "first.txt"));
     assert!(!has_private_file(&first_root, "second.txt"));
