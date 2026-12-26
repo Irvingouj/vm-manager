@@ -6819,7 +6819,10 @@ from before #198 remain on disk untouched and unreachable (ADR 0046).
   startup. A backlog or failure keeps the name reserved for another turn.
   After fencing connections and waiting for the last writer to leave,
   recheck for unreported rotations in a fresh snapshot. An earlier database
-  without rotation support has no rotation records to drain.
+  without rotation support has no rotation records to drain. For a ready
+  own database at form 10, a missing `vm.key_rotations` table is a failure:
+  keep the database and the name until cleanup can verify delivery. The
+  same rule applies when an audit mark fails with no other sessions open.
 - **No quarantined row for this Application remains.** Cleanup does not
   rename these rows to `:<id>:<name>`. Already-quarantined rows that belong
   to some earlier isolated record are not a retiring Application and are
