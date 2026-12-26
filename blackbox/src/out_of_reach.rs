@@ -729,12 +729,14 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "(a panic without a message)".to_owned())
 }
 
-/// How many hostile Versions [`run_cases`] and [`run_lenient_cases`] have
-/// in hand at once, each case with an Application of its own: fewer than
-/// the 8 Versions the program applies at once (CONTRACT.md, "The migration
-/// role's password"), since each case sends two (its first Version, then
-/// the hostile one) one after the other.
-pub const CASES_AT_ONCE: usize = 6;
+/// How many hostile Versions [`run_cases`] and [`run_lenient_cases`] run at
+/// once, each case with an Application of its own: one. Every case's source
+/// and Version requests go through hosted Git work, which shares one fixed
+/// two-worker set (across repository acquire and verification perform) and
+/// answers `503` while it is full. Running cases side by side beyond that
+/// deliberate bound fails on the rig's own concurrency rather than on what
+/// CONTRACT.md says, so the cases run one at a time.
+pub const CASES_AT_ONCE: usize = 1;
 
 /// Runs `one` for every case, [`CASES_AT_ONCE`] at a time on as many
 /// threads, each taking the next case not yet taken; returns what each
