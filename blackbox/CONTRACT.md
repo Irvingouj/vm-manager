@@ -7172,9 +7172,30 @@ settings, SDK and pulled structure from the real commands. The Manifest
 declares only `devops`, a Postgres Resource with read access. Notes live
 in the own database. Both databases are used as the signed-in User.
 
-- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`.
-  Each open incident has its `id`, `title` and `notes` (an array of
+- `GET /` and `GET /incidents` return `200` and JSON `{ "incidents": [...] }`
+  when JSON is asked for (no `Accept` naming `text/html`). Each open
+  incident has its `id`, `title` and `notes` (an array of
   `{ "id": number, "body": string }`). Closed incidents are absent.
+- A browser navigation to `GET /` (`Accept` naming `text/html`) returns
+  `200`, `text/html; charset=utf-8`, a complete page with one `<h1>` and
+  the same open incidents only. Each incident names its `title` and its
+  notes, and each note shows its `body`, who last changed it from the
+  note's Change history, the changes (their kind, User and old/new body),
+  and an edit form. Each incident has an add-note form. The forms use
+  ordinary HTML controls with visible labels and submit buttons (no
+  script is needed for the page or its forms):
+  - `POST /board/notes` with form fields `incidentId` and `body` adds a
+    note as the JSON route does;
+  - `POST /board/notes/<id>` with form field `body` updates that note as
+    the JSON route does.
+  A valid form submission returns `303` to `/` and its write appears on
+  the page and in `/incidents` and the note history. Malformed or
+  unavailable notes or incidents leave data unchanged and answer `400` or
+  `404` with a page saying what happened. A browser request from a User
+  the Application is not shared with is refused by the platform before
+  this page or Application code runs, disclosing no incident or note.
+  The page is served at `/` beside the JSON routes, which keep their JSON
+  forms for API requests and for `/incidents` (which is always JSON).
 - `POST /notes` accepts JSON `{ "incidentId": number, "body": string }`
   for an open incident. It returns `201` and the note with its generated
   `id` and `body`. `POST /notes/<id>` with `{ "body": string }` returns
@@ -7237,7 +7258,8 @@ records directly.
    originating request ids against the actual responses.
 7. A different colleague with a read Grant finds the Application through
    Group sharing on the Dashboard. Open the Dashboard's actual link with
-   the same browser session. Observe the edited note without a second
+   the same browser session. The browser lands on the Application's page
+   showing Grace's edited note and who changed it, without a second
    provider authorization. The colleague's tool lists the same shared
    Application and address.
 8. A User with Application access but no Grant gets `no-grant`. On the
