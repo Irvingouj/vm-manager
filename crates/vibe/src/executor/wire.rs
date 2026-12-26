@@ -687,10 +687,10 @@ impl Connection {
         &mut self,
         begin: &Begin<'_>,
         deadline: Instant,
-    ) -> Result<(), Exchange> {
+    ) -> Result<Option<String>, Exchange> {
         let exchange = async {
             let mut out = BytesMut::new();
-            let answered = match (begin.key, begin.label.actor) {
+            let attached = match (begin.key, begin.label.actor) {
                 (Some(key), Some(actor)) => {
                     let transaction_key = self
                         .transaction_key(begin.level, begin.isolation, begin.label)
@@ -707,14 +707,15 @@ impl Connection {
                     let ctx = key.attach(&transaction_key, &who);
                     encode_host(HOST_ATTACH, &[ctx.as_str()], &mut out)
                         .map_err(|_| Exchange::Failed)?;
-                    true
+                    Some(transaction_key)
                 }
                 _ => {
                     encode_labelled_begin(begin.level, begin.isolation, begin.label, &mut out)
                         .map_err(|_| Exchange::Failed)?;
-                    false
+                    None
                 }
             };
+            let answered = attached.is_some();
             frontend::sync(&mut out);
             self.send(&mut out).await.map_err(|_| {
                 if answered {
@@ -731,7 +732,7 @@ impl Connection {
                 })
                 .await?
             {
-                b'T' => Ok(()),
+                b'T' => Ok(attached),
                 _ => Err(Exchange::Failed),
             }
         };

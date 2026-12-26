@@ -83,13 +83,11 @@ impl OwnDatabases {
         // side of the own database's keys from reading them until its
         // transaction ends: a rotation waits for it, and the migration uses
         // one current pair throughout (ADR 0051).
-        let keys = tokio::time::timeout_at(deadline, self.keys_for_use(application, known))
-            .await
-            .map_err(|_| timed_out())??;
-        let key = keys
-            .as_ref()
-            .map(|state| state.key())
-            .ok_or_else(|| Problem::internal(steps::KEYS))?;
+        let lease =
+            tokio::time::timeout_at(deadline, self.keys_for_use(application, known, deadline))
+                .await
+                .map_err(|_| timed_out())??;
+        let key = lease.key();
         let Some(plan) = Plan::check(self, list, &applied, deadline).await? else {
             return Ok(());
         };
@@ -111,7 +109,7 @@ impl OwnDatabases {
         };
         // The migration's transaction has ended: a rotation need not wait
         // for closing the migration role.
-        drop(keys);
+        drop(lease);
         let closed = Problem::within(
             steps::MIGRATION_ROLE_CLOSE,
             CLOSE_TIMEOUT,

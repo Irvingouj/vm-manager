@@ -74,15 +74,19 @@ ON CONFLICT (one) DO NOTHING;
 
 -- Retired identity key pairs, accepted only by read-write transactions
 -- whose transaction id is older than the retirement's (`retired_before_xid`),
--- and by read-only transactions while retained. At most 8 pairs are kept;
--- pruning uses the database's transaction-id horizon and read-only sessions.
+-- and by the read-only transactions recorded with the pair when it was
+-- retired. At most 8 pairs are kept; pruning uses the database's
+-- transaction-id horizon and read-only sessions.
 CREATE TABLE IF NOT EXISTS vm.key_history (
     generation bigint PRIMARY KEY,
     k1 bytea NOT NULL CHECK (length(k1) = 32),
     k2 bytea NOT NULL CHECK (length(k2) = 32),
     retired_before_xid xid8 NOT NULL,
-    retired_at timestamptz NOT NULL
+    retired_at timestamptz NOT NULL,
+    read_only_transactions text[] NOT NULL DEFAULT '{}'
 );
+ALTER TABLE vm.key_history
+    ADD COLUMN IF NOT EXISTS read_only_transactions text[] NOT NULL DEFAULT '{}';
 
 -- Durable audit of rotations: the administrator and new generation are
 -- written in the rotation's transaction and drained to the program log.
@@ -133,11 +137,13 @@ END
 $f$;
 
 -- Replaces the current key pair with an independent random pair, records
--- the old pair retired at this transaction's id, increments the generation,
+-- the old pair retired at this transaction's id with the transaction keys
+-- of the read-only transactions already open, increments the generation,
 -- records durable audit and answers the generation and new pair. Refuses
 -- with VM008 when 8 retired pairs are still retained, rolling back
 -- everything. Never called with a key value.
-CREATE OR REPLACE FUNCTION vm.rotate_keys(p_by text)
+DROP FUNCTION IF EXISTS vm.rotate_keys(text);
+CREATE OR REPLACE FUNCTION vm.rotate_keys(p_by text, p_readers text[] DEFAULT '{}')
 RETURNS TABLE (generation bigint, k1 bytea, k2 bytea)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
@@ -177,8 +183,10 @@ BEGIN
                pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text
                || pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text, 'UTF8'))
       INTO v_new_k2;
-    INSERT INTO vm.key_history (generation, k1, k2, retired_before_xid, retired_at)
-    VALUES (v_generation, v_old_k1, v_old_k2, v_rotation_xid, v_now);
+    INSERT INTO vm.key_history (
+        generation, k1, k2, retired_before_xid, retired_at, read_only_transactions
+    )
+    VALUES (v_generation, v_old_k1, v_old_k2, v_rotation_xid, v_now, coalesce(p_readers, '{}'));
     UPDATE vm.keys
        SET generation = v_generation + 1, k1 = v_new_k1, k2 = v_new_k2
      WHERE one;
@@ -297,7 +305,8 @@ BEGIN
         SELECT EXISTS (
             SELECT 1
               FROM vm.key_history h
-             WHERE pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
+             WHERE vm.transaction_key() = ANY(h.read_only_transactions)
+               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
                        h.k1 || pg_catalog.convert_to(
                            'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
                            || pg_catalog.chr(10) || v_identity,
@@ -1787,7 +1796,8 @@ BEGIN
         SELECT EXISTS (
             SELECT 1
               FROM vm.key_history h
-             WHERE pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
+             WHERE vm.transaction_key() = ANY(h.read_only_transactions)
+               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
                        h.k1 || pg_catalog.convert_to(
                            'vm.rewrite v1' || pg_catalog.chr(10) || vm.transaction_key()
                            || pg_catalog.chr(10) || v_who,

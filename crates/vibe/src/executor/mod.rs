@@ -57,7 +57,8 @@ use crate::log;
 use crate::platform_db::{Cause, sql};
 use crate::shares::Holding;
 pub use identity::{
-    IdentityKey, IdentityKeyState, IdentityKeys, LabelActor, RewriteToken, identity,
+    ExclusiveKeys, IdentityKey, IdentityKeyLease, IdentityKeyState, IdentityKeys, LabelActor,
+    LeaseError, ReadTransaction, RewriteToken, identity,
 };
 pub use wire::PgBool;
 use wire::{Connection, Exchange, WireError};
@@ -558,46 +559,35 @@ impl Pool {
             self.report("an operation of a level this login is not for");
             return Ok(unavailable());
         }
-        // The read side of an own database's keys is held until the
+        // A read admission on an own database's keys lives until the
         // statement ends: a rotation waits for it, and new work waits for a
         // rotation to commit before it uses a key.
-        let key_guard = match &self.keys {
+        let key_lease = match &self.keys {
             Some(keys) => {
-                let waiting = tokio::time::timeout(KEY_WAIT, keys.read());
-                let guard = tokio::select! {
+                let deadline = Instant::now() + KEY_WAIT;
+                let leasing = keys.read_lease(deadline);
+                let leased = tokio::select! {
                     biased;
                     reason = stop.given_up() => return Err(reason),
-                    guard = waiting => guard,
+                    lease = leasing => lease,
                 };
-                match guard {
-                    Ok(guard) => {
-                        if keys.is_stale() {
-                            self.report("the own database's keys are being reconciled");
-                            return Ok(unavailable());
-                        }
-                        Some(guard)
+                match leased {
+                    Ok(lease) => Some(lease),
+                    Err(LeaseError::Stale) => {
+                        self.report("the own database's keys are being reconciled");
+                        return Ok(unavailable());
                     }
-                    Err(_) => {
+                    Err(LeaseError::Unavailable) => {
+                        self.report("the own database's keys are not known");
+                        return Ok(unavailable());
+                    }
+                    Err(LeaseError::TimedOut) => {
                         self.report("the own database's keys were not free in time");
                         return Ok(unavailable());
                     }
                 }
             }
             None => None,
-        };
-        let own_key = match (&self.keys, &key_guard) {
-            (None, _) => None,
-            (Some(_), Some(guard)) => match guard.as_ref() {
-                Some(state) => Some(state.key()),
-                None => {
-                    self.report("the own database's keys are not known");
-                    return Ok(unavailable());
-                }
-            },
-            (Some(_), None) => {
-                self.report("the own database's keys are not known");
-                return Ok(unavailable());
-            }
         };
         let checkout = self.limits.checkout;
         let acquired = tokio::select! {
@@ -625,8 +615,8 @@ impl Pool {
             params,
             values,
             label,
-            own: own_key.map(|key| wire::Keyed {
-                key,
+            own: key_lease.as_ref().map(|lease| wire::Keyed {
+                key: lease.key(),
                 deadline: Instant::now() + limits.statement,
             }),
             results,
@@ -644,7 +634,8 @@ impl Pool {
                 return Err(reason);
             }
         };
-        if run.left == wire::Left::Stale && stage == Stage::Reused {
+        let stale_setup = run.sent.is_none() && matches!(run.result, Err(Failure::Unavailable));
+        if (run.left == wire::Left::Stale || stale_setup) && stage == Stage::Reused {
             // An idle connection the server had closed: the statement did
             // not reach it (and nothing is committed without the host's own
             // COMMIT), so it goes once more on a new one.
@@ -763,6 +754,7 @@ impl Pool {
             connection: Some(connection),
             stage,
             whose: None,
+            read_transaction: None,
         })
     }
 
@@ -941,6 +933,9 @@ pub struct Held<'p> {
     /// [`Held::begin`], for a `statement-terminated` record; none for the
     /// Structure puller's.
     whose: Option<ApplicationName>,
+    /// A read-only transaction's registration in the shared keys, from its
+    /// start until it ends.
+    read_transaction: Option<ReadTransaction>,
 }
 
 /// Where a held connection is in its transaction. A transaction is begun
@@ -1028,71 +1023,73 @@ impl Held<'_> {
         let deadline = started + limit;
         // The name is an `Arc`: shared, not copied.
         self.whose = Some(label.application.clone());
-        // A transaction releases the read side after its identity is
-        // attached, so a rotation can proceed while it stays open
-        // (ADR 0051).
-        let key_guard = match &self.pool.keys {
-            Some(keys) => match tokio::time::timeout_at(deadline, keys.read()).await {
-                Ok(guard) => {
-                    if keys.is_stale() {
-                        self.connection = None;
-                        self.pool
-                            .report("the own database's keys are being reconciled");
-                        return Err(Cause::Server(None));
-                    }
-                    Some(guard)
-                }
-                Err(_) => {
+        // A transaction takes a read admission through its identity
+        // attachment and registers its read-only transaction key before
+        // releasing it, so a rotation that acquires the exclusive gate sees
+        // every open read-only transaction (ADR 0051).
+        let lease = match &self.pool.keys {
+            Some(keys) => match keys.read_lease(deadline).await {
+                Ok(lease) => Some(lease),
+                Err(error) => {
                     self.connection = None;
-                    self.pool
-                        .report("the own database's keys were not free in time");
-                    return Err(Cause::TimedOut(limit));
+                    let (message, cause) = match error {
+                        LeaseError::Stale => (
+                            "the own database's keys are being reconciled",
+                            Cause::Server(None),
+                        ),
+                        LeaseError::Unavailable => {
+                            ("the own database's keys are not known", Cause::Server(None))
+                        }
+                        LeaseError::TimedOut => (
+                            "the own database's keys were not free in time",
+                            Cause::TimedOut(limit),
+                        ),
+                    };
+                    self.pool.report(message);
+                    return Err(cause);
                 }
             },
             None => None,
         };
-        let own_key = match (&self.pool.keys, &key_guard) {
-            (None, _) => None,
-            (Some(_), Some(guard)) => match guard.as_ref() {
-                Some(state) => Some(state.key()),
-                None => {
-                    self.connection = None;
-                    self.pool.report("the own database's keys are not known");
-                    return Err(Cause::Server(None));
-                }
-            },
-            (Some(_), None) => {
+        let began = {
+            let begin = wire::Begin {
+                level: self.level,
+                isolation,
+                label,
+                key: lease.as_ref().map(IdentityKeyLease::key),
+            };
+            let Some(connection) = self.connection.as_mut() else {
+                return Err(Cause::Connection);
+            };
+            let was_reused = self.stage == Stage::Reused;
+            self.stage = Stage::Begun;
+            // A stale checkout gets one replacement within the original begin
+            // deadline, including the time to connect and authenticate.
+            let mut began = connection.begin_transaction(&begin, deadline).await;
+            if matches!(began, Err(Exchange::Stale | Exchange::Shutdown)) && was_reused {
                 self.connection = None;
-                self.pool.report("the own database's keys are not known");
-                return Err(Cause::Server(None));
+                let mut fresh = tokio::time::timeout_at(deadline, self.pool.open_or_cause())
+                    .await
+                    .map_err(|_| Cause::TimedOut(limit))??;
+                began = fresh.begin_transaction(&begin, deadline).await;
+                self.connection = Some(fresh);
             }
+            began
         };
-        let begin = wire::Begin {
-            level: self.level,
-            isolation,
-            label,
-            key: own_key,
-        };
-        let Some(connection) = self.connection.as_mut() else {
-            return Err(Cause::Connection);
-        };
-        let was_reused = self.stage == Stage::Reused;
-        self.stage = Stage::Begun;
-        // A stale checkout gets one replacement within the original begin
-        // deadline, including the time to connect and authenticate.
-        let mut began = connection.begin_transaction(&begin, deadline).await;
-        if matches!(began, Err(Exchange::Stale | Exchange::Shutdown)) && was_reused {
-            self.connection = None;
-            let mut fresh = tokio::time::timeout_at(deadline, self.pool.open_or_cause())
-                .await
-                .map_err(|_| Cause::TimedOut(limit))??;
-            began = fresh.begin_transaction(&begin, deadline).await;
-            self.connection = Some(fresh);
-        }
         match began {
-            Ok(()) => Ok(started.elapsed()),
+            Ok(transaction_key) => {
+                if self.level == Level::Read
+                    && let Some(keys) = &self.pool.keys
+                    && let Some(transaction_key) = transaction_key
+                {
+                    self.read_transaction = Some(keys.register_read_transaction(transaction_key));
+                }
+                drop(lease);
+                Ok(started.elapsed())
+            }
             Err(exchange) => {
                 self.connection = None;
+                self.read_transaction = None;
                 self.pool.report("a transaction could not be begun");
                 Err(match exchange {
                     Exchange::TimedOut => Cause::TimedOut(limit),
@@ -1165,6 +1162,7 @@ impl Held<'_> {
     /// whose statement ran but whose answer cannot be given.
     pub fn close(&mut self) {
         self.connection = None;
+        self.read_transaction = None;
     }
 
     /// Whether the transaction is still open on its connection.
@@ -1246,6 +1244,7 @@ impl Held<'_> {
         let run = match ran {
             Ok(run) => run,
             Err(reason) => {
+                self.read_transaction = None;
                 if let Some(connection) = self.connection.take() {
                     self.pool
                         .halt(connection, reason, self.whose.as_ref())
@@ -1267,6 +1266,7 @@ impl Held<'_> {
             };
         } else {
             self.connection = None;
+            self.read_transaction = None;
             if let Some(stuck) = run.stuck {
                 self.pool.end_from_outside(stuck, self.whose.as_ref()).await;
             }
@@ -1297,6 +1297,7 @@ impl Held<'_> {
             wire::Checking::Unchecked
         };
         let ended = connection.end_transaction(finish, checking, GRACE).await;
+        self.read_transaction = None;
         if ended.left == wire::Left::Reusable {
             self.pool.give_back(connection);
         }
@@ -1308,6 +1309,7 @@ impl Held<'_> {
     /// back, and closes the connection; if it did not come back, it is
     /// ended from outside.
     pub async fn halt(mut self, reason: Cancelled) {
+        self.read_transaction = None;
         let Some(connection) = self.connection.take() else {
             return;
         };

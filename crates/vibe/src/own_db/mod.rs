@@ -95,7 +95,8 @@ use crate::credentials::{
     seal_own_password,
 };
 use crate::executor::{
-    self, IdentityKey, IdentityKeyState, Level, Levels, Password, Source, Target,
+    self, IdentityKey, IdentityKeyLease, IdentityKeyState, LeaseError, Level, Levels, Password,
+    Source, Target,
 };
 use crate::hidden::HiddenText;
 use crate::log;
@@ -142,7 +143,7 @@ pub const FORM: i32 = 10;
 /// the two together: it fails when the schema or the grants change, which
 /// is when `FORM` must be raised.
 #[cfg(test)]
-const FORM_FINGERPRINT: &str = "bf97c48efd63984f09eb77fcc101e7cce27ccf18e4ed8883c50df9e3f6d714d0";
+const FORM_FINGERPRINT: &str = "e790f7802fe865be3f6cbdf277a569426d806597239423aad27bbfc65461e317";
 
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -217,10 +218,6 @@ const ROTATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// The longest a failed rotation's reconciliation with `vm.keys` and the
 /// pending key rotations may take.
 const RECONCILE_KEYS_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The longest a new own-database use waits for the shared key state before
-/// reading or reconciling it.
-const KEY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The platform's schema `vm`, made sure of (idempotent).
 const PLATFORM_SCHEMA: &str = include_str!("../own_db_schema.sql");
@@ -306,11 +303,28 @@ async fn read_keys(client: &impl Prepared) -> Result<IdentityKeyState, Problem> 
 }
 
 /// Replaces the current pair with a fresh one made inside the own database,
-/// retiring the previous pair, recording the durable audit and answering the
-/// new pair and generation.
-async fn rotate_on(client: &impl Prepared, by: &str) -> Result<IdentityKeyState, Problem> {
-    let row = client
-        .query_one("SELECT generation, k1, k2 FROM vm.rotate_keys($1)", &[&by])
+/// retiring the previous pair with the open read-only transaction keys,
+/// recording the durable audit and answering the new pair and generation.
+/// Runs in its own transaction and parses the answer only after its commit.
+async fn rotate_on(
+    client: &mut Client,
+    by: &str,
+    readers: &[String],
+) -> Result<IdentityKeyState, Problem> {
+    let transaction = client
+        .transaction()
+        .await
+        .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&by, &readers];
+    let row = transaction
+        .query_one(
+            "SELECT generation, k1, k2 FROM vm.rotate_keys($1, $2)",
+            &params,
+        )
+        .await
+        .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
+    transaction
+        .commit()
         .await
         .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
     key_state_of(KeyParts::from_row(&row).map_err(|_| Problem::internal(steps::ROTATE_KEYS))?)
@@ -1178,34 +1192,27 @@ impl OwnDatabases {
         application: &ApplicationName,
         known: &Known,
     ) -> Result<(), Problem> {
-        {
-            let keys = match tokio::time::timeout(KEY_WAIT_TIMEOUT, known.keys.read()).await {
-                Ok(keys) => keys,
-                Err(_) => return Err(Problem::timed_out(steps::KEYS, KEY_WAIT_TIMEOUT)),
-            };
-            if keys.is_some() && !known.keys.is_stale() {
-                return Ok(());
-            }
+        if known.keys.has_fresh_keys() {
+            return Ok(());
         }
         self.reconcile_keys(application, known).await
     }
 
-    /// The read side of the own database's keys for a migration, reconciled
-    /// first when stale; the guard stays held through the transaction.
-    async fn keys_for_use<'a>(
+    /// A read admission on the own database's keys for a migration, after
+    /// reconciling stale keys if needed; the lease stays held through the
+    /// transaction.
+    async fn keys_for_use(
         &self,
         application: &ApplicationName,
-        known: &'a Known,
-    ) -> Result<tokio::sync::RwLockReadGuard<'a, Option<IdentityKeyState>>, Problem> {
+        known: &Known,
+        deadline: tokio::time::Instant,
+    ) -> Result<IdentityKeyLease, Problem> {
         for attempt in 0..2 {
             self.ensure_identity_keys(application, known).await?;
-            let keys = known.keys.read().await;
-            if keys.is_some() && !known.keys.is_stale() {
-                return Ok(keys);
-            }
-            drop(keys);
-            if attempt == 1 {
-                break;
+            match known.keys.read_lease(deadline).await {
+                Ok(lease) => return Ok(lease),
+                Err(LeaseError::Stale | LeaseError::Unavailable) if attempt == 0 => {}
+                Err(_) => return Err(Problem::internal(steps::KEYS)),
             }
         }
         Err(Problem::internal(steps::KEYS))
@@ -1214,8 +1221,9 @@ impl OwnDatabases {
     /// Rotates `application`'s own database keys online and answers the new
     /// generation; `Ok(None)` when it has no own database known to this
     /// program (blackbox/CONTRACT.md, "Rotating the Change history identity
-    /// keys"; ADR 0051). Holds the own database's key write side from before
-    /// the change until the new pair, generation and audit are published.
+    /// keys"; ADR 0051). Takes the exclusive admission, marks the keys stale
+    /// before any database work, and publishes the new pair and generation
+    /// only after the commit and audit drain succeed.
     pub async fn rotate_keys(
         &self,
         application: &ApplicationName,
@@ -1233,46 +1241,36 @@ impl OwnDatabases {
         }
         let names = self.names(known.number)?;
         let deadline = tokio::time::Instant::now() + ROTATE_TIMEOUT;
-        let mut keys = match tokio::time::timeout_at(deadline, known.keys.write()).await {
-            Ok(keys) => keys,
-            Err(_) => return Err(Problem::timed_out(steps::ROTATE_KEYS, ROTATE_TIMEOUT)),
+        let owner = match known.keys.exclusive(deadline).await {
+            Ok(owner) => owner,
+            Err(LeaseError::TimedOut) => {
+                return Err(Problem::timed_out(steps::ROTATE_KEYS, ROTATE_TIMEOUT));
+            }
+            Err(_) => return Err(Problem::internal(steps::ROTATE_KEYS)),
         };
+        owner.mark_stale();
+        let readers = known.keys.read_transactions();
         let rotated = tokio::time::timeout_at(deadline, async {
             let mut connection = self.connect_platform(&names, &known).await?;
-            let state = {
-                let transaction = connection
-                    .client_mut()
-                    .transaction()
-                    .await
-                    .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
-                let state = rotate_on(&transaction, by).await?;
-                transaction
-                    .commit()
-                    .await
-                    .map_err(|e| Problem::postgres(steps::ROTATE_KEYS, &e))?;
-                state
-            };
-            let generation = state.generation();
-            *keys = Some(state);
+            let state = rotate_on(connection.client_mut(), by, &readers).await?;
             drain_pending_key_rotations(application, connection.client()).await?;
-            known.keys.mark_fresh();
-            Ok::<u64, Problem>(generation)
+            Ok::<IdentityKeyState, Problem>(state)
         })
         .await;
         match rotated {
-            Ok(Ok(generation)) => {
-                drop(keys);
+            Ok(Ok(state)) => {
+                let generation = state.generation();
+                owner.publish(state);
+                drop(owner);
                 Ok(Some(generation))
             }
             Ok(Err(problem)) => {
-                known.keys.mark_stale();
-                drop(keys);
+                drop(owner);
                 let _reconciled = self.reconcile_keys(application, &known).await;
                 Err(problem)
             }
             Err(_) => {
-                known.keys.mark_stale();
-                drop(keys);
+                drop(owner);
                 let _reconciled = self.reconcile_keys(application, &known).await;
                 Err(Problem::timed_out(steps::ROTATE_KEYS, ROTATE_TIMEOUT))
             }
@@ -1280,33 +1278,47 @@ impl OwnDatabases {
     }
 
     /// Reconciles the held keys and pending audit with `vm.keys` and
-    /// `vm.key_rotations`: prunes safely, reads the current pair and
-    /// generation, drains pending audit and marks the state fresh. Leaves
-    /// stale state untouched when another rotation still holds `vm.keys` or
-    /// the own database cannot be reached (ADR 0051).
+    /// `vm.key_rotations`: takes the exclusive admission, checks freshness
+    /// again, marks stale before any database work, prunes safely, reads the
+    /// current pair and generation, drains pending audit and only then
+    /// publishes the pair and marks the state fresh. Leaves stale state
+    /// untouched when another rotation still holds `vm.keys` or the own
+    /// database cannot be reached (ADR 0051).
     async fn reconcile_keys(
         &self,
         application: &ApplicationName,
         known: &Known,
     ) -> Result<(), Problem> {
-        known.keys.mark_stale();
+        let deadline = tokio::time::Instant::now() + RECONCILE_KEYS_TIMEOUT;
+        let owner = match known.keys.exclusive(deadline).await {
+            Ok(owner) => owner,
+            Err(LeaseError::TimedOut) => {
+                return Err(Problem::timed_out(steps::KEYS, RECONCILE_KEYS_TIMEOUT));
+            }
+            Err(_) => return Err(Problem::internal(steps::KEYS)),
+        };
+        if known.keys.has_fresh_keys() {
+            return Ok(());
+        }
+        owner.mark_stale();
         let names = self.names(known.number)?;
-        let reconciled = tokio::time::timeout(RECONCILE_KEYS_TIMEOUT, async {
-            let mut keys = known.keys.write().await;
+        let reconciled = tokio::time::timeout_at(deadline, async {
             let connection = self.connect_platform(&names, known).await?;
             if rotation_in_progress(connection.client()).await? {
                 return Err(Problem::internal(steps::KEYS));
             }
             prune_keys(connection.client()).await?;
             let state = read_keys(connection.client()).await?;
-            *keys = Some(state);
             drain_pending_key_rotations(application, connection.client()).await?;
-            known.keys.mark_fresh();
-            Ok(())
+            Ok::<IdentityKeyState, Problem>(state)
         })
         .await;
         match reconciled {
-            Ok(result) => result,
+            Ok(Ok(state)) => {
+                owner.publish(state);
+                Ok(())
+            }
+            Ok(Err(problem)) => Err(problem),
             Err(_) => Err(Problem::timed_out(steps::KEYS, RECONCILE_KEYS_TIMEOUT)),
         }
     }
