@@ -91,17 +91,33 @@ fn neither_a_lease_nor_a_retry_can_dispatch_on_a_replacement() {
     assert_eq!(old_db.column(effects), ["held", "failed", "failed"]);
     drop(observer);
     let sql = platform_sql(&vm);
+    // Align the queued retry with the held attempt's lease and snapshot both
+    // deadlines from the same statement.
     sql.batch(&format!(
         "CREATE TEMP TABLE deadlines AS
-         SELECT r.next_at AS retry_due, h.lease_until AS lease_due
-         FROM jobs r CROSS JOIN jobs h
-         WHERE r.id={} AND h.id={}
-           AND r.state='queued' AND r.attempt=2 AND r.next_at > now()
-           AND h.state='running' AND h.lease IS NOT NULL AND h.lease_until > now()",
+         WITH aligned AS (
+           UPDATE jobs r
+           SET next_at = h.lease_until
+           FROM jobs h
+           WHERE r.id={} AND h.id={}
+             AND r.state='queued' AND r.attempt=2 AND r.next_at > now()
+             AND h.state='running' AND h.lease IS NOT NULL AND h.lease_until > now()
+             AND h.lease_until > r.next_at
+           RETURNING r.next_at AS retry_due, h.lease_until AS lease_due
+         )
+         SELECT retry_due, lease_due FROM aligned",
         literal(&retry),
         literal(&held)
     ));
     assert_eq!(sql.value("SELECT count(*) FROM deadlines").unwrap(), "1");
+    assert!(
+        sql.value(
+            "SELECT 1 FROM deadlines
+             WHERE retry_due = lease_due AND now() < retry_due AND now() < lease_due"
+        )
+        .is_some(),
+        "both aligned deadlines must be equal and in the future"
+    );
     let old_id = sql
         .value("SELECT id FROM applications WHERE name='board'")
         .unwrap();
