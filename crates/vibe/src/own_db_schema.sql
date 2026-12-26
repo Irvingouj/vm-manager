@@ -49,17 +49,20 @@ CREATE TABLE IF NOT EXISTS vm.migrations (
     applied_at timestamptz NOT NULL DEFAULT now()
 );
 
--- The platform's secret: two keys of 32 bytes, made here from the
--- server's strong random source (four version 4 UUIDs, 488 random bits,
--- through sha256), so that neither ever travels in a statement. One row,
--- made once. Only the platform's role reads it: the host, once per own
--- database and program run (a result, which Postgres does not log), and
--- the functions below.
+-- The platform's secret: two keys of 32 bytes with a generation, made
+-- here from the server's strong random source (four version 4 UUIDs, 488
+-- random bits, through sha256), so that neither ever travels in a
+-- statement. One row, made once. Only the platform's role reads it: the
+-- host, once per own database and program run (a result, which Postgres
+-- does not log), and the functions below.
 CREATE TABLE IF NOT EXISTS vm.keys (
     one boolean PRIMARY KEY DEFAULT true CHECK (one),
     k1 bytea NOT NULL CHECK (length(k1) = 32),
-    k2 bytea NOT NULL CHECK (length(k2) = 32)
+    k2 bytea NOT NULL CHECK (length(k2) = 32),
+    generation bigint NOT NULL DEFAULT 1 CHECK (generation >= 1)
 );
+ALTER TABLE vm.keys
+    ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 1 CHECK (generation >= 1);
 INSERT INTO vm.keys (k1, k2)
 SELECT pg_catalog.sha256(pg_catalog.convert_to(
            pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text
@@ -68,6 +71,130 @@ SELECT pg_catalog.sha256(pg_catalog.convert_to(
            pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text
            || pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text, 'UTF8'))
 ON CONFLICT (one) DO NOTHING;
+
+-- Retired identity key pairs, accepted only by read-write transactions
+-- whose transaction id is older than the retirement's (`retired_before_xid`),
+-- and by the read-only transactions recorded with the pair when it was
+-- retired. At most 8 pairs are kept; pruning uses the database's
+-- transaction-id horizon and read-only sessions.
+CREATE TABLE IF NOT EXISTS vm.key_history (
+    generation bigint PRIMARY KEY,
+    k1 bytea NOT NULL CHECK (length(k1) = 32),
+    k2 bytea NOT NULL CHECK (length(k2) = 32),
+    retired_before_xid xid8 NOT NULL,
+    retired_at timestamptz NOT NULL,
+    read_only_transactions text[] NOT NULL DEFAULT '{}'
+);
+ALTER TABLE vm.key_history
+    ADD COLUMN IF NOT EXISTS read_only_transactions text[] NOT NULL DEFAULT '{}';
+
+-- Durable audit of rotations: the administrator and new generation are
+-- written in the rotation's transaction and drained to the program log.
+-- Rows are kept; `emitted` marks a row whose program-log record was written.
+CREATE TABLE IF NOT EXISTS vm.key_rotations (
+    generation bigint PRIMARY KEY,
+    by_user text NOT NULL CHECK (length(by_user) > 0),
+    rotated_at timestamptz NOT NULL,
+    emitted boolean NOT NULL DEFAULT false
+);
+CREATE INDEX IF NOT EXISTS key_rotations_pending
+    ON vm.key_rotations (generation) WHERE NOT emitted;
+
+-- Removes retired key pairs that no active transaction can need: their
+-- retirement transaction id is not newer than the database's transaction-id
+-- horizon, and no other read-only transaction is open in this database.
+-- Returns how many rows were removed.
+CREATE OR REPLACE FUNCTION vm.prune_key_history() RETURNS integer
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
+SET search_path = pg_catalog, pg_temp
+AS $f$
+DECLARE
+    v_read_only boolean;
+    v_deleted integer;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_locks l
+          JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+         WHERE l.locktype = 'virtualxid'
+           AND l.pid <> pg_catalog.pg_backend_pid()
+           AND a.datname = pg_catalog.current_database()
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM pg_catalog.pg_locks t
+                WHERE t.pid = l.pid
+                  AND t.locktype = 'transactionid'
+           )
+    ) INTO v_read_only;
+    IF coalesce(v_read_only, false) THEN
+        RETURN 0;
+    END IF;
+    DELETE FROM vm.key_history h
+     WHERE h.retired_before_xid <= pg_catalog.pg_snapshot_xmin(pg_catalog.pg_current_snapshot());
+    GET DIAGNOSTICS v_deleted = ROW_COUNT;
+    RETURN v_deleted;
+END
+$f$;
+
+-- Replaces the current key pair with an independent random pair, records
+-- the old pair retired at this transaction's id with the transaction keys
+-- of the read-only transactions already open, increments the generation,
+-- records durable audit and answers the generation and new pair. Refuses
+-- with VM008 when 8 retired pairs are still retained, rolling back
+-- everything. Never called with a key value.
+DROP FUNCTION IF EXISTS vm.rotate_keys(text);
+CREATE OR REPLACE FUNCTION vm.rotate_keys(p_by text, p_readers text[] DEFAULT '{}')
+RETURNS TABLE (generation bigint, k1 bytea, k2 bytea)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
+SET search_path = pg_catalog, pg_temp
+AS $f$
+DECLARE
+    v_rotation_xid xid8;
+    v_retired bigint;
+    v_generation bigint;
+    v_old_k1 bytea;
+    v_old_k2 bytea;
+    v_new_k1 bytea;
+    v_new_k2 bytea;
+    v_now timestamptz;
+BEGIN
+    v_rotation_xid := pg_catalog.pg_current_xact_id();
+    PERFORM vm.prune_key_history();
+    SELECT pg_catalog.count(*) INTO v_retired FROM vm.key_history;
+    IF v_retired >= 8 THEN
+        RAISE EXCEPTION USING ERRCODE = 'VM008',
+            MESSAGE = 'the own database retains the most 8 retired identity key pairs';
+    END IF;
+    SELECT k.generation, k.k1, k.k2
+      INTO v_generation, v_old_k1, v_old_k2
+      FROM vm.keys k
+     WHERE k.one
+       FOR UPDATE;
+    IF v_generation IS NULL OR v_old_k1 IS NULL OR v_old_k2 IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'VM001',
+            MESSAGE = 'the own database has no identity keys';
+    END IF;
+    v_now := pg_catalog.clock_timestamp();
+    SELECT pg_catalog.sha256(pg_catalog.convert_to(
+               pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text
+               || pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text, 'UTF8'))
+      INTO v_new_k1;
+    SELECT pg_catalog.sha256(pg_catalog.convert_to(
+               pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text
+               || pg_catalog.gen_random_uuid()::text || pg_catalog.gen_random_uuid()::text, 'UTF8'))
+      INTO v_new_k2;
+    INSERT INTO vm.key_history (
+        generation, k1, k2, retired_before_xid, retired_at, read_only_transactions
+    )
+    VALUES (v_generation, v_old_k1, v_old_k2, v_rotation_xid, v_now, coalesce(p_readers, '{}'));
+    UPDATE vm.keys
+       SET generation = v_generation + 1, k1 = v_new_k1, k2 = v_new_k2
+     WHERE one;
+    INSERT INTO vm.key_rotations (generation, by_user, rotated_at, emitted)
+    VALUES (v_generation + 1, p_by, v_now, false);
+    RETURN QUERY SELECT v_generation + 1, v_new_k1, v_new_k2;
+END
+$f$;
 
 -- The outbox (ADR 0017, second slice; blackbox/CONTRACT.md, "The Change
 -- history in the platform database"): every change the capture records, in
@@ -154,24 +281,52 @@ SET search_path = pg_catalog, pg_temp
 AS $f$
 DECLARE
     v_ctx text := pg_catalog.current_setting('vm.ctx', true);
+    v_identity text;
     v_k1 bytea;
     v_k2 bytea;
-    v_identity text;
+    v_matches boolean;
 BEGIN
     IF v_ctx IS NULL OR pg_catalog.length(v_ctx) <= 64 THEN
         RAISE EXCEPTION USING ERRCODE = 'VM001',
             MESSAGE = 'no verifiable identity is attached to this transaction';
     END IF;
-    SELECT k.k1, k.k2 INTO v_k1, v_k2 FROM vm.keys k;
-    IF v_k1 IS NULL OR v_k2 IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = 'VM001',
-            MESSAGE = 'no verifiable identity is attached to this transaction';
-    END IF;
     v_identity := pg_catalog.substr(v_ctx, 65);
-    IF pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to(
-           'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key() || pg_catalog.chr(10) || v_identity,
-           'UTF8'))), 'hex')
-       IS DISTINCT FROM pg_catalog.substr(v_ctx, 1, 64) THEN
+    SELECT k.k1, k.k2 INTO v_k1, v_k2 FROM vm.keys k;
+    IF v_k1 IS NOT NULL AND v_k2 IS NOT NULL
+       AND pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(
+               v_k1 || pg_catalog.convert_to(
+                   'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
+                   || pg_catalog.chr(10) || v_identity,
+                   'UTF8'))), 'hex')
+           = pg_catalog.substr(v_ctx, 1, 64) THEN
+        RETURN v_identity::jsonb;
+    END IF;
+    IF pg_catalog.current_setting('transaction_read_only')::boolean THEN
+        SELECT EXISTS (
+            SELECT 1
+              FROM vm.key_history h
+             WHERE vm.transaction_key() = ANY(h.read_only_transactions)
+               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
+                       h.k1 || pg_catalog.convert_to(
+                           'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
+                           || pg_catalog.chr(10) || v_identity,
+                           'UTF8'))), 'hex')
+                   = pg_catalog.substr(v_ctx, 1, 64)
+        ) INTO v_matches;
+    ELSE
+        SELECT EXISTS (
+            SELECT 1
+              FROM vm.key_history h
+             WHERE h.retired_before_xid > pg_catalog.pg_current_xact_id()
+               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
+                       h.k1 || pg_catalog.convert_to(
+                           'vm.ctx v1' || pg_catalog.chr(10) || vm.transaction_key()
+                           || pg_catalog.chr(10) || v_identity,
+                           'UTF8'))), 'hex')
+                   = pg_catalog.substr(v_ctx, 1, 64)
+        ) INTO v_matches;
+    END IF;
+    IF NOT coalesce(v_matches, false) THEN
         RAISE EXCEPTION USING ERRCODE = 'VM001',
             MESSAGE = 'no verifiable identity is attached to this transaction';
     END IF;
@@ -1609,9 +1764,10 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE
 SET search_path = pg_catalog, pg_temp
 AS $f$
 DECLARE
+    v_who text;
     v_k1 bytea;
     v_k2 bytea;
-    v_who text;
+    v_matches boolean;
 BEGIN
     IF p_token IS NULL OR pg_catalog.length(p_token) <= 64
        OR pg_catalog.current_query() IS NULL
@@ -1625,13 +1781,43 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE = 'VM001',
             MESSAGE = 'only the platform reads and records a rewrite';
     END IF;
-    SELECT k.k1, k.k2 INTO v_k1, v_k2 FROM vm.keys k;
     v_who := pg_catalog.substr(p_token, 65);
-    IF v_k1 IS NULL OR v_k2 IS NULL
-       OR pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to(
-              'vm.rewrite v1' || pg_catalog.chr(10) || vm.transaction_key() || pg_catalog.chr(10) || v_who,
-              'UTF8'))), 'hex')
-          IS DISTINCT FROM pg_catalog.substr(p_token, 1, 64) THEN
+    SELECT k.k1, k.k2 INTO v_k1, v_k2 FROM vm.keys k;
+    IF v_k1 IS NOT NULL AND v_k2 IS NOT NULL
+       AND pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(
+               v_k1 || pg_catalog.convert_to(
+                   'vm.rewrite v1' || pg_catalog.chr(10) || vm.transaction_key()
+                   || pg_catalog.chr(10) || v_who,
+                   'UTF8'))), 'hex')
+           = pg_catalog.substr(p_token, 1, 64) THEN
+        RETURN v_who::jsonb;
+    END IF;
+    IF pg_catalog.current_setting('transaction_read_only')::boolean THEN
+        SELECT EXISTS (
+            SELECT 1
+              FROM vm.key_history h
+             WHERE vm.transaction_key() = ANY(h.read_only_transactions)
+               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
+                       h.k1 || pg_catalog.convert_to(
+                           'vm.rewrite v1' || pg_catalog.chr(10) || vm.transaction_key()
+                           || pg_catalog.chr(10) || v_who,
+                           'UTF8'))), 'hex')
+                   = pg_catalog.substr(p_token, 1, 64)
+        ) INTO v_matches;
+    ELSE
+        SELECT EXISTS (
+            SELECT 1
+              FROM vm.key_history h
+             WHERE h.retired_before_xid > pg_catalog.pg_current_xact_id()
+               AND pg_catalog.encode(pg_catalog.sha256(h.k2 || pg_catalog.sha256(
+                       h.k1 || pg_catalog.convert_to(
+                           'vm.rewrite v1' || pg_catalog.chr(10) || vm.transaction_key()
+                           || pg_catalog.chr(10) || v_who,
+                           'UTF8'))), 'hex')
+                   = pg_catalog.substr(p_token, 1, 64)
+        ) INTO v_matches;
+    END IF;
+    IF NOT coalesce(v_matches, false) THEN
         RAISE EXCEPTION USING ERRCODE = 'VM001',
             MESSAGE = 'only the platform reads and records a rewrite';
     END IF;

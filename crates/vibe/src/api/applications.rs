@@ -22,8 +22,8 @@ use super::forms::{
 use super::inputs::{ApiQuery, AppName, Named, VersionPath};
 use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
-    ApplicationView, ChangedView, DisabledView, EntryView, GoneBackView, ListedApplicationView,
-    ListedApplicationsView, SwitchedView, VersionHistory, VersionWithSource,
+    ApplicationView, ChangedView, DisabledView, EntryView, GoneBackView, HistoryKeysRotatedView,
+    ListedApplicationView, ListedApplicationsView, SwitchedView, VersionHistory, VersionWithSource,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
 use crate::answer::Answer;
@@ -266,6 +266,40 @@ pub(super) async fn enable<H: ApiHost>(
     host.api()
         .switched(&administrator, &name, Switch::Enable, body)
         .await
+}
+
+/// `POST /v1/applications/<name>/history-keys/rotate`, by a Platform
+/// administrator: rotates the Application's own database's Change history
+/// identity keys (blackbox/CONTRACT.md, "Rotating the Change history identity
+/// keys").
+pub(super) async fn rotate_history_keys<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(AppName(name)): Named<AppName>,
+    body: ApiJsonOrEmpty<NoMembers>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .rotate_history_keys(&administrator, &name, body)
+        .await
+}
+
+/// A method the history-keys rotation does not take: `403` for who is not a
+/// Platform administrator, `404` for an Application or its own database that
+/// is not there, then `405`.
+pub(super) async fn history_keys_then_405<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(AppName(name)): Named<AppName>,
+    wrong: WrongMethod,
+) -> ApiError {
+    let api = host.api();
+    if let Err(error) = api.existing(&name).await {
+        return error;
+    }
+    if !api.has_own_database(&name) {
+        return ApiError::NoOwnDatabase;
+    }
+    wrong.error()
 }
 
 /// A method `disable` and `enable` do not take: `403` for who is not a
@@ -602,6 +636,12 @@ impl Api {
         Ok(Answer::json(StatusCode::OK, &page))
     }
 
+    /// Whether the Application `name` has a ready own database known to
+    /// this program.
+    pub(super) fn has_own_database(&self, name: &ApplicationName) -> bool {
+        self.own.has_own_database(name)
+    }
+
     /// The Application `name` exists: `404` when it does not, also for a
     /// name none can have. Within [`ADMIN_READ_TIME`].
     pub(super) async fn existing(&self, name: &ApplicationName) -> Result<(), ApiError> {
@@ -644,6 +684,41 @@ impl Api {
             // Gone meanwhile.
             None => Err(ApiError::NoApplication),
         }
+    }
+
+    /// `POST /v1/applications/<name>/history-keys/rotate`: rotates the
+    /// Application's own database's Change history identity keys and answers
+    /// the new generation (blackbox/CONTRACT.md, "Rotating the Change history
+    /// identity keys"). The Application and its own database are looked up
+    /// before the body is read; a failed rotation is `503 unavailable` and
+    /// logs nothing.
+    pub(super) async fn rotate_history_keys(
+        &self,
+        administrator: &Administrator,
+        name: &ApplicationName,
+        body: ApiJsonOrEmpty<NoMembers>,
+    ) -> Result<Answer, ApiError> {
+        self.existing(name).await?;
+        if !self.has_own_database(name) {
+            return Err(ApiError::NoOwnDatabase);
+        }
+        body.read()?;
+        let generation = match self
+            .own
+            .rotate_keys(name, administrator.user.id.as_str())
+            .await
+        {
+            Ok(Some(generation)) => generation,
+            Ok(None) => return Err(ApiError::NoOwnDatabase),
+            Err(_) => return Err(ApiError::Unavailable(Unavailable::HistoryKeys)),
+        };
+        Ok(Answer::json(
+            StatusCode::OK,
+            &HistoryKeysRotatedView {
+                application: Cow::Borrowed(name),
+                generation,
+            },
+        ))
     }
 
     /// The Application `name`; `None` also for a name no Application can

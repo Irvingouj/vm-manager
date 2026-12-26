@@ -167,7 +167,7 @@ const TEXT_ALLOWED: [(&str, &str, usize, &str); 8] = [
         "crates/vibe/src/executor/wire.rs",
         "end_transaction",
         1,
-        "the executor's wire writer: `COMMIT`, `ROLLBACK` and `DISCARD ALL`, chosen among literals by a match",
+        "the executor's wire writer: `COMMIT`, `ROLLBACK` and the session reset, chosen among literals by a match",
     ),
     (
         "crates/vibe/src/executor/wire.rs",

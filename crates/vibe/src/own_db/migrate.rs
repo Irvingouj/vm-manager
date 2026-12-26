@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::platform_db::Transaction;
@@ -20,7 +19,7 @@ use super::problem::{Migration, Problem, Recorded, continues, steps};
 use super::structure::{record_digest, structure_rows};
 use super::{
     CANCEL_GRACE, CLOSE_TIMEOUT, CaptureRow, CaptureState, MIGRATION_TIMEOUT, MIGRATIONS_LOCK,
-    OwnDatabases, read_key,
+    OwnDatabases,
 };
 
 mod plan;
@@ -62,14 +61,10 @@ impl OwnDatabases {
         // else changed"); one that cannot be compared now is at the next
         // occasion.
         let names = self.names(known.number)?;
-        let (key, applied) = tokio::time::timeout_at(deadline, async {
+        let applied = tokio::time::timeout_at(deadline, async {
             let connection = self.compare_for_version(application, known, &names).await?;
             // Always read again outside the comparison's snapshot. A
             // successful comparison saves only the connection setup.
-            let key = match known.key.get() {
-                Some(key) => Arc::clone(key),
-                None => Arc::new(read_key(connection.client()).await?),
-            };
             let rows = connection
                 .client()
                 .query(
@@ -80,19 +75,27 @@ impl OwnDatabases {
                 .map_err(|e| Problem::postgres(steps::MIGRATIONS_RECORD, &e))?;
             let applied = all::<Recorded>(&rows)
                 .map_err(|e| Problem::postgres(steps::MIGRATIONS_RECORD, &e))?;
-            Ok::<_, Problem>((key, applied))
+            Ok::<_, Problem>(applied)
         })
         .await
         .map_err(|_| timed_out())??;
+        // The migration reconciles stale keys if needed, then holds the read
+        // side of the own database's keys from reading them until its
+        // transaction ends: a rotation waits for it, and the migration uses
+        // one current pair throughout (ADR 0053).
+        let lease =
+            tokio::time::timeout_at(deadline, self.keys_for_use(application, known, deadline))
+                .await
+                .map_err(|_| timed_out())??;
+        let key = lease.key();
         let Some(plan) = Plan::check(self, list, &applied, deadline).await? else {
-            known.key.get_or_init(|| key);
             return Ok(());
         };
         let deployment = Deployment {
             known,
             application,
             sender,
-            key: &key,
+            key,
             plan,
             deadline,
         };
@@ -104,6 +107,9 @@ impl OwnDatabases {
             Ok(Err(problem)) => Err(problem),
             Err(_) => Err(timed_out()),
         };
+        // The migration's transaction has ended: a rotation need not wait
+        // for closing the migration role.
+        drop(lease);
         let closed = Problem::within(
             steps::MIGRATION_ROLE_CLOSE,
             CLOSE_TIMEOUT,
@@ -118,9 +124,6 @@ impl OwnDatabases {
                 application: application.as_str(),
                 problem: problem.step(),
             });
-        }
-        if outcome.is_ok() {
-            known.key.get_or_init(|| key);
         }
         outcome
     }

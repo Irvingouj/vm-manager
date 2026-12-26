@@ -44,6 +44,7 @@ use crate::app_logs::Logs;
 use crate::oidc::Oidc;
 use crate::oplog::OperationLog;
 use crate::origin::Public;
+use crate::own_db::OwnDatabases;
 use crate::platform_db::DbError;
 use crate::platform_db::PlatformDatabase;
 use crate::registry::Registry;
@@ -165,6 +166,8 @@ pub struct Api {
     readings: tokio::sync::Semaphore,
     /// The Groups of the platform.
     groups: crate::groups::Groups,
+    /// The Applications' own databases, for their keys' rotation.
+    own: Arc<OwnDatabases>,
 }
 
 pub use crate::resource_changes::CHECKS_AT_ONCE;
@@ -217,6 +220,7 @@ impl Api {
         credentials: Arc<ToolCredentials>,
         domain: Arc<str>,
         signing: Signing,
+        own: Arc<OwnDatabases>,
     ) -> Self {
         let groups = crate::groups::Groups::new(
             Arc::clone(&signing.database),
@@ -239,6 +243,7 @@ impl Api {
             domain,
             signing,
             readings: tokio::sync::Semaphore::new(ADMIN_READINGS),
+            own,
         }
     }
 
@@ -591,6 +596,13 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         &route()
             .post(Administrators, applications::enable::<H>)
             .refusing(Then::ApplicationSwitch)
+            .finish(),
+    );
+    table.register(
+        ApiPattern::RotateHistory,
+        &route()
+            .post(Administrators, applications::rotate_history_keys::<H>)
+            .refusing(Then::ApplicationHistoryKeys)
             .finish(),
     );
     table.register(
