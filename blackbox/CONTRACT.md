@@ -6128,6 +6128,21 @@ to, push to, synchronize with or back up those remotes.
   encloses it. A dedicated repository at the root can still contain
   sensitive history; this refusal grants no permission to upload source,
   and each publication still needs the Builder's explicit approval.
+- **Unix path bytes in Git discovery.** Git discovery reads the working-tree
+  root, index path, object path and committed `HEAD` reported by
+  `rev-parse --path-format=absolute --show-toplevel --git-path index
+  --git-path objects --verify --quiet HEAD` as four newline-terminated
+  records. On Unix the first three records are native path bytes: they may
+  contain non-UTF-8 bytes and a trailing carriage return, and are kept as
+  bytes through `PathBuf` and Git environment values without UTF-8 decoding
+  or lossy replacement. Records are split at LF only; a path containing LF
+  or NUL, an extra record, or a missing record is ambiguous and fails closed
+  as `not-a-repository` (exit code 1) with no build, write or publication.
+  The commit record remains exactly 40 ASCII hex digits. Nested-project and
+  linked-worktree checks compare the canonical reported root with the
+  canonical project directory unchanged. On non-Unix systems discovery keeps
+  UTF-8 text parsing; Windows-specific path handling remains unverified and
+  recorded in `docs/research/portable-tool-gaps.md`.
 - For every target require both `--allow-source-upload` and
   `--confirm-source <confirmation>` in the CLI and MCP. Return exit 3
   `source-upload-confirmation-required` and `error.confirmation` for
