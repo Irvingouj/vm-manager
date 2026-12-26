@@ -167,14 +167,22 @@ impl Consent {
     }
 }
 
-/// A push only needs a working tree. Resolve it before walking up to
-/// `.git`, including when the caller supplied a relative subdirectory.
-fn working_tree(path: Option<&Path>) -> Result<PathBuf, Ending> {
-    path.unwrap_or_else(|| Path::new("."))
-        .canonicalize()
-        .ok()
-        .filter(|folder| folder.is_dir())
-        .ok_or_else(no_commit)
+/// Resolve an existing directory through its canonical path, with async
+/// filesystem calls. A caller's project folder and Git's reported
+/// working-tree root are both checked this way.
+async fn canonical_directory(path: &Path) -> Option<PathBuf> {
+    let folder = tokio::fs::canonicalize(path).await.ok()?;
+    match tokio::fs::metadata(&folder).await {
+        Ok(meta) if meta.is_dir() => Some(folder),
+        _ => None,
+    }
+}
+
+/// A push only needs a working tree. Resolve it as an existing directory;
+/// [`Repository::open`] then asks Git for the reported working-tree root.
+async fn working_tree(path: Option<&Path>) -> Result<PathBuf, Ending> {
+    let folder = path.unwrap_or_else(|| Path::new("."));
+    canonical_directory(folder).await.ok_or_else(no_commit)
 }
 
 pub(super) async fn preview(args: &TargetArgs) -> Result<Done, Ending> {
@@ -187,11 +195,15 @@ pub(super) async fn preview(args: &TargetArgs) -> Result<Done, Ending> {
     let installation = signed.source_installation.ok_or_else(unavailable)?;
     let kept = &signed.kept;
     let project = match &args.application {
-        Some(_) => working_tree(args.project.as_deref())?,
-        None => super::check::project(args.project.as_deref(), &who)?,
+        Some(_) => None,
+        None => Some(super::check::project(args.project.as_deref(), &who)?),
     };
-    let own = Scratch::make(&who).map_err(|e| own_folder_failed(&e, &who))?;
     bounded(&who, async {
+        let project = match project {
+            Some(project) => project,
+            None => working_tree(args.project.as_deref()).await?,
+        };
+        let own = Scratch::make(&who).map_err(|e| own_folder_failed(&e, &who))?;
         let repo = Repository::open(&project, &own.path).await?;
         let name;
         let application = if let Some(application) = &args.application {
@@ -316,10 +328,7 @@ impl Repository {
         }
         // A work-tree root Git reports must resolve to a directory; a
         // missing core.worktree fails closed instead of looking nested.
-        let root = std::fs::canonicalize(root).map_err(|_| no_commit())?;
-        if !root.is_dir() {
-            return Err(no_commit());
-        }
+        let root = canonical_directory(&root).await.ok_or_else(no_commit)?;
         if root != project {
             return Err(nested_project());
         }
@@ -584,10 +593,10 @@ pub(super) async fn push(args: &PushArgs) -> Result<Done, Ending> {
     let expected = expected(&kept, application, None).await?;
     let id = expected.id.ok_or_else(unavailable)?;
 
-    let project = working_tree(args.project.as_deref())?;
-    let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
     let mut recovery = Recovery::None;
     bounded(&WHO, async {
+        let project = working_tree(args.project.as_deref()).await?;
+        let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
         let repo = Repository::open(&project, &own.path).await?;
         let upload = repo
             .upload(&kept, application, &installation, &expected, &args.consent)
